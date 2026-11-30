@@ -71,6 +71,7 @@ def server(tmp_path, monkeypatch):
     monkeypatch.setattr(system, "LOG_FILE", tmp_path / "thinny.log")
     monkeypatch.setattr(update, "STATUS_FILE", tmp_path / "status.json")
     monkeypatch.setattr(update, "UNFINISHED", tmp_path / "update-unfinished")
+    monkeypatch.setattr(update, "UNFINISHED_WEBUI", tmp_path / "update-unfinished-webui")
     monkeypatch.setattr(update, "REBOOT_REQUIRED", tmp_path / "reboot-required")
     monkeypatch.setattr(instances, "RESTART_PENDING", tmp_path / "restart-pending")
     webui = host.WEBUI_RELEASE_FILE
@@ -182,6 +183,22 @@ def test_an_interrupted_webui_update_goes_on_the_next_night(server):
     # alice is done; bob first gets the restart the failed run owes him
     assert server.calls == ["restart bob", "webui bob d2", "restart bob"]
     assert server.webui_release == ("w2", "d2")
+
+
+def test_an_interrupted_webui_update_is_finished_at_its_release_even_one_too_new_for_the_night(server):
+    server.release, server.commits = ("v2", "c2"), {"alice": "c2", "bob": "c2"}
+    server.webui_commits["alice"], server.w3_age = "d1", 1
+    reg = registry()
+    for name in ("alice", "bob"):
+        reg.get(name).frontend = "webui"
+    server.broken.add("bob")
+    assert update.run(S, reg, manual=True, now=True) == 1
+    assert server.webui_commits == {"alice": "d3", "bob": "d1"}
+
+    server.broken.clear()
+    assert update.run(S, reg) == 0   # w2 is due, but alice is not taken back to it
+    assert server.webui_commits == {"alice": "d3", "bob": "d3"}
+    assert server.webui_release == ("w3", "d3")
 
 
 def test_a_webui_restart_that_failed_comes_before_any_other_instance(server, monkeypatch):

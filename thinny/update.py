@@ -20,14 +20,16 @@ SELF_UPDATE_LOCK = Path("/run/thinny-self-update.lock")
 STATUS_FILE = STATE_DIR / "update-status.json"
 # "<tag> <commit> [<instance being updated>]" while an update runs; a later run finishes the job.
 UNFINISHED = STATE_DIR / "update-unfinished"
+# "<tag> <commit>" while a WebUI update runs: a later run finishes it, not one to an older release that is due.
+UNFINISHED_WEBUI = STATE_DIR / "update-unfinished-webui"
 REBOOT_REQUIRED = Path("/run/reboot-required")
 # Hermes's own pruning keeps every kind of session 90 days; scheduled jobs pile up gigabytes by then.
 CRON_SESSION_DAYS = 30
 
 
 def run(s: Settings, reg: Registry, *, dry_run: bool = False, manual: bool = False, now: bool = False) -> int:
-    """Update when the latest stable release is old enough, or `now`; with automatic updates off only when
-    `manual`. `dry_run` only reports: no changes and no status file, so the last nightly result stays visible."""
+    """Update to the latest stable release that is old enough, or with `now` the latest; with automatic updates off
+    only when `manual`. `dry_run` only reports: no changes and no status file, so the last nightly result stays visible."""
     log(f"=== thinny update{' --all' if manual else ' --scheduled'}{' --now' if now else ''}"
         f"{' --dry-run' if dry_run else ''}")
     try:
@@ -112,20 +114,20 @@ def due(s: Settings, *, dry_run: bool, manual: bool, now: bool, repo: str = host
     old enough, or with `now` the latest: up-to-date, waiting, available or due."""
     releases = host.stable_releases(repo)
     running = (host.release(path) or ("nothing",))[0]
-    ages = {tag: (dt.datetime.now(dt.UTC) - published).total_seconds() / 3600 for tag, published in releases}
-    tags = [tag for tag, _ in releases]
-    latest = tags[0]
-    log(f"{repo}: running: {running}; latest stable: {latest}, out {ages[latest]:.0f} h")
+    latest, published = releases[0]
+    age = (dt.datetime.now(dt.UTC) - published).total_seconds() / 3600
+    log(f"{repo}: running: {running}; latest stable: {latest}, out {age:.0f} h")
     if running == "nothing":
         return "up-to-date", "no instance has Hermes yet", latest
     if latest == running:
         return "up-to-date", latest, latest
-    # Only those newer than the one running (all, when it is not listed). One too new yet does not hold back an older
+    # Only one out after the one running (any, when it is not listed). One too new yet does not hold back an older
     # one that is old enough: WebUI often releases again within min_release_age_hours.
-    newer = tags[:tags.index(running)] if running in tags else tags
-    tag = next((tag for tag in newer if now or ages[tag] >= s.min_release_age_hours), None)
+    since = dict(releases).get(running)
+    old_enough = dt.datetime.now(dt.UTC) - dt.timedelta(hours=s.min_release_age_hours)
+    tag = next((tag for tag, out in releases if (since is None or out > since) and (now or out <= old_enough)), None)
     if tag is None:
-        return "waiting", f"{latest} is {ages[latest]:.0f} h old, waiting for {s.min_release_age_hours:.0f} h", latest
+        return "waiting", f"{latest} is {age:.0f} h old, waiting for {s.min_release_age_hours:.0f} h", latest
     if dry_run or not (s.auto_update or manual):
         return "available", tag + ("" if s.auto_update else "; automatic updates are off"), tag
     return "due", "", tag
@@ -156,17 +158,22 @@ def rollout(s: Settings, reg: Registry, tag: str, commit: str, current: str = ""
 
 
 def update_webui(s: Settings, reg: Registry, *, dry_run: bool, manual: bool, now: bool) -> tuple[str, str]:
-    """The instances that use WebUI to its latest stable release once it is old enough, like Hermes, one at a time,
+    """The instances that use WebUI to its latest stable release that is old enough, like Hermes, one at a time,
     each followed by a checked restart; stops at the first failure, and the next run goes on. ("", "") when no
     instance uses WebUI."""
     users = [inst for inst in reg.current() if inst.state == "active" and inst.frontend == "webui"]
     if not users:
         return "", ""
-    result, detail, tag = due(s, dry_run=dry_run, manual=manual, now=now, repo=host.WEBUI_REPO,
-                              path=host.WEBUI_RELEASE_FILE)
-    if result != "due":
-        return result, detail
-    commit = host.commit_of(tag, host.WEBUI_REPO)
+    if UNFINISHED_WEBUI.exists() and not dry_run:   # whatever its age, and without asking GitHub
+        tag, commit = UNFINISHED_WEBUI.read_text().split()
+        log(f"finishing the interrupted WebUI update to {tag}")
+    else:
+        result, detail, tag = due(s, dry_run=dry_run, manual=manual, now=now, repo=host.WEBUI_REPO,
+                                  path=host.WEBUI_RELEASE_FILE)
+        if result != "due":
+            return result, detail
+        commit = host.commit_of(tag, host.WEBUI_REPO)
+        write_file(UNFINISHED_WEBUI, f"{tag} {commit}\n", 0o600)
     instances.restart_all(s, [], reg)   # first the one a failed run left at the commit
     for inst in users:
         if instances.installed_commit(inst.name, webui=True) != commit:
@@ -175,6 +182,7 @@ def update_webui(s: Settings, reg: Registry, *, dry_run: bool, manual: bool, now
             instances.install_webui(inst.name, commit)
             instances.restart_all(s, [inst], reg)
     host.write_release(tag, commit, host.WEBUI_RELEASE_FILE)
+    UNFINISHED_WEBUI.unlink(missing_ok=True)
     return "ok", f"updated to {tag}"
 
 
