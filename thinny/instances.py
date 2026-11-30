@@ -232,13 +232,19 @@ def update_policy(s: Settings, inst: Instance) -> None:
     elif kept.exists():   # also after a failure here: apply finishes it
         values = json.loads(kept.read_text(encoding="utf-8"))
         # A model of its own stays with its own provider and effort, but a provider pinned without a model is the one
-        # it went with. Hermes shows a group's model too, which leaves it the lock's provider and effort.
-        if "model.default" not in pinned_keys(s) and \
-                hermes(inst.name, ["config", "get", "model.default"], check=False).stdout.strip():
+        # it went with, unless it has one of its own too (WebUI's settings set both). Hermes shows a group's model
+        # too, which leaves it the lock's provider and effort.
+        if "model.default" not in pinned_keys(s) and own_config(inst.name, "model.default"):
+            provider = "model.default" not in values and not own_config(inst.name, "model.provider")
             values = {key: value for key, value in values.items()
-                      if key == "plugins.enabled" or key == "model.provider" and "model.default" not in values}
+                      if key == "plugins.enabled" or key == "model.provider" and provider}
         set_config(s, inst.name, values)
         kept.unlink()
+
+
+def own_config(name: str, key: str) -> str:
+    """The value of `key` in the instance's config, or its policy's when that pins it; "" when neither has it."""
+    return hermes(name, ["config", "get", key], check=False).stdout.strip()
 
 
 def locked_model(name: str, webui: bool = False) -> dict[str, str]:
@@ -815,7 +821,7 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
         if not inst.moved:  # a moved instance keeps its users' choices
             if not (s.model_lock or unlocked_webui):   # else the lock's: its group's, or its Hermes's default
                 s = dataclasses.replace(s, model_provider=str(group_model.get("provider", s.model_provider)))
-                s = dataclasses.replace(s, model=str(group_model["default"]) if "default" in group_model
+                s = dataclasses.replace(s, model=str(group_model["default"]) if group_model.get("default")
                                         else hermes_default_model(name, s.model_provider))
             # Piper (the phone's voice) speaks slowly at its own speed; lower is faster. In the Webapp's
             # chats, the Claude plugin (0.4) uses Claude Code's login only from a directory its setting names.
@@ -850,7 +856,7 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
         if unlocked_webui:
             print(f"{name} is not locked: WebUI can't keep a model lock. New chats start on {s.model}, but its users "
                   "can choose any model.")
-        elif not s.model_lock and inst.frontend == "webui" and "default" in group_model:
+        elif not s.model_lock and inst.frontend == "webui" and group_model.get("default"):
             print(group_model_note(name, s.model))
         elif not s.model_lock:
             print(f"{name} starts on {s.model}" + (f", which its group sets: thinny config edit --group {inst.group}"
@@ -982,7 +988,7 @@ def change_frontend(s: Settings, reg: Registry, name: str, frontend: str) -> Non
     elif before.model_lock:
         print(f"{name} is no longer locked: WebUI can't keep a model lock. New chats start on "
               f"{model_of(s, reg, name)[1]}, but its users can now choose any model.")
-    elif "default" in model_table(before.hermes):
+    elif model_table(before.hermes).get("default"):
         print(group_model_note(name, model_of(s, reg, name)[1]))
 
 

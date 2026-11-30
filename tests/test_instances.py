@@ -1219,15 +1219,21 @@ GROUP_NOTE = ("alice starts on hermes-4, its group's model. WebUI can't keep a g
               "it, and it won't follow the group's.")
 
 
-@pytest.mark.parametrize("model, provider", [(NOUS["model"], "nous"),
-                                             ("hermes-4", "openai-codex")])   # Hermes's model.default
-def test_a_new_webui_instance_in_a_group_that_sets_the_model_starts_on_it_as_its_own(incus, capsys, model, provider):
+@pytest.mark.parametrize("model, provider, default", [
+    (NOUS["model"], "nous", "hermes-4"),
+    ("hermes-4", "openai-codex", "hermes-4"),   # Hermes's model.default
+    ({"provider": "nous", "default": ""}, "nous", "hermes-4-default"),   # none: its Hermes's for the provider
+    ("", "openai-codex", "gpt-6-sol"),
+])
+def test_a_new_webui_instance_in_a_group_that_sets_the_model_starts_on_it_as_its_own(incus, capsys, model, provider,
+                                                                                      default):
+    incus.default_models["nous"] = "hermes-4-default"
     s = dataclasses.replace(S, groups={"sales": NOUS | {"model": model}})
     instances.add(s, Registry(), "alice", "local", frontend="webui", group="sales")
     assert host.policy_current(dataclasses.replace(s, hermes={"display": {"language": "cs"}}), "alice")
     config = incus.containers["alice"]["hermes_config"]
-    assert (config["model.provider"], config["model.default"]) == (provider, "hermes-4")
-    assert GROUP_NOTE in capsys.readouterr().out.splitlines()
+    assert (config["model.provider"], config["model.default"]) == (provider, default)
+    assert (GROUP_NOTE in capsys.readouterr().out.splitlines()) == (default == "hermes-4")
 
 
 @pytest.mark.parametrize("model, own", [(NOUS["model"], {"model.provider": "nous", "model.default": "hermes-4"}),
@@ -1259,15 +1265,17 @@ def test_a_member_of_a_group_with_an_empty_model_table_switches_to_webui_without
     assert "model.default" not in incus.containers["alice"]["hermes_config"]
 
 
-def test_a_member_switching_to_webui_keeps_its_own_model_with_the_provider_its_group_pins(incus):
+@pytest.mark.parametrize("own, provider", [({}, "nous"),   # its users' model, of nous's
+                                           ({"model.provider": "openrouter"}, "openrouter")])   # WebUI's both
+def test_a_member_switching_to_webui_keeps_its_own_model_with_the_provider_its_group_pins(incus, own, provider):
     s = dataclasses.replace(S, groups={"sales": {"model": {"provider": "nous"}}})
     alice = Instance("alice", 9120, "local", url="http://alice.localhost:9120/", state="active", group="sales")
     incus.containers["alice"] = {"state": "RUNNING", "devices": {}, "unit": True}
     instances.update_policy(s, alice)
-    incus.containers["alice"]["hermes_config"] = {"model.default": "hermes-4"}   # its users' choice, of nous's
+    incus.containers["alice"]["hermes_config"] = {"model.default": "hermes-4"} | own
     instances.change_frontend(s, Registry({"alice": alice}), "alice", "webui")
     config = incus.containers["alice"]["hermes_config"]
-    assert (config["model.provider"], config["model.default"]) == ("nous", "hermes-4")
+    assert (config["model.provider"], config["model.default"]) == (provider, "hermes-4")
 
 
 def test_chats_going_on_rebuild_their_prompts_after_a_restart(incus):
