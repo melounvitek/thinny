@@ -648,12 +648,13 @@ Every night at `hermes.update_time`, after the [backup](#backups) when it is on,
 1. Updates itself: it pulls the clone it was installed from (`git pull --ff-only`) and, on a new
    commit, runs its `install.sh`, which also applies `config.toml`. If that fails, the run stops
    there. A private clone needs read access without a password, such as a deploy key.
-2. Installs the latest stable Hermes release once it is `min_release_age_hours` old, with the
+2. Installs the latest stable Hermes release that is at least `min_release_age_hours` old (a newer
+   one waits for its turn without holding it back; never one older than the instances run), with the
    plugins from Hermes's catalog (the Claude plugin, the language pack) at the versions that
    release pins, and the built-ins a new thinny brings (the packages and plugins it gives every
    instance), which do not wait for a new release. It updates one instance at a time and stops at
    the first failure; the next run finishes the job.
-3. Does the same for WebUI's latest stable release, on the instances that use it. WebUI restarts
+3. Does the same for WebUI's stable releases, on the instances that use it. WebUI restarts
    with every gateway restart, which a new Hermes needs.
 4. Whatever came of steps 2 and 3, updates Claude Code and deletes the scheduled jobs' sessions
    older than 30 days in the active instances (Hermes's own retention, 90 days by default, still
@@ -666,7 +667,7 @@ steps 2 and 3 would do. The result is in `/var/lib/thinny/update-status.json`, t
 ```sh
 thinny update                   # thinny only
 thinny update --all             # steps 1-4, even with auto_update = false; no backup first
-thinny update --all --now       # the same, without waiting for min_release_age_hours
+thinny update --all --now       # the same with the latest releases, whatever their age
 thinny update --all --dry-run   # only report what --all would do to Hermes, WebUI and built-ins
 ```
 

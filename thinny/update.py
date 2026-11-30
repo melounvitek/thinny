@@ -108,18 +108,24 @@ def update_thinny() -> bool:
 
 def due(s: Settings, *, dry_run: bool, manual: bool, now: bool, repo: str = host.HERMES_REPO,
         path: Path | None = None) -> tuple[str, str, str]:
-    """(result, detail, tag) for the latest stable release (of Hermes, or of `repo` with its release in `path`):
-    up-to-date, waiting, available or due."""
-    tag, published = host.stable_releases(repo)[0]
+    """(result, detail, tag) for the latest stable release (of Hermes, or of `repo` with its release in `path`) that is
+    old enough, or with `now` the latest: up-to-date, waiting, available or due."""
+    releases = host.stable_releases(repo)
     running = (host.release(path) or ("nothing",))[0]
-    age = (dt.datetime.now(dt.UTC) - published).total_seconds() / 3600
-    log(f"{repo}: running: {running}; latest stable: {tag}, out {age:.0f} h")
+    ages = {tag: (dt.datetime.now(dt.UTC) - published).total_seconds() / 3600 for tag, published in releases}
+    tags = [tag for tag, _ in releases]
+    latest = tags[0]
+    log(f"{repo}: running: {running}; latest stable: {latest}, out {ages[latest]:.0f} h")
     if running == "nothing":
-        return "up-to-date", "no instance has Hermes yet", tag
-    if tag == running:
-        return "up-to-date", tag, tag
-    if age < s.min_release_age_hours and not now:
-        return "waiting", f"{tag} is {age:.0f} h old, waiting for {s.min_release_age_hours:.0f} h", tag
+        return "up-to-date", "no instance has Hermes yet", latest
+    if latest == running:
+        return "up-to-date", latest, latest
+    # Only those newer than the one running (all, when it is not listed). One too new yet does not hold back an older
+    # one that is old enough: WebUI often releases again within min_release_age_hours.
+    newer = tags[:tags.index(running)] if running in tags else tags
+    tag = next((tag for tag in newer if now or ages[tag] >= s.min_release_age_hours), None)
+    if tag is None:
+        return "waiting", f"{latest} is {ages[latest]:.0f} h old, waiting for {s.min_release_age_hours:.0f} h", latest
     if dry_run or not (s.auto_update or manual):
         return "available", tag + ("" if s.auto_update else "; automatic updates are off"), tag
     return "due", "", tag

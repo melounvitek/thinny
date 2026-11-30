@@ -15,17 +15,17 @@ S = Settings(model="m1", allowed_models=("m1",), lan_address="10.0.0.5")
 
 
 class Server:
-    """All instances run v1 (commit c1); v2 (commit c2) came out `age` hours ago. The same for WebUI: w1 (d1),
-    w2 (d2) `webui_age` hours ago. Installs and gateway restarts are recorded instead of run; `broken` instances
-    fail theirs."""
+    """All instances run v1 (commit c1), out long ago; v2 (commit c2) came out `age` hours ago, and v3 (c3)
+    `v3_age` hours ago, if set. The same for WebUI: w1 (d1), w2 (d2) `webui_age` hours ago, w3 (d3) `w3_age`.
+    Installs and gateway restarts are recorded instead of run; `broken` instances fail theirs."""
 
     def __init__(self, tmp_path):
         self.tmp = tmp_path
         self.calls = []
         self.release = ("v1", "c1")
         self.commits = {"alice": "c1", "bob": "c1", "carol": "c1"}
-        self.age = 72
-        self.webui_release, self.webui_commits, self.webui_age = ("w1", "d1"), {"bob": "d1"}, 72
+        self.age, self.v3_age = 72, None
+        self.webui_release, self.webui_commits, self.webui_age, self.w3_age = ("w1", "d1"), {"bob": "d1"}, 72, None
         self.broken = set()
         self.stops_after_checkout = set()   # their installer moves the checkout, then fails
         self.claude, self.claude_broken = [], set()   # Claude Code updates
@@ -76,10 +76,12 @@ def server(tmp_path, monkeypatch):
     webui = host.WEBUI_RELEASE_FILE
 
     def stable_releases(repo):
-        tag, age = ("w2", srv.webui_age) if repo == host.WEBUI_REPO else ("v2", srv.age)
-        return [(tag, dt.datetime.now(dt.UTC) - dt.timedelta(hours=age))]
+        ages = ({"w3": srv.w3_age, "w2": srv.webui_age, "w1": 500} if repo == host.WEBUI_REPO
+                else {"v3": srv.v3_age, "v2": srv.age, "v1": 500})
+        return [(tag, dt.datetime.now(dt.UTC) - dt.timedelta(hours=age)) for tag, age in ages.items() if age is not None]
     monkeypatch.setattr(host, "stable_releases", stable_releases)
-    monkeypatch.setattr(host, "commit_of", lambda tag, repo=None: {"v1": "c1", "v2": "c2", "w1": "d1", "w2": "d2"}[tag])
+    monkeypatch.setattr(host, "commit_of", lambda tag, repo=None: {
+        "v1": "c1", "v2": "c2", "v3": "c3", "w1": "d1", "w2": "d2", "w3": "d3"}[tag])
     monkeypatch.setattr(host, "release", lambda path=None: srv.webui_release if path == webui else srv.release)
     monkeypatch.setattr(host, "write_release", lambda tag, commit, path=None: setattr(
         srv, "webui_release" if path == webui else "release", (tag, commit)))
@@ -137,6 +139,31 @@ def test_instances_with_webui_get_its_latest_release_like_hermes(server, webui_a
     # only bob uses WebUI; its restart restarts WebUI too
     assert server.calls == (["webui bob d2", "restart bob"] if result == "ok" else [])
     assert server.webui_release == (("w2", "d2") if result == "ok" else ("w1", "d1"))
+
+
+# WebUI often releases again within min_release_age_hours: a release too new yet does not hold back an older one that
+# is old enough. One older than the release running (as after --now) is never installed.
+@pytest.mark.parametrize("running, w2_age, kw, detail, installed", [
+    (("w1", "d1"), 72, {}, "v2; WebUI updated to w2", "d2"),
+    (("w1", "d1"), 72, {"manual": True, "now": True}, "v2; WebUI updated to w3", "d3"),
+    (("w2", "d2"), 20, {}, "v2; WebUI w3 is 1 h old, waiting for 48 h", None),
+])
+def test_webui_gets_the_latest_release_that_is_old_enough(server, running, w2_age, kw, detail, installed):
+    server.release, server.commits = ("v2", "c2"), {"alice": "c2", "bob": "c2"}
+    server.webui_release, server.webui_commits["bob"] = running, running[1]
+    server.webui_age, server.w3_age = w2_age, 1
+    reg = registry()
+    reg.get("bob").frontend = "webui"
+    assert update.run(S, reg, **kw) == 0
+    assert server.status()["detail"] == detail
+    assert server.calls == ([f"webui bob {installed}", "restart bob"] if installed else [])
+
+
+def test_hermes_too_gets_the_latest_release_that_is_old_enough(server):
+    server.v3_age = 1
+    assert update.run(S, registry()) == 0
+    assert server.status()["detail"] == "updated to v2"
+    assert server.release == ("v2", "c2")
 
 
 def test_an_interrupted_webui_update_goes_on_the_next_night(server):
