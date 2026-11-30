@@ -258,6 +258,41 @@ def test_webui_members_of_a_group_that_sets_the_model_have_it_as_their_own(serve
         in capsys.readouterr().out.splitlines()
 
 
+def test_an_interrupted_unlock_keeps_the_locks_model_through_other_changes_or_gives_way_to_a_new_lock(server, incus,
+                                                                                                    monkeypatch):
+    reg, _ = server
+    # From before thinny left WebUI unlocked; its group pins an effort, which a WebUI member keeps pinned.
+    reg.instances["ivet"] = Instance("ivet", 9120, "local", state="active", frontend="webui", group="sales")
+    incus.containers["ivet"] = {"state": "RUNNING", "devices": {}}
+    s = dataclasses.replace(S, groups={"sales": {"agent": {"reasoning_effort": "low"}}})
+    host.write_policy(dataclasses.replace(LOCKED, groups=s.groups, hermes=s.groups["sales"]), "ivet")
+    set_config = instances.set_config
+
+    def failing(s, name, values):
+        raise CommandError("hermes config set -> exit 1")
+    monkeypatch.setattr(instances, "set_config", failing)
+    with pytest.raises(CommandError):
+        apply.apply(s)
+
+    monkeypatch.setattr(instances, "set_config", set_config)
+    s = dataclasses.replace(s, groups={"sales": {"agent": {"reasoning_effort": "medium"}}})   # meanwhile
+    apply.apply(s)
+    assert incus.containers["ivet"]["hermes_config"] == \
+        {key: value for key, value in LOCKS_MODEL.items() if key != "agent.reasoning_effort"}   # the group's
+
+    del incus.containers["ivet"]["hermes_config"]
+    reg.instances["ivet"].frontend, reg.instances["ivet"].group = "webapp", ""
+    apply.apply(LOCKED)
+    monkeypatch.setattr(instances, "set_config", failing)
+    with pytest.raises(CommandError):
+        apply.apply(S)
+    monkeypatch.setattr(instances, "set_config", set_config)
+    incus.calls.clear()
+    apply.apply(LOCKED)   # locked again before the handover: the lock pins what it would set
+    assert not incus.ran("hermes config set") and not (host.POLICIES / "ivet/starting-model.json").exists()
+    apply.apply(LOCKED)
+
+
 def test_running_instances_get_their_trace(server, incus):
     reg, _ = server
     reg.instances.update(alice=Instance("alice", 9120, "local", state="active"),

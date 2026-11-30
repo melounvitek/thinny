@@ -1230,8 +1230,10 @@ def test_a_new_webui_instance_in_a_group_that_sets_the_model_starts_on_it_as_its
     assert GROUP_NOTE in capsys.readouterr().out.splitlines()
 
 
-def test_a_member_of_a_group_that_sets_the_model_switches_to_webui_with_it_as_its_own(incus, capsys):
-    s = dataclasses.replace(S, groups={"sales": NOUS})
+@pytest.mark.parametrize("model, own", [(NOUS["model"], {"model.provider": "nous", "model.default": "hermes-4"}),
+                                        ("hermes-4", {"model.default": "hermes-4"})])   # Hermes's model.default
+def test_a_member_of_a_group_that_sets_the_model_switches_to_webui_with_it_as_its_own(incus, capsys, model, own):
+    s = dataclasses.replace(S, groups={"sales": NOUS | {"model": model}})
     alice = Instance("alice", 9120, "local", url="http://alice.localhost:9120/", state="active", group="sales")
     reg = Registry({"alice": alice})
     incus.containers["alice"] = {"state": "RUNNING", "devices": {}, "unit": True}
@@ -1239,7 +1241,7 @@ def test_a_member_of_a_group_that_sets_the_model_switches_to_webui_with_it_as_it
     instances.change_frontend(s, reg, "alice", "webui")
     assert host.policy_current(dataclasses.replace(s, hermes={"display": {"language": "cs"}}), "alice")
     config = incus.containers["alice"]["hermes_config"]
-    assert (config["model.provider"], config["model.default"]) == ("nous", "hermes-4")
+    assert {key: config.get(key) for key in ("model.provider", "model.default") if key in config} == own
     assert capsys.readouterr().out.splitlines()[-1] == GROUP_NOTE
 
     config["model.default"] = "hermes-4-mini"   # its users chose another

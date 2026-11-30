@@ -227,7 +227,9 @@ def update_policy(s: Settings, inst: Instance) -> None:
         for key in pinned_keys(s):
             hermes(inst.name, ["config", "unset", key], check=False)  # 1 when not set
     ensure_policy(s, inst)
-    if kept.exists():   # also after a failure here: apply finishes it
+    if kept.exists() and s.model_lock:   # locked again before the handover: the lock pins all of it
+        kept.unlink()
+    elif kept.exists():   # also after a failure here: apply finishes it
         values = json.loads(kept.read_text(encoding="utf-8"))
         # A model of its own stays with its own provider and effort, but a provider pinned without a model is the one
         # it went with. Hermes shows a group's model too, which leaves it the lock's provider and effort.
@@ -248,17 +250,22 @@ def locked_model(name: str, webui: bool = False) -> dict[str, str]:
     decode = json.JSONDecoder().raw_decode
     for line in path.read_text(encoding="utf-8").splitlines() if path.is_file() else []:
         if line.startswith('"'):
-            section = decode(line)[0]
+            section, end = decode(line)
+            values[section] = line[end + 1:]   # a table's values come on its own lines
         elif line.startswith('  "'):
             key, end = decode(line, 2)
             values[f"{section}.{key}"] = line[end + 1:]   # its value as JSON, if any
     plugins = json.loads(values.get("plugins.enabled", "[]"))
-    locked = "model-guard" in plugins   # the lock's own plugin
-    if not (locked or webui):
+    if "model-guard" in plugins:   # the lock's own plugin
+        keys = ("model.provider", "agent.reasoning_effort", "model.default")
+        kept = {"plugins.enabled": json.dumps([p for p in plugins if p != "model-guard"])}
+    elif webui:   # its group's model
+        keys, kept = ("model.provider", "model.default"), {}
+        if values.get("model", "").strip():   # Hermes's plain `model: "..."`
+            values["model.default"] = values["model"]
+    else:
         return {}
-    kept = {"plugins.enabled": json.dumps([p for p in plugins if p != "model-guard"])} if locked else {}
-    return kept | {key: json.loads(values[key]) for key in ("model.provider", "agent.reasoning_effort", "model.default")
-                   if key in values}
+    return kept | {key: json.loads(values[key]) for key in keys if key in values}
 
 
 def pinned_keys(s: Settings) -> list[str]:
