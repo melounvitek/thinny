@@ -110,7 +110,7 @@ def due(s: Settings, *, dry_run: bool, manual: bool, now: bool, repo: str = host
         path: Path | None = None) -> tuple[str, str, str]:
     """(result, detail, tag) for the latest stable release (of Hermes, or of `repo` with its release in `path`):
     up-to-date, waiting, available or due."""
-    tag, published = host.latest_release(repo)
+    tag, published = host.stable_releases(repo)[0]
     running = (host.release(path) or ("nothing",))[0]
     age = (dt.datetime.now(dt.UTC) - published).total_seconds() / 3600
     log(f"{repo}: running: {running}; latest stable: {tag}, out {age:.0f} h")

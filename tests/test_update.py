@@ -75,10 +75,10 @@ def server(tmp_path, monkeypatch):
     monkeypatch.setattr(instances, "RESTART_PENDING", tmp_path / "restart-pending")
     webui = host.WEBUI_RELEASE_FILE
 
-    def latest_release(repo):
+    def stable_releases(repo):
         tag, age = ("w2", srv.webui_age) if repo == host.WEBUI_REPO else ("v2", srv.age)
-        return tag, dt.datetime.now(dt.UTC) - dt.timedelta(hours=age)
-    monkeypatch.setattr(host, "latest_release", latest_release)
+        return [(tag, dt.datetime.now(dt.UTC) - dt.timedelta(hours=age))]
+    monkeypatch.setattr(host, "stable_releases", stable_releases)
     monkeypatch.setattr(host, "commit_of", lambda tag, repo=None: {"v1": "c1", "v2": "c2", "w1": "d1", "w2": "d2"}[tag])
     monkeypatch.setattr(host, "release", lambda path=None: srv.webui_release if path == webui else srv.release)
     monkeypatch.setattr(host, "write_release", lambda tag, commit, path=None: setattr(
@@ -221,7 +221,7 @@ def test_an_interrupted_update_is_finished_without_github(server, monkeypatch):
 
     def offline():
         raise OSError("GitHub is down")
-    monkeypatch.setattr(host, "latest_release", offline)
+    monkeypatch.setattr(host, "stable_releases", offline)
     server.broken.clear()
     server.calls.clear()
     assert update.run(dataclasses.replace(S, auto_update=False), registry()) == 0

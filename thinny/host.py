@@ -43,10 +43,12 @@ def _github(repo: str, path: str) -> dict:
         return json.load(r)
 
 
-def latest_release(repo: str = HERMES_REPO) -> tuple[str, dt.datetime]:
-    """Tag and publication time of the latest stable release (of Hermes, or `repo`)."""
-    data = _github(repo, "/releases/latest")
-    return data["tag_name"], dt.datetime.fromisoformat(data["published_at"].replace("Z", "+00:00"))
+def stable_releases(repo: str = HERMES_REPO) -> list[tuple[str, dt.datetime]]:
+    """Tags and publication times of the recent stable releases (of Hermes, or `repo`), the latest first. GitHub lists
+    them in another order than they came out, with prereleases among them."""
+    releases = [(r["tag_name"], dt.datetime.fromisoformat(r["published_at"].replace("Z", "+00:00")))
+                for r in _github(repo, "/releases?per_page=100") if not (r["draft"] or r["prerelease"])]
+    return sorted(releases, key=lambda release: release[1], reverse=True)
 
 
 def commit_of(tag: str, repo: str = HERMES_REPO) -> str:
@@ -65,7 +67,7 @@ def release(path: Path | None = None) -> tuple[str, str] | None:
 
 def first_release(repo: str = HERMES_REPO, path: Path | None = None) -> tuple[str, str]:
     """The latest stable release becomes the one all instances run."""
-    tag, _ = latest_release(repo)
+    tag, _ = stable_releases(repo)[0]
     write_release(tag, commit_of(tag, repo), path)
     return release(path)
 
