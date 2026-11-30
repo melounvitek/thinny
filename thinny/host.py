@@ -45,7 +45,8 @@ def _github(repo: str, path: str) -> dict:
 
 def stable_releases(repo: str = HERMES_REPO) -> list[tuple[str, dt.datetime]]:
     """Tags and publication times of the recent stable releases (of Hermes, or `repo`), the latest first. GitHub lists
-    them in another order than they came out, with prereleases among them."""
+    them in another order than they came out, with prereleases among them. Their tags tell no order: Hermes's were
+    dates (v2026.9.24) before v0.21.6."""
     releases = [(r["tag_name"], dt.datetime.fromisoformat(r["published_at"].replace("Z", "+00:00")))
                 for r in _github(repo, "/releases?per_page=100") if not (r["draft"] or r["prerelease"])]
     return sorted(releases, key=lambda release: release[1], reverse=True)

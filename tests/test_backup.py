@@ -321,6 +321,7 @@ def server(nas, incus, tmp_path, monkeypatch):
         monkeypatch.setattr(module, "STATE_DIR", state, raising=False)
     monkeypatch.setattr(backup, "STATUS_FILE", state / "backup-status.json")
     monkeypatch.setattr(update, "UNFINISHED", state / "update-unfinished")
+    monkeypatch.setattr(update, "UNFINISHED_WEBUI", state / "update-unfinished-webui")
     monkeypatch.setattr(export, "EXPORTS", state / "exports")
     ca = tmp_path / "caddy/.local/share/caddy/pki/authorities/local"   # as deep as Caddy's
     monkeypatch.setattr(host, "caddy_root_ca", lambda: ca / "root.crt")
@@ -675,9 +676,11 @@ def test_a_new_server_gets_the_old_ones_settings_and_instances_as_they_were(old_
 
 def test_after_an_unfinished_update_every_instance_goes_to_its_release(server, nas, incus, tmp_path):
     update.UNFINISHED.write_text("v3 c3 bob\n")   # alice may be at v3 already, so none may stay at v2
+    update.UNFINISHED_WEBUI.write_text("w3 d3\n")   # the same for WebUI
     backup.create(S, server)
     backup.restore_all(S, new_server(incus, tmp_path))
     assert host.RELEASE_FILE.read_text() == "v3 c3\n" and not update.UNFINISHED.exists()
+    assert host.WEBUI_RELEASE_FILE.read_text() == "w3 d3\n" and not update.UNFINISHED_WEBUI.exists()
 
 
 def test_a_restore_of_everything_cut_short_goes_on_where_it_stopped(old_server, nas, incus, tmp_path):

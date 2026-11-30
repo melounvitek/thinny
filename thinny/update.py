@@ -114,18 +114,20 @@ def due(s: Settings, *, dry_run: bool, manual: bool, now: bool, repo: str = host
     old enough, or with `now` the latest: up-to-date, waiting, available or due."""
     releases = host.stable_releases(repo)
     running = (host.release(path) or ("nothing",))[0]
+    clock = dt.datetime.now(dt.UTC)
     latest, published = releases[0]
-    age = (dt.datetime.now(dt.UTC) - published).total_seconds() / 3600
+    age = (clock - published).total_seconds() / 3600
     log(f"{repo}: running: {running}; latest stable: {latest}, out {age:.0f} h")
     if running == "nothing":
         return "up-to-date", "no instance has Hermes yet", latest
-    if latest == running:
-        return "up-to-date", latest, latest
-    # Only one out after the one running (any, when it is not listed). One too new yet does not hold back an older
-    # one that is old enough: WebUI often releases again within min_release_age_hours.
-    since = dict(releases).get(running)
-    old_enough = dt.datetime.now(dt.UTC) - dt.timedelta(hours=s.min_release_age_hours)
-    tag = next((tag for tag, out in releases if (since is None or out > since) and (now or out <= old_enough)), None)
+    since = dict(releases).get(running)   # None when GitHub lists it no longer
+    newer = [(tag, out) for tag, out in releases if since is None or out > since]
+    if not newer:
+        return "up-to-date", running, running
+    # One too new yet does not hold back an older one that is old enough: WebUI often releases again within
+    # min_release_age_hours.
+    old_enough = clock - dt.timedelta(hours=s.min_release_age_hours)
+    tag = next((tag for tag, out in newer if now or out <= old_enough), None)
     if tag is None:
         return "waiting", f"{latest} is {age:.0f} h old, waiting for {s.min_release_age_hours:.0f} h", latest
     if dry_run or not (s.auto_update or manual):

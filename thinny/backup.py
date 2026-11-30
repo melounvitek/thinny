@@ -504,7 +504,8 @@ def restore_files(root: Path) -> None:
         if old(folder).exists():
             shutil.copytree(old(folder), folder, dirs_exist_ok=True)
     for path, into in ((host.RELEASE_FILE, host.RELEASE_FILE), (host.WEBUI_RELEASE_FILE, host.WEBUI_RELEASE_FILE),
-                       (update.UNFINISHED, host.RELEASE_FILE)):   # its "<tag> <commit> [<instance>]"
+                       (update.UNFINISHED, host.RELEASE_FILE),   # its "<tag> <commit> [<instance>]"
+                       (update.UNFINISHED_WEBUI, host.WEBUI_RELEASE_FILE)):
         if old(path).exists():
             host.write_release(*old(path).read_text().split()[:2], into)
     reg = Registry.load(old(STATE_DIR / "instances.json"))
