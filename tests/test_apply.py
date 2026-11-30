@@ -206,7 +206,7 @@ def test_an_apply_that_failed_after_unlocking_an_instance_still_gives_it_the_loc
     assert restarted == ["alice", "alice"]
 
 
-def test_webui_instances_have_no_model_lock_and_keep_their_model(server, incus):
+def test_webui_instances_have_no_model_lock_and_keep_their_model(server, incus, capsys):
     reg, restarted = server
     # From before thinny left WebUI unlocked: ivet with a lock of her own and the model her users set in WebUI,
     # bob under the server's lock without one (Hermes dropped it from his config).
@@ -229,6 +229,10 @@ def test_webui_instances_have_no_model_lock_and_keep_their_model(server, incus):
     assert incus.containers["ivet"]["hermes_config"] == own
     assert incus.containers["bob"]["hermes_config"] == LOCKS_MODEL
     assert sorted(restarted) == ["bob", "ivet"]
+    # ivet's lock is her own, from before: no server's lock is lifted for her
+    assert "The server's model lock doesn't apply to WebUI instances: bob" in capsys.readouterr().out.splitlines()
+    apply.apply(S)
+    assert "WebUI" not in capsys.readouterr().out
 
 
 def test_running_instances_get_their_trace(server, incus):

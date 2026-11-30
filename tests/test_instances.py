@@ -1190,6 +1190,25 @@ def test_a_locked_instance_switches_to_webui_unlocked_on_its_locks_model(incus, 
     assert capsys.readouterr().out.splitlines() == ["alice: Webapp at http://alice.localhost:9120/", back]
 
 
+def test_a_webui_instance_cannot_be_locked(incus, gateways):
+    reg = Registry({"alice": Instance("alice", 9120, "local", state="active", frontend="webui")})
+    with pytest.raises(CommandError, match=re.escape(
+            "alice uses WebUI, which can't keep a model lock. To lock it, switch it to the Webapp first: "
+            "thinny instance frontend alice webapp")):
+        instances.lock(S, reg, "alice", ["m2"])
+    assert reg.get("alice").lock is None and not incus.calls
+
+
+def test_a_new_webui_instance_under_the_servers_lock_starts_unlocked_on_its_model(incus, capsys):
+    instances.add(LOCKED, Registry(), "alice", "local", frontend="webui")
+    assert host.policy_current(dataclasses.replace(LOCKED, model_lock=False), "alice")
+    config = incus.containers["alice"]["hermes_config"]
+    assert (config["model.provider"], config["model.default"]) == ("openai-codex", "m1")
+    assert not incus.ran(instances.DEFAULT_MODEL)
+    assert "alice is not locked: WebUI can't keep a model lock. New chats start on m1, but its users can choose " \
+           "any model." in capsys.readouterr().out.splitlines()
+
+
 def test_chats_going_on_rebuild_their_prompts_after_a_restart(incus):
     alice = Instance("alice", 9120, "local", state="active")
     incus.containers["alice"] = {"state": "RUNNING", "devices": {}, "unit": True}

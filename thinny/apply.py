@@ -51,4 +51,6 @@ def apply(s: Settings) -> None:
     reg.save()
     host.reconcile_access(s, reg)
     instances.restart_all(s, [], reg)
+    if s.model_lock and (webui := [inst.name for inst in active if inst.frontend == "webui" and inst.lock is None]):
+        print(f"The server's model lock doesn't apply to WebUI instances: {', '.join(webui)}")
     log("applied")

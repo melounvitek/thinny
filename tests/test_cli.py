@@ -767,6 +767,14 @@ def test_commands_take_the_active_instances_of_a_group(sales):
                      ("move", ["alice", "dave"], "new")]
 
 
+def test_locking_a_group_skips_its_webui_instances_and_names_them(sales, capsys):
+    reg = Registry.load()
+    reg.get("alice").frontend = "webui"
+    assert cli.main(["instance", "lock", "m2", "--group", "sales"]) == 0
+    assert sales == [("lock", "dave", ["m2"])]
+    assert capsys.readouterr().out == "Not locked, as they use WebUI, which can't keep a model lock: alice\n"
+
+
 @pytest.mark.parametrize("args, message", [
     (["restart", "carol", "--group", "sales"], "name the instances, or give --group"),   # not both
     (["restart", "--group", ""], "name the instances, or give --group"),   # not every instance

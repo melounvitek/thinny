@@ -361,8 +361,13 @@ def main(argv: list[str] | None = None) -> int:
             elif command == "instance lock":
                 if a.group and a.name:   # with --group, each is a model
                     a.name, a.models = None, [a.name, *a.models]
-                for name in chosen(reg, [a.name] if a.name else [], a.group):
-                    instances.lock(s, reg, name, a.models)
+                names = chosen(reg, [a.name] if a.name else [], a.group)
+                webui = [name for name in names if a.group and reg.get(name).frontend == "webui"]
+                for name in names:
+                    if name not in webui:
+                        instances.lock(s, reg, name, a.models)
+                if webui:
+                    print(f"Not locked, as they use WebUI, which can't keep a model lock: {', '.join(webui)}")
             elif command == "instance unlock":
                 for name in chosen(reg, [a.name] if a.name else [], a.group):
                     instances.unlock(s, reg, name)

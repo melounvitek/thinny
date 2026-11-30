@@ -759,6 +759,7 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
     inst.access, inst.url = access, url if access == "url" else ""
     inst.frontend = frontend or inst.frontend
     inst.group = inst.group if group is None else group
+    unlocked_webui = s.model_lock and inst.frontend == "webui"   # starts on the server's lock's model, unlocked
     s = settings_for(s, inst)
     reg.save()
 
@@ -785,7 +786,7 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
         reg.save()
         configure_webapp(s, inst)
         if not inst.moved:  # a moved instance keeps its users' choices
-            if not s.model_lock:   # else the lock's: its group's, or its Hermes's default for its provider
+            if not (s.model_lock or unlocked_webui):   # else the lock's: its group's, or its Hermes's default
                 s = dataclasses.replace(s, model=str(s.hermes["model"]["default"]) if "model.default" in pinned_keys(s)
                                         else hermes_default_model(name, s.model_provider))
             # Piper (the phone's voice) speaks slowly at its own speed; lower is faster. In the Webapp's
@@ -818,7 +819,10 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
               f"thinny instance login {name}")
     else:
         print(f"Next: sign {name} in to {s.model_provider} before handing over: thinny instance login {name}")
-        if not s.model_lock:
+        if unlocked_webui:
+            print(f"{name} is not locked: WebUI can't keep a model lock. New chats start on {s.model}, but its users "
+                  "can choose any model.")
+        elif not s.model_lock:
             print(f"{name} starts on {s.model}" + (f", which its group sets: thinny config edit --group {inst.group}"
                   if "model.default" in pinned_keys(s) else
                   f". To pick another once it is signed in: thinny instance model {name} <model>"))
@@ -979,6 +983,9 @@ def model_of(s: Settings, reg: Registry, name: str) -> tuple[str, str]:
 def lock(s: Settings, reg: Registry, name: str, models: list[str]) -> None:
     """Lock the instance to these models (or the one it uses) of the provider it uses, whatever the server's lock."""
     inst = _active(reg, name)
+    if inst.frontend == "webui":
+        raise CommandError(f"{name} uses WebUI, which can't keep a model lock. To lock it, switch it to the Webapp "
+                           f"first: thinny instance frontend {name} webapp")
     provider, model = model_of(s, reg, name)
     if not (models or model):
         raise CommandError(f"{name} has no model of its own: name the models: thinny instance lock {name} <model> ...")
