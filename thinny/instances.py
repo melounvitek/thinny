@@ -261,8 +261,9 @@ def locked_model(name: str, webui: bool = False) -> dict[str, str]:
         kept = {"plugins.enabled": json.dumps([p for p in plugins if p != "model-guard"])}
     elif webui:   # its group's model
         keys, kept = ("model.provider", "model.default"), {}
-        if values.get("model", "").strip():   # Hermes's plain `model: "..."`
-            values["model.default"] = values["model"]
+        model = json.loads(values.get("model") or "null")
+        if isinstance(model, str) and model:   # Hermes's plain `model: "..."`, not an empty table
+            values["model.default"] = json.dumps(model)
     else:
         return {}
     return kept | {key: json.loads(values[key]) for key in keys if key in values}

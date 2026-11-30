@@ -1250,6 +1250,15 @@ def test_a_member_of_a_group_that_sets_the_model_switches_to_webui_with_it_as_it
     assert config["model.default"] == "hermes-4-mini"
 
 
+def test_a_member_of_a_group_with_an_empty_model_table_switches_to_webui_without_a_model_from_it(incus):
+    s = dataclasses.replace(S, groups={"sales": {"model": {}}})
+    alice = Instance("alice", 9120, "local", url="http://alice.localhost:9120/", state="active", group="sales")
+    incus.containers["alice"] = {"state": "RUNNING", "devices": {}, "unit": True}
+    instances.update_policy(s, alice)
+    instances.change_frontend(s, Registry({"alice": alice}), "alice", "webui")
+    assert "model.default" not in incus.containers["alice"]["hermes_config"]
+
+
 def test_a_member_switching_to_webui_keeps_its_own_model_with_the_provider_its_group_pins(incus):
     s = dataclasses.replace(S, groups={"sales": {"model": {"provider": "nous"}}})
     alice = Instance("alice", 9120, "local", url="http://alice.localhost:9120/", state="active", group="sales")
