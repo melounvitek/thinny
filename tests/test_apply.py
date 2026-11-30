@@ -1,5 +1,6 @@
 import dataclasses
 import io
+import json
 import subprocess
 import tomllib
 
@@ -155,7 +156,9 @@ def test_apply_keeps_the_locks_instances_have_on_their_own(server, incus):
     assert host.policy_current(S, "bob") and host.policy_current(LOCKED, "carol")
 
 
-LOCKS_MODEL = {"model.provider": "openai-codex", "agent.reasoning_effort": "high", "model.default": "m1"}
+# With the plugins the lock turned on but its guard: a phone line, for one, stops without them.
+LOCKS_PLUGINS = {"plugins.enabled": json.dumps(["hermes-lang-cs", *(name for name, _ in render.PLUGINS)])}
+LOCKS_MODEL = LOCKS_PLUGINS | {"model.provider": "openai-codex", "agent.reasoning_effort": "high", "model.default": "m1"}
 
 
 def test_turning_the_model_lock_off_leaves_instances_on_the_locks_model(server, incus):
@@ -177,7 +180,7 @@ def test_turning_the_model_lock_off_leaves_instances_on_the_locks_model(server, 
     assert incus.containers["alice"]["hermes_config"] == LOCKS_MODEL
     assert "hermes_config" not in incus.containers["bob"]   # still on its own lock
     assert incus.containers["carol"]["hermes_config"] == {"model.provider": "nous", "model.default": "hermes-4"}
-    assert incus.containers["dave"]["hermes_config"] == {"model.default": "gpt-5.5"}
+    assert incus.containers["dave"]["hermes_config"] == {"model.default": "gpt-5.5"} | LOCKS_PLUGINS
     assert restarted == ["alice", "bob", "dave"]   # bob: the server's effort changed
 
     incus.containers["alice"]["hermes_config"]["model.default"] = "gpt-5.5"   # its users chose another
@@ -226,11 +229,10 @@ def test_webui_instances_have_no_model_lock_and_keep_their_model(server, incus, 
     unlocked = dataclasses.replace(LOCKED, model_lock=False)
     assert host.policy_current(unlocked, "ivet") and host.policy_current(unlocked, "bob")
     assert host.policy_current(LOCKED, "carol")
-    assert incus.containers["ivet"]["hermes_config"] == own
+    assert incus.containers["ivet"]["hermes_config"] == own | LOCKS_PLUGINS
     assert incus.containers["bob"]["hermes_config"] == LOCKS_MODEL
     assert sorted(restarted) == ["bob", "ivet"]
-    # ivet's lock is her own, from before: no server's lock is lifted for her
-    assert "The server's model lock doesn't apply to WebUI instances: bob" in capsys.readouterr().out.splitlines()
+    assert "The server's model lock doesn't apply to WebUI instances: ivet, bob" in capsys.readouterr().out.splitlines()
     apply.apply(S)
     assert "WebUI" not in capsys.readouterr().out
 

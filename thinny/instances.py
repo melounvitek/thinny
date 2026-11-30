@@ -192,7 +192,7 @@ def settings_for(s: Settings, inst: Instance) -> Settings:
         hint = "\n\n".join(filter(None, [groups, render.mail_hint(inst.mailbox, HIMALAYA_BIN)]))
         s = dataclasses.replace(s, hermes=render.merged(s.hermes, {"agent": {"environment_hint": hint}}))
     if inst.frontend == "webui":
-        model = {key: value for key, value in s.hermes.get("model", {}).items() if key not in ("provider", "default")}
+        model = {key: value for key, value in model_table(s.hermes).items() if key not in ("provider", "default")}
         hermes = {key: value for key, value in s.hermes.items() if key != "model"} | ({"model": model} if model else {})
         return dataclasses.replace(s, model_lock=False, hermes=hermes)
     if inst.lock is None:
@@ -203,10 +203,16 @@ def settings_for(s: Settings, inst: Instance) -> Settings:
                                allowed_models=tuple(inst.lock))
 
 
+def model_table(hermes: dict) -> dict:
+    """The `model` table of Hermes settings, such as a group's: Hermes reads `model = "..."` as its default."""
+    model = hermes.get("model", {})
+    return model if isinstance(model, dict) else {"default": model}
+
+
 def update_policy(s: Settings, inst: Instance) -> None:
     """The instance's policy as the settings and its own lock say; a change restarts its gateway. One that unlocks
     it leaves it on the model it was locked to (WebUI also on its group's), in its own config (unless it has one),
-    for its users to change."""
+    for its users to change, and keeps on the plugins the lock turned on."""
     s = settings_for(s, inst)
     kept = host.POLICIES / inst.name / "starting-model.json"   # that model, until its own config has it
     if not host.policy_current(s, inst.name):
@@ -222,17 +228,21 @@ def update_policy(s: Settings, inst: Instance) -> None:
             hermes(inst.name, ["config", "unset", key], check=False)  # 1 when not set
     ensure_policy(s, inst)
     if kept.exists():   # also after a failure here: apply finishes it
-        # Unless it has a model of its own; Hermes shows a group's too, which leaves it the lock's provider and effort.
-        if "model.default" in pinned_keys(s) or \
-                not hermes(inst.name, ["config", "get", "model.default"], check=False).stdout.strip():
-            set_config(s, inst.name, json.loads(kept.read_text(encoding="utf-8")))
+        values = json.loads(kept.read_text(encoding="utf-8"))
+        # A model of its own stays with its own provider and effort, but a provider pinned without a model is the one
+        # it went with. Hermes shows a group's model too, which leaves it the lock's provider and effort.
+        if "model.default" not in pinned_keys(s) and \
+                hermes(inst.name, ["config", "get", "model.default"], check=False).stdout.strip():
+            values = {key: value for key, value in values.items()
+                      if key == "plugins.enabled" or key == "model.provider" and "model.default" not in values}
+        set_config(s, inst.name, values)
         kept.unlink()
 
 
 def locked_model(name: str, webui: bool = False) -> dict[str, str]:
-    """The model the instance's policy locks it to (`webui`: or pins as its group's), as starting_model has it
-    ({}: none), read back from the lines render.to_yaml wrote. model.default last: until it is set, a repeat sets
-    the others again."""
+    """The model the instance's policy locks it to, and the plugins the lock turns on but its guard (`webui`: or the
+    model it pins as its group's), as set_config takes them ({}: none), read back from the lines render.to_yaml
+    wrote. model.default last: until it is set, a repeat sets the others again."""
     path = host.POLICIES / name / "config.yaml"
     values, section = {}, ""
     decode = json.JSONDecoder().raw_decode
@@ -242,10 +252,13 @@ def locked_model(name: str, webui: bool = False) -> dict[str, str]:
         elif line.startswith('  "'):
             key, end = decode(line, 2)
             values[f"{section}.{key}"] = line[end + 1:]   # its value as JSON, if any
-    if not webui and "model-guard" not in json.loads(values.get("plugins.enabled", "[]")):   # the lock's own plugin
+    plugins = json.loads(values.get("plugins.enabled", "[]"))
+    locked = "model-guard" in plugins   # the lock's own plugin
+    if not (locked or webui):
         return {}
-    return {key: json.loads(values[key]) for key in ("model.provider", "agent.reasoning_effort", "model.default")
-            if key in values}
+    kept = {"plugins.enabled": json.dumps([p for p in plugins if p != "model-guard"])} if locked else {}
+    return kept | {key: json.loads(values[key]) for key in ("model.provider", "agent.reasoning_effort", "model.default")
+                   if key in values}
 
 
 def pinned_keys(s: Settings) -> list[str]:
@@ -766,7 +779,7 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
     inst.group = inst.group if group is None else group
     unlocked_webui = s.model_lock and inst.frontend == "webui"   # starts on the server's lock's model, unlocked
     s = settings_for(s, inst)
-    group_model = s.groups[inst.group].get("model", {}) if inst.group else {}   # for WebUI, not pinned
+    group_model = model_table(s.groups[inst.group]) if inst.group else {}   # for WebUI, not pinned
     reg.save()
 
     with step(f"{name}: container {inst.address}"):
@@ -961,7 +974,7 @@ def change_frontend(s: Settings, reg: Registry, name: str, frontend: str) -> Non
     elif before.model_lock:
         print(f"{name} is no longer locked: WebUI can't keep a model lock. New chats start on "
               f"{model_of(s, reg, name)[1]}, but its users can now choose any model.")
-    elif "default" in before.hermes.get("model", {}):
+    elif "default" in model_table(before.hermes):
         print(group_model_note(name, model_of(s, reg, name)[1]))
 
 

@@ -303,8 +303,6 @@ thinny instance restart --group sales   # instead of names: resize, login, model
   `~/.config/hermes-webui.env`, also while it uses the Webapp. Its agent can read it there (under
   WebUI also from its environment), so it could end up in a chat, and at the model provider.
   `reset-password` signs everyone out of WebUI, but its public share links stay.
-- WebUI's model picker ignores the model lock and lists every model; the model guard refuses
-  chats with the others, but not WebUI's chat titles.
 - Run `login` before the hand-over. Enter takes the provider `alice` uses; with the model lock,
   `login` signs in to the lock's provider without asking. Whoever uses `alice` signs in with their
   own account: with OpenAI's code within about 15 minutes; with Anthropic's link, they send you the
@@ -346,7 +344,7 @@ thinny instance restart --group sales   # instead of names: resize, login, model
   the files take).
 - `lock` keeps the provider `alice` uses and allows the models given, the first by default; it
   pins effort and plugins as the server's lock does. `unlock` leaves `alice` on the model it was
-  locked to, for its users to change. Either stays whatever `policy.model_lock` says. The model
+  locked to, for its users to change, and on the lock's plugins but the guard. Either stays whatever `policy.model_lock` says. The model
   picker keeps showing every model; the model guard refuses the others.
 - `model` sets the model `alice`'s new chats start on, in its own config, at once (no restart); its
   users can still choose others. Hermes must offer it to `alice`, as its model picker does: a model
