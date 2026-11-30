@@ -1,4 +1,5 @@
 import dataclasses
+import datetime as dt
 import json
 import subprocess
 
@@ -128,3 +129,24 @@ def test_what_tailscale_serves_is_known_or_an_error(monkeypatch, out, code):
     monkeypatch.setattr(host, "run", run)
     with pytest.raises(CommandError, match="tailscale serve status --json"):
         host.tailscale_served_ports()
+
+
+def test_stable_releases_are_newest_first_without_prereleases_or_drafts(monkeypatch):
+    # WebUI's list (2026-11-30) mixes in prereleases, and lists releases in another order than they came out.
+    listed = [("v0.52.753", "2026-11-29T21:02:57Z", False, False),
+              ("exp-v0.52.763", "2026-11-28T20:47:18Z", True, False),
+              ("v0.52.735", "2026-11-26T21:40:00Z", False, False),
+              ("v0.52.741", "2026-11-28T09:04:20Z", False, False),
+              ("v0.52.770", None, False, True)]
+    paths = []
+
+    def github(repo, path):
+        paths.append((repo, path))
+        return [{"tag_name": tag, "published_at": published, "prerelease": pre, "draft": draft}
+                for tag, published, pre, draft in listed]
+    monkeypatch.setattr(host, "_github", github)
+    assert host.stable_releases(host.WEBUI_REPO) == [
+        ("v0.52.753", dt.datetime(2026, 11, 29, 21, 2, 57, tzinfo=dt.UTC)),
+        ("v0.52.741", dt.datetime(2026, 11, 28, 9, 4, 20, tzinfo=dt.UTC)),
+        ("v0.52.735", dt.datetime(2026, 11, 26, 21, 40, tzinfo=dt.UTC))]
+    assert paths == [(host.WEBUI_REPO, "/releases?per_page=100")]
