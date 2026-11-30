@@ -181,8 +181,8 @@ def devices(name: str) -> dict[str, dict[str, str]]:
 
 def settings_for(s: Settings, inst: Instance) -> Settings:
     """The settings with the Hermes settings of the instance's group and its mailbox, and its own model lock, when it
-    has them. Never a lock for WebUI: it reads only the instance's own config, where Hermes keeps nothing the
-    policy pins, so it would start new chats on a model of its own choosing."""
+    has them. For WebUI, never a lock nor its group's model: it reads only the instance's own config, where Hermes
+    keeps nothing the policy pins, so it would start new chats on a model of its own choosing."""
     if inst.group:
         if inst.group not in s.groups:
             raise CommandError(f"{inst.name} is in the group {inst.group}, but {group_file(inst.group)} is missing")
@@ -192,7 +192,9 @@ def settings_for(s: Settings, inst: Instance) -> Settings:
         hint = "\n\n".join(filter(None, [groups, render.mail_hint(inst.mailbox, HIMALAYA_BIN)]))
         s = dataclasses.replace(s, hermes=render.merged(s.hermes, {"agent": {"environment_hint": hint}}))
     if inst.frontend == "webui":
-        return dataclasses.replace(s, model_lock=False)
+        model = {key: value for key, value in s.hermes.get("model", {}).items() if key not in ("provider", "default")}
+        hermes = {key: value for key, value in s.hermes.items() if key != "model"} | ({"model": model} if model else {})
+        return dataclasses.replace(s, model_lock=False, hermes=hermes)
     if inst.lock is None:
         return s
     if not inst.lock:
@@ -203,14 +205,15 @@ def settings_for(s: Settings, inst: Instance) -> Settings:
 
 def update_policy(s: Settings, inst: Instance) -> None:
     """The instance's policy as the settings and its own lock say; a change restarts its gateway. One that unlocks
-    it leaves it on the model it was locked to, in its own config (unless it has one), for its users to change."""
+    it leaves it on the model it was locked to (WebUI also on its group's), in its own config (unless it has one),
+    for its users to change."""
     s = settings_for(s, inst)
-    kept = host.POLICIES / inst.name / "starting-model.json"   # the lock's model, until its own config has it
+    kept = host.POLICIES / inst.name / "starting-model.json"   # that model, until its own config has it
     if not host.policy_current(s, inst.name):
         if inst.state == "active":
             log(f"{inst.name}: its policy changes: its gateway restarts")
             mark_restart([inst.name])  # before the change, so a failure keeps the intent
-            if not s.model_lock and (model := locked_model(inst.name)):
+            if not s.model_lock and (model := locked_model(inst.name, webui=inst.frontend == "webui")):
                 write_file(kept, json.dumps(model))   # before the policy, its only record, changes
         # Before the policy pins them: Hermes drops pinned keys from an instance's config whenever it saves it,
         # writes a `model:` section left empty as invalid YAML (v0.23.1), and refuses to unset them once pinned.
@@ -226,9 +229,10 @@ def update_policy(s: Settings, inst: Instance) -> None:
         kept.unlink()
 
 
-def locked_model(name: str) -> dict[str, str]:
-    """The model the instance's policy locks it to, as starting_model has it ({}: none), read back from the lines
-    render.to_yaml wrote. model.default last: until it is set, a repeat sets the others again."""
+def locked_model(name: str, webui: bool = False) -> dict[str, str]:
+    """The model the instance's policy locks it to (`webui`: or pins as its group's), as starting_model has it
+    ({}: none), read back from the lines render.to_yaml wrote. model.default last: until it is set, a repeat sets
+    the others again."""
     path = host.POLICIES / name / "config.yaml"
     values, section = {}, ""
     decode = json.JSONDecoder().raw_decode
@@ -238,9 +242,10 @@ def locked_model(name: str) -> dict[str, str]:
         elif line.startswith('  "'):
             key, end = decode(line, 2)
             values[f"{section}.{key}"] = line[end + 1:]   # its value as JSON, if any
-    if "model-guard" not in json.loads(values.get("plugins.enabled", "[]")):   # the lock's own plugin
+    if not webui and "model-guard" not in json.loads(values.get("plugins.enabled", "[]")):   # the lock's own plugin
         return {}
-    return {key: json.loads(values[key]) for key in ("model.provider", "agent.reasoning_effort", "model.default")}
+    return {key: json.loads(values[key]) for key in ("model.provider", "agent.reasoning_effort", "model.default")
+            if key in values}
 
 
 def pinned_keys(s: Settings) -> list[str]:
@@ -761,6 +766,7 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
     inst.group = inst.group if group is None else group
     unlocked_webui = s.model_lock and inst.frontend == "webui"   # starts on the server's lock's model, unlocked
     s = settings_for(s, inst)
+    group_model = s.groups[inst.group].get("model", {}) if inst.group else {}   # for WebUI, not pinned
     reg.save()
 
     with step(f"{name}: container {inst.address}"):
@@ -787,7 +793,8 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
         configure_webapp(s, inst)
         if not inst.moved:  # a moved instance keeps its users' choices
             if not (s.model_lock or unlocked_webui):   # else the lock's: its group's, or its Hermes's default
-                s = dataclasses.replace(s, model=str(s.hermes["model"]["default"]) if "model.default" in pinned_keys(s)
+                s = dataclasses.replace(s, model_provider=str(group_model.get("provider", s.model_provider)))
+                s = dataclasses.replace(s, model=str(group_model["default"]) if "default" in group_model
                                         else hermes_default_model(name, s.model_provider))
             # Piper (the phone's voice) speaks slowly at its own speed; lower is faster. In the Webapp's
             # chats, the Claude plugin (0.4) uses Claude Code's login only from a directory its setting names.
@@ -822,6 +829,8 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
         if unlocked_webui:
             print(f"{name} is not locked: WebUI can't keep a model lock. New chats start on {s.model}, but its users "
                   "can choose any model.")
+        elif not s.model_lock and inst.frontend == "webui" and "default" in group_model:
+            print(group_model_note(name, s.model))
         elif not s.model_lock:
             print(f"{name} starts on {s.model}" + (f", which its group sets: thinny config edit --group {inst.group}"
                   if "model.default" in pinned_keys(s) else
@@ -931,7 +940,7 @@ def change_frontend(s: Settings, reg: Registry, name: str, frontend: str) -> Non
     """Switch the instance to `frontend`. Either way it loses a lock of its own: WebUI cannot keep one (see
     settings_for), and back on the Webapp, it is under the server's lock, if any."""
     inst = _active(reg, name)
-    locked = settings_for(s, inst).model_lock
+    before = settings_for(s, inst)
     if frontend == "webui":   # first: until the switch is saved, config apply keeps the Webapp
         install_webui(name)
     if "webui" in (inst.frontend, frontend):
@@ -949,9 +958,16 @@ def change_frontend(s: Settings, reg: Registry, name: str, frontend: str) -> Non
         print(f"{name} is locked to {policy.model_provider}: {', '.join(policy.allowed_models)}")
     elif frontend == "webapp":
         print(f"{name} is not locked. To lock it: thinny instance lock {name}")
-    elif locked:
+    elif before.model_lock:
         print(f"{name} is no longer locked: WebUI can't keep a model lock. New chats start on "
               f"{model_of(s, reg, name)[1]}, but its users can now choose any model.")
+    elif "default" in before.hermes.get("model", {}):
+        print(group_model_note(name, model_of(s, reg, name)[1]))
+
+
+def group_model_note(name: str, model: str) -> str:
+    return (f"{name} starts on {model}, its group's model. WebUI can't keep a group's model: its users can change "
+            "it, and it won't follow the group's.")
 
 
 def limits(reg: Registry, name: str, cpu: int | None, memory_mb: int | None, disk_gb: int | None) -> None:

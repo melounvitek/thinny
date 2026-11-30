@@ -235,6 +235,27 @@ def test_webui_instances_have_no_model_lock_and_keep_their_model(server, incus, 
     assert "WebUI" not in capsys.readouterr().out
 
 
+def test_webui_members_of_a_group_that_sets_the_model_have_it_as_their_own(server, incus, capsys):
+    reg, restarted = server
+    sales = {"model": {"default": "m9"}, "display": {"language": "cs"}}
+    s = dataclasses.replace(S, groups={"sales": sales})
+    # carol from before thinny left WebUI the group's model (pinned: not in her config), dave with a model of his own
+    reg.instances.update(carol=Instance("carol", 9122, "local", state="active", frontend="webui", group="sales"),
+                         dave=Instance("dave", 9123, "local", state="active", frontend="webui", group="sales"))
+    for name in reg.instances:
+        incus.containers[name] = {"state": "RUNNING", "devices": {}}
+    host.write_policy(dataclasses.replace(s, hermes=sales), "carol")
+    incus.containers["dave"]["hermes_config"] = {"model.default": "gpt-5.5"}
+
+    apply.apply(s)
+    for name in reg.instances:
+        assert host.policy_current(dataclasses.replace(s, hermes={"display": {"language": "cs"}}), name)
+    assert incus.containers["carol"]["hermes_config"] == {"model.default": "m9"}
+    assert incus.containers["dave"]["hermes_config"] == {"model.default": "gpt-5.5"}
+    assert "WebUI instances don't follow their group's model: carol (sales), dave (sales)" \
+        in capsys.readouterr().out.splitlines()
+
+
 def test_running_instances_get_their_trace(server, incus):
     reg, _ = server
     reg.instances.update(alice=Instance("alice", 9120, "local", state="active"),

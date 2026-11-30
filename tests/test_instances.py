@@ -1209,6 +1209,38 @@ def test_a_new_webui_instance_under_the_servers_lock_starts_unlocked_on_its_mode
            "any model." in capsys.readouterr().out.splitlines()
 
 
+NOUS = {"model": {"provider": "nous", "default": "hermes-4"}, "display": {"language": "cs"}}
+GROUP_NOTE = ("alice starts on hermes-4, its group's model. WebUI can't keep a group's model: its users can change "
+              "it, and it won't follow the group's.")
+
+
+def test_a_new_webui_instance_in_a_group_that_sets_the_model_starts_on_it_as_its_own(incus, capsys):
+    s = dataclasses.replace(S, groups={"sales": NOUS})
+    instances.add(s, Registry(), "alice", "local", frontend="webui", group="sales")
+    assert host.policy_current(dataclasses.replace(s, hermes={"display": {"language": "cs"}}), "alice")
+    config = incus.containers["alice"]["hermes_config"]
+    assert (config["model.provider"], config["model.default"]) == ("nous", "hermes-4")
+    assert GROUP_NOTE in capsys.readouterr().out.splitlines()
+
+
+def test_a_member_of_a_group_that_sets_the_model_switches_to_webui_with_it_as_its_own(incus, capsys):
+    s = dataclasses.replace(S, groups={"sales": NOUS})
+    alice = Instance("alice", 9120, "local", url="http://alice.localhost:9120/", state="active", group="sales")
+    reg = Registry({"alice": alice})
+    incus.containers["alice"] = {"state": "RUNNING", "devices": {}, "unit": True}
+    instances.update_policy(s, alice)   # pinned: not in its own config
+    instances.change_frontend(s, reg, "alice", "webui")
+    assert host.policy_current(dataclasses.replace(s, hermes={"display": {"language": "cs"}}), "alice")
+    config = incus.containers["alice"]["hermes_config"]
+    assert (config["model.provider"], config["model.default"]) == ("nous", "hermes-4")
+    assert capsys.readouterr().out.splitlines()[-1] == GROUP_NOTE
+
+    config["model.default"] = "hermes-4-mini"   # its users chose another
+    instances.update_policy(dataclasses.replace(s, groups={"sales": NOUS | {"model": {"default": "hermes-5"}}}),
+                            alice)
+    assert config["model.default"] == "hermes-4-mini"
+
+
 def test_chats_going_on_rebuild_their_prompts_after_a_restart(incus):
     alice = Instance("alice", 9120, "local", state="active")
     incus.containers["alice"] = {"state": "RUNNING", "devices": {}, "unit": True}
