@@ -344,8 +344,9 @@ thinny instance restart --group sales   # instead of names: resize, login, model
   the files take).
 - `lock` keeps the provider `alice` uses and allows the models given, the first by default; it
   pins effort and plugins as the server's lock does. `unlock` leaves `alice` on the model it was
-  locked to, for its users to change, and on the lock's plugins but the guard. Either stays whatever `policy.model_lock` says. The model
-  picker keeps showing every model; the model guard refuses the others.
+  locked to, for its users to change, and on the lock's plugins but the guard. Either stays
+  whatever `policy.model_lock` says. The model picker keeps showing every model; the model guard
+  refuses the others.
 - `model` sets the model `alice`'s new chats start on, in its own config, at once (no restart); its
   users can still choose others. Hermes must offer it to `alice`, as its model picker does: a model
   of the provider `alice` uses, or with `--provider`, of another one it is signed in to (`login`),
