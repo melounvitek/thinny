@@ -181,7 +181,8 @@ def devices(name: str) -> dict[str, dict[str, str]]:
 
 def settings_for(s: Settings, inst: Instance) -> Settings:
     """The settings with the Hermes settings of the instance's group and its mailbox, and its own model lock, when it
-    has them."""
+    has them. Never a lock for WebUI: it reads only the instance's own config, where Hermes keeps nothing the
+    policy pins, so it would start new chats on a model of its own choosing."""
     if inst.group:
         if inst.group not in s.groups:
             raise CommandError(f"{inst.name} is in the group {inst.group}, but {group_file(inst.group)} is missing")
@@ -190,6 +191,8 @@ def settings_for(s: Settings, inst: Instance) -> Settings:
         groups = s.hermes.get("agent", {}).get("environment_hint")
         hint = "\n\n".join(filter(None, [groups, render.mail_hint(inst.mailbox, HIMALAYA_BIN)]))
         s = dataclasses.replace(s, hermes=render.merged(s.hermes, {"agent": {"environment_hint": hint}}))
+    if inst.frontend == "webui":
+        return dataclasses.replace(s, model_lock=False)
     if inst.lock is None:
         return s
     if not inst.lock:
@@ -921,16 +924,30 @@ def change_access(s: Settings, reg: Registry, name: str, access: str, url: str =
 
 
 def change_frontend(s: Settings, reg: Registry, name: str, frontend: str) -> None:
+    """Switch the instance to `frontend`. Either way it loses a lock of its own: WebUI cannot keep one (see
+    settings_for), and back on the Webapp, it is under the server's lock, if any."""
     inst = _active(reg, name)
+    locked = settings_for(s, inst).model_lock
     if frontend == "webui":   # first: until the switch is saved, config apply keeps the Webapp
         install_webui(name)
+    if "webui" in (inst.frontend, frontend):
+        inst.lock, inst.lock_provider = None, ""
     inst.frontend = frontend
     if password := ensure_sign_in(inst):
         print(f"{name}: new password: {password}   (for both frontends; shown once)")
     reg.save()   # then config apply and a repeat finish the switch
+    update_policy(s, inst)   # unlocked, it keeps the lock's model as its own
     configure_webapp(s, inst)
     start_or_restart_gateway(s, inst)
     print(f"{name}: {FRONTEND_NAMES[frontend]} at {inst.url}")
+    policy = settings_for(s, inst)
+    if policy.model_lock:
+        print(f"{name} is locked to {policy.model_provider}: {', '.join(policy.allowed_models)}")
+    elif frontend == "webapp":
+        print(f"{name} is not locked. To lock it: thinny instance lock {name}")
+    elif locked:
+        print(f"{name} is no longer locked: WebUI can't keep a model lock. New chats start on "
+              f"{model_of(s, reg, name)[1]}, but its users can now choose any model.")
 
 
 def limits(reg: Registry, name: str, cpu: int | None, memory_mb: int | None, disk_gb: int | None) -> None:

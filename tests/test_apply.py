@@ -206,6 +206,31 @@ def test_an_apply_that_failed_after_unlocking_an_instance_still_gives_it_the_loc
     assert restarted == ["alice", "alice"]
 
 
+def test_webui_instances_have_no_model_lock_and_keep_their_model(server, incus):
+    reg, restarted = server
+    # From before thinny left WebUI unlocked: ivet with a lock of her own and the model her users set in WebUI,
+    # bob under the server's lock without one (Hermes dropped it from his config).
+    reg.instances.update(ivet=Instance("ivet", 9120, "local", state="active", frontend="webui", lock=["m2"],
+                                       lock_provider="nous"),
+                         bob=Instance("bob", 9121, "local", state="active", frontend="webui"),
+                         carol=Instance("carol", 9122, "local", state="active"))
+    for name in reg.instances:
+        incus.containers[name] = {"state": "RUNNING", "devices": {}}
+    own = {"model.provider": instances.CLAUDE_PROVIDER, "model.default": "claude-opus-5-5[1m]"}
+    incus.containers["ivet"]["hermes_config"] = dict(own)
+    host.write_policy(LOCKED, "carol")
+    host.write_policy(dataclasses.replace(LOCKED, model_provider="nous", model="m2", allowed_models=("m2",)), "ivet")
+    host.write_policy(LOCKED, "bob")
+
+    apply.apply(LOCKED)
+    unlocked = dataclasses.replace(LOCKED, model_lock=False)
+    assert host.policy_current(unlocked, "ivet") and host.policy_current(unlocked, "bob")
+    assert host.policy_current(LOCKED, "carol")
+    assert incus.containers["ivet"]["hermes_config"] == own
+    assert incus.containers["bob"]["hermes_config"] == LOCKS_MODEL
+    assert sorted(restarted) == ["bob", "ivet"]
+
+
 def test_running_instances_get_their_trace(server, incus):
     reg, _ = server
     reg.instances.update(alice=Instance("alice", 9120, "local", state="active"),

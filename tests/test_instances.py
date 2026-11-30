@@ -1157,6 +1157,39 @@ def test_an_instance_switches_to_webui_and_back_on_its_port(incus):
     assert not incus.ran("restart hermes-webui")
 
 
+OPUS = "claude-opus-5-5[1m]"
+
+
+@pytest.mark.parametrize("s, lock, model, back", [
+    (S, [OPUS], {"model.provider": instances.CLAUDE_PROVIDER, "model.default": OPUS},
+     "alice is not locked. To lock it: thinny instance lock alice"),
+    (LOCKED, None, {"model.provider": "openai-codex", "model.default": "m1"},   # the server's lock
+     "alice is locked to openai-codex: m1"),
+])
+def test_a_locked_instance_switches_to_webui_unlocked_on_its_locks_model(incus, capsys, s, lock, model, back):
+    # WebUI reads only the instance's own config, and Hermes keeps nothing there that the policy pins: a lock would
+    # leave it no model, and WebUI would start new chats on a model of its own choosing.
+    alice = Instance("alice", 9120, "local", url="http://alice.localhost:9120/", state="active", lock=lock,
+                     lock_provider=instances.CLAUDE_PROVIDER if lock else "")
+    reg = Registry({"alice": alice})
+    incus.containers["alice"] = {"state": "RUNNING", "devices": {}, "unit": True}
+    instances.update_policy(s, alice)
+    capsys.readouterr()
+    instances.change_frontend(s, reg, "alice", "webui")
+    assert alice.frontend == "webui" and alice.lock is None
+    assert host.policy_current(dataclasses.replace(s, model_lock=False), "alice")
+    assert incus.containers["alice"]["hermes_config"].items() >= model.items()
+    assert capsys.readouterr().out.splitlines()[-2:] == [   # after its new password
+        "alice: WebUI at http://alice.localhost:9120/",
+        f"alice is no longer locked: WebUI can't keep a model lock. New chats start on {model['model.default']}, "
+        "but its users can now choose any model."]
+
+    alice.lock = ["m2"]   # as WebUI instances could have before
+    instances.change_frontend(s, reg, "alice", "webapp")
+    assert alice.lock is None and host.policy_current(s, "alice")   # whatever the server's lock says
+    assert capsys.readouterr().out.splitlines() == ["alice: Webapp at http://alice.localhost:9120/", back]
+
+
 def test_chats_going_on_rebuild_their_prompts_after_a_restart(incus):
     alice = Instance("alice", 9120, "local", state="active")
     incus.containers["alice"] = {"state": "RUNNING", "devices": {}, "unit": True}
