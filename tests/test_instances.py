@@ -884,6 +884,11 @@ def test_an_instance_locked_on_its_own_allows_only_its_models(incus, gateways, m
     assert restarted == ["alice", "alice"] and not (host.POLICIES / "bob").exists()
 
 
+# The plugins its lock turned on but its guard: Hermes dropped the instance's own list while the lock's was pinned, and
+# a plugin such as the phone's loads only once listed.
+LOCKS_PLUGINS = {"plugins.enabled": json.dumps(["hermes-lang-cs", *(name for name, _ in render.PLUGINS)])}
+
+
 @pytest.mark.parametrize("lock, provider, model", [(None, "openai-codex", "m1"), (["m2", "m3"], "nous", "m2")])
 def test_an_instance_unlocked_on_its_own_starts_with_the_model_it_was_locked_to(incus, gateways, lock, provider,
                                                                                  model):
@@ -894,7 +899,7 @@ def test_an_instance_unlocked_on_its_own_starts_with_the_model_it_was_locked_to(
     instances.update_policy(LOCKED, alice)   # the server's lock, or its own
     instances.unlock(LOCKED, reg, "alice")
     assert alice.lock == [] and host.policy_current(S, "alice") and restarted == ["alice"]
-    assert incus.containers["alice"]["hermes_config"] == \
+    assert incus.containers["alice"]["hermes_config"] == LOCKS_PLUGINS | \
         {"model.provider": provider, "model.default": model, "agent.reasoning_effort": "high"}
 
 
@@ -905,7 +910,7 @@ def test_an_instance_unlocked_in_a_group_that_sets_the_model_gets_the_locks_prov
     incus.containers["alice"] = {"state": "RUNNING", "devices": {}, "pinned": {"model.default": "m9"}}
     instances.update_policy(s, alice)
     instances.unlock(s, reg, "alice")
-    assert incus.containers["alice"]["hermes_config"] == \
+    assert incus.containers["alice"]["hermes_config"] == LOCKS_PLUGINS | \
         {"model.provider": "openai-codex", "agent.reasoning_effort": "high"}   # Hermes refuses the pinned model
 
 
@@ -1155,6 +1160,122 @@ def test_an_instance_switches_to_webui_and_back_on_its_port(incus):
     assert incus.where("systemctl --user disable --now hermes-webui") < incus.where("hermes gateway restart --yes")
     assert WEBUI_UNIT not in alice["files"]
     assert not incus.ran("restart hermes-webui")
+
+
+OPUS = "claude-opus-5-5[1m]"
+
+
+@pytest.mark.parametrize("s, lock, model, back", [
+    (S, [OPUS], {"model.provider": instances.CLAUDE_PROVIDER, "model.default": OPUS},
+     "alice is not locked. To lock it: thinny instance lock alice"),
+    (LOCKED, None, {"model.provider": "openai-codex", "model.default": "m1"},   # the server's lock
+     "alice is locked to openai-codex: m1"),
+])
+def test_a_locked_instance_switches_to_webui_unlocked_on_its_locks_model(incus, capsys, s, lock, model, back):
+    # WebUI reads only the instance's own config, and Hermes keeps nothing there that the policy pins: a lock would
+    # leave it no model, and WebUI would start new chats on a model of its own choosing.
+    alice = Instance("alice", 9120, "local", url="http://alice.localhost:9120/", state="active", lock=lock,
+                     lock_provider=instances.CLAUDE_PROVIDER if lock else "")
+    reg = Registry({"alice": alice})
+    incus.containers["alice"] = {"state": "RUNNING", "devices": {}, "unit": True}
+    instances.update_policy(s, alice)
+    capsys.readouterr()
+    instances.change_frontend(s, reg, "alice", "webui")
+    assert alice.frontend == "webui" and alice.lock is None
+    assert host.policy_current(dataclasses.replace(s, model_lock=False), "alice")
+    assert incus.containers["alice"]["hermes_config"].items() >= model.items()
+    assert capsys.readouterr().out.splitlines()[-2:] == [   # after its new password
+        "alice: WebUI at http://alice.localhost:9120/",
+        f"alice is no longer locked: WebUI can't keep a model lock. New chats start on {model['model.default']}, "
+        "but its users can now choose any model."]
+
+    alice.lock = ["m2"]   # as WebUI instances could have before
+    instances.change_frontend(s, reg, "alice", "webapp")
+    assert alice.lock is None and host.policy_current(s, "alice")   # whatever the server's lock says
+    assert capsys.readouterr().out.splitlines() == ["alice: Webapp at http://alice.localhost:9120/", back]
+
+
+def test_a_webui_instance_cannot_be_locked(incus, gateways):
+    reg = Registry({"alice": Instance("alice", 9120, "local", state="active", frontend="webui")})
+    with pytest.raises(CommandError, match=re.escape(
+            "alice uses WebUI, which can't keep a model lock. To lock it, switch it to the Webapp first: "
+            "thinny instance frontend alice webapp")):
+        instances.lock(S, reg, "alice", ["m2"])
+    assert reg.get("alice").lock is None and not incus.calls
+
+
+def test_a_new_webui_instance_under_the_servers_lock_starts_unlocked_on_its_model(incus, capsys):
+    instances.add(LOCKED, Registry(), "alice", "local", frontend="webui")
+    assert host.policy_current(dataclasses.replace(LOCKED, model_lock=False), "alice")
+    config = incus.containers["alice"]["hermes_config"]
+    assert (config["model.provider"], config["model.default"]) == ("openai-codex", "m1")
+    assert not incus.ran(instances.DEFAULT_MODEL)
+    assert "alice is not locked: WebUI can't keep a model lock. New chats start on m1, but its users can choose " \
+           "any model." in capsys.readouterr().out.splitlines()
+
+
+NOUS = {"model": {"provider": "nous", "default": "hermes-4"}, "display": {"language": "cs"}}
+GROUP_NOTE = ("alice starts on hermes-4, its group's model. WebUI can't keep a group's model: its users can change "
+              "it, and it won't follow the group's.")
+
+
+@pytest.mark.parametrize("model, provider, default", [
+    (NOUS["model"], "nous", "hermes-4"),
+    ("hermes-4", "openai-codex", "hermes-4"),   # Hermes's model.default
+    ({"provider": "nous", "default": ""}, "nous", "hermes-4-default"),   # none: its Hermes's for the provider
+    ("", "openai-codex", "gpt-6-sol"),
+])
+def test_a_new_webui_instance_in_a_group_that_sets_the_model_starts_on_it_as_its_own(incus, capsys, model, provider,
+                                                                                      default):
+    incus.default_models["nous"] = "hermes-4-default"
+    s = dataclasses.replace(S, groups={"sales": NOUS | {"model": model}})
+    instances.add(s, Registry(), "alice", "local", frontend="webui", group="sales")
+    assert host.policy_current(dataclasses.replace(s, hermes={"display": {"language": "cs"}}), "alice")
+    config = incus.containers["alice"]["hermes_config"]
+    assert (config["model.provider"], config["model.default"]) == (provider, default)
+    assert (GROUP_NOTE in capsys.readouterr().out.splitlines()) == (default == "hermes-4")
+
+
+@pytest.mark.parametrize("model, own", [(NOUS["model"], {"model.provider": "nous", "model.default": "hermes-4"}),
+                                        ("hermes-4", {"model.default": "hermes-4"})])   # Hermes's model.default
+def test_a_member_of_a_group_that_sets_the_model_switches_to_webui_with_it_as_its_own(incus, capsys, model, own):
+    s = dataclasses.replace(S, groups={"sales": NOUS | {"model": model}})
+    alice = Instance("alice", 9120, "local", url="http://alice.localhost:9120/", state="active", group="sales")
+    reg = Registry({"alice": alice})
+    incus.containers["alice"] = {"state": "RUNNING", "devices": {}, "unit": True}
+    instances.update_policy(s, alice)   # pinned: not in its own config
+    instances.change_frontend(s, reg, "alice", "webui")
+    assert host.policy_current(dataclasses.replace(s, hermes={"display": {"language": "cs"}}), "alice")
+    config = incus.containers["alice"]["hermes_config"]
+    assert {key: config.get(key) for key in ("model.provider", "model.default") if key in config} == own
+    assert capsys.readouterr().out.splitlines()[-1] == GROUP_NOTE
+
+    config["model.default"] = "hermes-4-mini"   # its users chose another
+    instances.update_policy(dataclasses.replace(s, groups={"sales": NOUS | {"model": {"default": "hermes-5"}}}),
+                            alice)
+    assert config["model.default"] == "hermes-4-mini"
+
+
+def test_a_member_of_a_group_with_an_empty_model_table_switches_to_webui_without_a_model_from_it(incus):
+    s = dataclasses.replace(S, groups={"sales": {"model": {}}})
+    alice = Instance("alice", 9120, "local", url="http://alice.localhost:9120/", state="active", group="sales")
+    incus.containers["alice"] = {"state": "RUNNING", "devices": {}, "unit": True}
+    instances.update_policy(s, alice)
+    instances.change_frontend(s, Registry({"alice": alice}), "alice", "webui")
+    assert "model.default" not in incus.containers["alice"]["hermes_config"]
+
+
+@pytest.mark.parametrize("own, provider", [({}, "nous"),   # its users' model, of nous's
+                                           ({"model.provider": "openrouter"}, "openrouter")])   # WebUI's both
+def test_a_member_switching_to_webui_keeps_its_own_model_with_the_provider_its_group_pins(incus, own, provider):
+    s = dataclasses.replace(S, groups={"sales": {"model": {"provider": "nous"}}})
+    alice = Instance("alice", 9120, "local", url="http://alice.localhost:9120/", state="active", group="sales")
+    incus.containers["alice"] = {"state": "RUNNING", "devices": {}, "unit": True}
+    instances.update_policy(s, alice)
+    incus.containers["alice"]["hermes_config"] = {"model.default": "hermes-4"} | own
+    instances.change_frontend(s, Registry({"alice": alice}), "alice", "webui")
+    config = incus.containers["alice"]["hermes_config"]
+    assert (config["model.provider"], config["model.default"]) == (provider, "hermes-4")
 
 
 def test_chats_going_on_rebuild_their_prompts_after_a_restart(incus):

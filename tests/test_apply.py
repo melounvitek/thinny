@@ -1,5 +1,6 @@
 import dataclasses
 import io
+import json
 import subprocess
 import tomllib
 
@@ -155,7 +156,9 @@ def test_apply_keeps_the_locks_instances_have_on_their_own(server, incus):
     assert host.policy_current(S, "bob") and host.policy_current(LOCKED, "carol")
 
 
-LOCKS_MODEL = {"model.provider": "openai-codex", "agent.reasoning_effort": "high", "model.default": "m1"}
+# With the plugins the lock turned on but its guard: a phone line, for one, stops without them.
+LOCKS_PLUGINS = {"plugins.enabled": json.dumps(["hermes-lang-cs", *(name for name, _ in render.PLUGINS)])}
+LOCKS_MODEL = LOCKS_PLUGINS | {"model.provider": "openai-codex", "agent.reasoning_effort": "high", "model.default": "m1"}
 
 
 def test_turning_the_model_lock_off_leaves_instances_on_the_locks_model(server, incus):
@@ -177,7 +180,7 @@ def test_turning_the_model_lock_off_leaves_instances_on_the_locks_model(server, 
     assert incus.containers["alice"]["hermes_config"] == LOCKS_MODEL
     assert "hermes_config" not in incus.containers["bob"]   # still on its own lock
     assert incus.containers["carol"]["hermes_config"] == {"model.provider": "nous", "model.default": "hermes-4"}
-    assert incus.containers["dave"]["hermes_config"] == {"model.default": "gpt-5.5"}
+    assert incus.containers["dave"]["hermes_config"] == {"model.default": "gpt-5.5"} | LOCKS_PLUGINS
     assert restarted == ["alice", "bob", "dave"]   # bob: the server's effort changed
 
     incus.containers["alice"]["hermes_config"]["model.default"] = "gpt-5.5"   # its users chose another
@@ -204,6 +207,90 @@ def test_an_apply_that_failed_after_unlocking_an_instance_still_gives_it_the_loc
     apply.apply(S)
     assert incus.containers["alice"]["hermes_config"] == LOCKS_MODEL
     assert restarted == ["alice", "alice"]
+
+
+def test_webui_instances_have_no_model_lock_and_keep_their_model(server, incus, capsys):
+    reg, restarted = server
+    # From before thinny left WebUI unlocked: ivet with a lock of her own and the model her users set in WebUI,
+    # bob under the server's lock without one (Hermes dropped it from his config).
+    reg.instances.update(ivet=Instance("ivet", 9120, "local", state="active", frontend="webui", lock=["m2"],
+                                       lock_provider="nous"),
+                         bob=Instance("bob", 9121, "local", state="active", frontend="webui"),
+                         carol=Instance("carol", 9122, "local", state="active"))
+    for name in reg.instances:
+        incus.containers[name] = {"state": "RUNNING", "devices": {}}
+    own = {"model.provider": instances.CLAUDE_PROVIDER, "model.default": "claude-opus-5-5[1m]"}
+    incus.containers["ivet"]["hermes_config"] = dict(own)
+    host.write_policy(LOCKED, "carol")
+    host.write_policy(dataclasses.replace(LOCKED, model_provider="nous", model="m2", allowed_models=("m2",)), "ivet")
+    host.write_policy(LOCKED, "bob")
+
+    apply.apply(LOCKED)
+    unlocked = dataclasses.replace(LOCKED, model_lock=False)
+    assert host.policy_current(unlocked, "ivet") and host.policy_current(unlocked, "bob")
+    assert host.policy_current(LOCKED, "carol")
+    assert incus.containers["ivet"]["hermes_config"] == own | LOCKS_PLUGINS
+    assert incus.containers["bob"]["hermes_config"] == LOCKS_MODEL
+    assert sorted(restarted) == ["bob", "ivet"]
+    assert "The server's model lock doesn't apply to WebUI instances: ivet, bob" in capsys.readouterr().out.splitlines()
+    apply.apply(S)
+    assert "WebUI" not in capsys.readouterr().out
+
+
+def test_webui_members_of_a_group_that_sets_the_model_have_it_as_their_own(server, incus, capsys):
+    reg, restarted = server
+    sales = {"model": {"default": "m9"}, "display": {"language": "cs"}}
+    s = dataclasses.replace(S, groups={"sales": sales})
+    # carol from before thinny left WebUI the group's model (pinned: not in her config), dave with a model of his own
+    reg.instances.update(carol=Instance("carol", 9122, "local", state="active", frontend="webui", group="sales"),
+                         dave=Instance("dave", 9123, "local", state="active", frontend="webui", group="sales"))
+    for name in reg.instances:
+        incus.containers[name] = {"state": "RUNNING", "devices": {}}
+    host.write_policy(dataclasses.replace(s, hermes=sales), "carol")
+    incus.containers["dave"]["hermes_config"] = {"model.default": "gpt-5.5"}
+
+    apply.apply(s)
+    for name in reg.instances:
+        assert host.policy_current(dataclasses.replace(s, hermes={"display": {"language": "cs"}}), name)
+    assert incus.containers["carol"]["hermes_config"] == {"model.default": "m9"}
+    assert incus.containers["dave"]["hermes_config"] == {"model.default": "gpt-5.5"}
+    assert "WebUI instances don't follow their group's model: carol (sales), dave (sales)" \
+        in capsys.readouterr().out.splitlines()
+
+
+def test_an_interrupted_unlock_keeps_the_locks_model_through_other_changes_or_gives_way_to_a_new_lock(server, incus,
+                                                                                                    monkeypatch):
+    reg, _ = server
+    # From before thinny left WebUI unlocked; its group pins an effort, which a WebUI member keeps pinned.
+    reg.instances["ivet"] = Instance("ivet", 9120, "local", state="active", frontend="webui", group="sales")
+    incus.containers["ivet"] = {"state": "RUNNING", "devices": {}}
+    s = dataclasses.replace(S, groups={"sales": {"agent": {"reasoning_effort": "low"}}})
+    host.write_policy(dataclasses.replace(LOCKED, groups=s.groups, hermes=s.groups["sales"]), "ivet")
+    set_config = instances.set_config
+
+    def failing(s, name, values):
+        raise CommandError("hermes config set -> exit 1")
+    monkeypatch.setattr(instances, "set_config", failing)
+    with pytest.raises(CommandError):
+        apply.apply(s)
+
+    monkeypatch.setattr(instances, "set_config", set_config)
+    s = dataclasses.replace(s, groups={"sales": {"agent": {"reasoning_effort": "medium"}}})   # meanwhile
+    apply.apply(s)
+    assert incus.containers["ivet"]["hermes_config"] == \
+        {key: value for key, value in LOCKS_MODEL.items() if key != "agent.reasoning_effort"}   # the group's
+
+    del incus.containers["ivet"]["hermes_config"]
+    reg.instances["ivet"].frontend, reg.instances["ivet"].group = "webapp", ""
+    apply.apply(LOCKED)
+    monkeypatch.setattr(instances, "set_config", failing)
+    with pytest.raises(CommandError):
+        apply.apply(S)
+    monkeypatch.setattr(instances, "set_config", set_config)
+    incus.calls.clear()
+    apply.apply(LOCKED)   # locked again before the handover: the lock pins what it would set
+    assert not incus.ran("hermes config set") and not (host.POLICIES / "ivet/starting-model.json").exists()
+    apply.apply(LOCKED)
 
 
 def test_running_instances_get_their_trace(server, incus):

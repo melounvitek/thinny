@@ -20,7 +20,7 @@ Status: in development. Design notes: [`NOTES.md`](NOTES.md). Website, in Czech:
   devices, so it does not offer to open things in their browser. The optional **model
   lock** (`policy.model_lock`) also pins the provider, model, reasoning effort and plugins, and
   allows only `allowed_models`; one instance can have its own lock, or none (`thinny instance lock`
-  and `unlock`).
+  and `unlock`). WebUI instances have none (see WebUI).
 - **Groups** of instances share Hermes settings their users cannot change, and take commands
   together (see [Groups](#groups)).
 - **An access trace** tells an instance's users when the admin entered their container, and with
@@ -291,12 +291,18 @@ thinny instance restart --group sales   # instead of names: resize, login, model
   browser shows every sidebar tab until it has opened WebUI's Settings once (WebUI v0.52.678).
   `frontend` switches an instance either way; one added before thinny had WebUI gets a new
   password when it first switches (the Webapp keeps only a hash of it).
+- **WebUI has no model lock.** It reads only the instance's own config, where Hermes keeps nothing
+  the policy pins, so under a lock it would start new chats on a model of its own choosing. A WebUI
+  instance is not under the server's lock (`config apply` names those it leaves out), `lock`
+  refuses it, and `lock --group` skips it and names it. Switching to WebUI removes the instance's
+  own lock and keeps the lock's model as its own; back on the Webapp, it is under the server's
+  lock, if any. A group's `model.default` and `model.provider` are not pinned for it either: they
+  are where it starts when it has no model of its own, and it does not follow their changes
+  (`config apply` names it).
 - Since thinny has WebUI, an instance keeps its password in plain text in
   `~/.config/hermes-webui.env`, also while it uses the Webapp. Its agent can read it there (under
   WebUI also from its environment), so it could end up in a chat, and at the model provider.
   `reset-password` signs everyone out of WebUI, but its public share links stay.
-- WebUI's model picker ignores the model lock and lists every model; the model guard refuses
-  chats with the others, but not WebUI's chat titles.
 - Run `login` before the hand-over. Enter takes the provider `alice` uses; with the model lock,
   `login` signs in to the lock's provider without asking. Whoever uses `alice` signs in with their
   own account: with OpenAI's code within about 15 minutes; with Anthropic's link, they send you the
@@ -338,8 +344,9 @@ thinny instance restart --group sales   # instead of names: resize, login, model
   the files take).
 - `lock` keeps the provider `alice` uses and allows the models given, the first by default; it
   pins effort and plugins as the server's lock does. `unlock` leaves `alice` on the model it was
-  locked to, for its users to change. Either stays whatever `policy.model_lock` says. The model
-  picker keeps showing every model; the model guard refuses the others.
+  locked to, for its users to change, and on the lock's plugins but the guard. Either stays
+  whatever `policy.model_lock` says. The model picker keeps showing every model; the model guard
+  refuses the others.
 - `model` sets the model `alice`'s new chats start on, in its own config, at once (no restart); its
   users can still choose others. Hermes must offer it to `alice`, as its model picker does: a model
   of the provider `alice` uses, or with `--provider`, of another one it is signed in to (`login`),
@@ -352,7 +359,7 @@ thinny instance restart --group sales   # instead of names: resize, login, model
   the Claude plugin's first model); `model` changes it. On a locked instance (the server's lock,
   or its own `lock`), the lock decides where new chats start, so `model` refuses it: change its
   lock with `lock`, or `unlock` it first. Without a lock, a group that sets `model.default` or
-  `model.provider` decides those, and `model` refuses too: change the group's file.
+  `model.provider` decides those (but not WebUI's), and `model` refuses too: change the group's file.
 - Names are 2-32 lowercase letters, digits and `-`, starting with a letter and not ending with
   `-`. Names and ports are
   not reused, and a disabled instance cannot be re-enabled.
@@ -421,7 +428,7 @@ thinny instance restart --group sales   # also resize, login, model, lock, unloc
   `agent.environment_hint` follows thinny's own. A list, such as
   `plugins.enabled`, replaces the instance's own.
 - Joining a group removes the instance's own values of those settings, and leaving it does not
-  bring them back: Hermes's defaults apply.
+  bring them back: Hermes's defaults apply. WebUI instances keep their own model (see WebUI).
 - Every account in a member's container can read the group's settings, MCP servers' tokens
   included.
 - `--group` takes the group's active instances one after another and stops at the first failure.
