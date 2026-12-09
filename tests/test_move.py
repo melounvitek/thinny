@@ -82,10 +82,19 @@ def test_a_moved_instance_keeps_its_users_settings_and_gets_this_servers_port_an
     # its users' language, model, look, password and Hermes came along
     assert not incus.ran("display.language") and not incus.ran("hermes config set model.")
     assert not incus.ran("tts.piper")
-    assert not incus.ran("write_preferences") and not incus.ran("hermes-install.sh")
+    assert not incus.ran("hermes-install.sh")
+    # from before Hermes 1.0, its look lacks only the redesign's switch: this server's
+    assert incus.containers["alice"]["ui"] == {instances.REDESIGN: "false"}
     out = capsys.readouterr().out
     assert "Password: unchanged" in out
     assert "if alice did not use openai-codex before, sign it in: thinny instance login alice" in out
+
+
+def test_a_moved_instance_keeps_the_webapp_look_its_users_switched_to(target, incus):
+    move.receive(S, target, "alice", "local", "", RELEASE, render.BUILT_INS, 30,
+                 archive(ui={instances.REDESIGN: "true"}))
+    assert incus.containers["alice"]["ui"] == {instances.REDESIGN: "true"}
+    assert target.get("alice").redesign is False   # so config apply leaves it until webapp.redesign changes
 
 
 def test_a_moved_instance_loses_the_disk_quota_of_a_server_with_one_shared_pool(target, incus):

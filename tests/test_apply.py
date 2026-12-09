@@ -39,6 +39,7 @@ def test_a_policy_change_restarts_every_instance_even_after_a_failed_apply(tmp_p
     monkeypatch.setattr(instances, "ensure_trace", lambda name: None)
     monkeypatch.setattr(instances, "url_for", lambda s, inst: inst.url)
     monkeypatch.setattr(instances, "configure_webapp", lambda s, inst: False)
+    monkeypatch.setattr(instances, "set_redesign", lambda s, inst: None)
     restarted = []
     monkeypatch.setattr(instances, "_gateway_up", lambda s, inst: restarted.append(inst.name))
 
@@ -70,6 +71,7 @@ def test_turning_the_model_lock_on_first_removes_the_model_instances_started_wit
     monkeypatch.setattr(instances, "ensure_trace", lambda name: None)
     monkeypatch.setattr(instances, "url_for", lambda s, inst: inst.url)
     monkeypatch.setattr(instances, "configure_webapp", lambda s, inst: False)
+    monkeypatch.setattr(instances, "set_redesign", lambda s, inst: None)
     monkeypatch.setattr(instances, "_gateway_up", lambda s, inst: None)
     monkeypatch.setattr(host, "policy_current", lambda s, name: False)
     done = policies
@@ -306,6 +308,38 @@ def test_running_instances_get_their_trace(server, incus):
         "shift": "false", "required": "false"}
     assert (trace.DIR / "alice").is_dir()
     assert incus.containers["bob"]["devices"] == {}
+
+
+def test_webapp_redesign_reaches_every_instance_and_then_only_when_it_changes(server, incus):
+    reg, _ = server
+    reg.instances.update(alice=Instance("alice", 9120, "local", state="active"))   # from before webapp.redesign
+    incus.containers["alice"] = {"state": "RUNNING", "devices": {}}
+    ui = incus.containers["alice"].setdefault("ui", {})
+
+    apply.apply(S)
+    assert ui[instances.REDESIGN] == "false"   # the classic look
+    ui[instances.REDESIGN] = "true"   # its users switch to the redesign
+    apply.apply(S)
+    assert ui[instances.REDESIGN] == "true"
+    ui[instances.REDESIGN] = "false"   # and back
+    apply.apply(dataclasses.replace(S, redesign=True))
+    assert ui[instances.REDESIGN] == "true"
+    apply.apply(S)
+    assert ui[instances.REDESIGN] == "false"
+
+
+def test_an_apply_that_fails_on_one_instance_remembers_the_webapp_looks_it_set(server, incus, monkeypatch):
+    """So the next apply leaves what their users switched to since."""
+    reg, _ = server
+    reg.instances.update(alice=Instance("alice", 9120, "local", state="active"),
+                         bob=Instance("bob", 9121, "local", state="active"))
+    incus.containers["alice"] = {"state": "RUNNING", "devices": {}}
+    incus.containers["bob"] = {"state": "STOPPED", "devices": {}}   # its Hermes does not answer
+    saved = []
+    monkeypatch.setattr(Registry, "save", lambda self, path=None: saved.append(self.get("alice").redesign))
+    with pytest.raises(CommandError):
+        apply.apply(S)
+    assert saved == [False]
 
 
 def test_mailboxes_from_before_get_the_email_client(server, incus):

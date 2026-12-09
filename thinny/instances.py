@@ -602,19 +602,31 @@ def reset_password(name: str, password: str | None = None) -> str:
     return password
 
 
-SEED_UI = r'''
+WRITE_UI = r'''
 import json, sys
 from pathlib import Path
 home = Path(sys.argv[1])
 sys.path.insert(0, str(home / "hermes-agent"))
 from hermes_cli.ui_preferences import store_path, write_preferences
-write_preferences(json.load(sys.stdin), path=store_path(home))
+values, seed = json.load(sys.stdin)
+write_preferences(values, seed=seed, path=store_path(home))
 '''
 
 
-def seed_ui(s: Settings, name: str) -> None:
-    """Webapp look from the settings, through Hermes's own store (same lock and revision bump)."""
-    hermes_python(name, SEED_UI, input=json.dumps(render.ui_preferences(s)))
+def write_ui(name: str, values: dict[str, str], *, seed: bool = False) -> None:
+    """Webapp look, through Hermes's own store (same lock and revision bump). `seed`: only the keys it lacks."""
+    hermes_python(name, WRITE_UI, input=json.dumps([values, seed]))
+
+
+# Hermes 1.0's redesigned Webapp: "true", or "false" for the classic look. Its users switch it in Settings →
+# Appearance.
+REDESIGN = "hermes.desktop.agentShell.v1"
+
+
+def set_redesign(s: Settings, inst: Instance, *, seed: bool = False) -> None:
+    """The redesigned Webapp on or off as webapp.redesign says; with `seed`, only where its users have no look yet."""
+    write_ui(inst.name, {REDESIGN: str(s.redesign).lower()}, seed=seed)
+    inst.redesign = s.redesign
 
 
 def hermes_python(name: str, script: str, **kw):
@@ -828,7 +840,9 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
             set_config(s, name, {"display.language": s.language, "tts.piper.length_scale": "0.65",
                                  f"plugins.entries.{CLAUDE_PROVIDER}.settings.claude_config_dir": f"/home/{name}/.claude",
                                  **starting_model(s)})
-            seed_ui(s, name)
+            write_ui(name, render.ui_preferences(s))
+        # A moved or restored one keeps its users' look; one from before Hermes 1.0 has none yet.
+        set_redesign(s, inst, seed=inst.moved)
         password = ensure_sign_in(inst)
     if phone:
         with step(f"{name}: phone line"):

@@ -252,6 +252,10 @@ class Incus:
             res = subprocess.run([sys.executable, "-I", "-c", cmd[4], c.get("hermes_home", "/nonexistent")],
                                  capture_output=True, text=True)
             return res.stdout, res.returncode
+        elif cmd[:2] == ["sh", "-c"] and instances.WRITE_UI in cmd:   # its ui-preferences.json, merged per key
+            values, seed = json.loads(input)
+            ui = c.setdefault("ui", {})
+            ui.update({k: v for k, v in values.items() if not (seed and k in ui)})
         elif cmd[:2] == ["sh", "-c"] and instances.DEFAULT_MODEL in cmd:
             model = self.default_models.get(input)
             return (f"{model}\n", 0) if model else ("\n", 1)
@@ -418,6 +422,15 @@ def get_provider_profile(slug):
     assert instances.hermes_default_model("alice", instances.CLAUDE_PROVIDER) == "claude-sonnet-5-5[1m]"
     with pytest.raises(CommandError, match="alice's Hermes gave no default model for nous"):
         instances.hermes_default_model("alice", "nous")
+
+
+@pytest.mark.parametrize("redesign, value", [(False, "false"), (True, "true")])
+def test_a_new_instance_starts_with_the_webapp_look_webapp_redesign_sets(incus, redesign, value):
+    reg = Registry()
+    instances.add(dataclasses.replace(S, redesign=redesign), reg, "alice", "local")
+    assert incus.containers["alice"]["ui"][instances.REDESIGN] == value
+    assert incus.containers["alice"]["ui"]["hermes-desktop-mode-v1"] == "light"   # with the rest of its look
+    assert reg.get("alice").redesign is redesign   # so apply leaves it to its users until the setting changes
 
 
 @pytest.mark.parametrize("token, step", [("", False), ("1000:" + "M" * 35, True)])
