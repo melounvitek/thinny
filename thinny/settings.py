@@ -48,6 +48,7 @@ class Settings:
     theme: str = "light"
     text_scale: int = 125
     interface: str = "simple"
+    redesign: bool = False
     known_models: tuple[str, ...] = ()
     access_default: str = "lan"
     lan_address: str = ""
@@ -91,6 +92,7 @@ KEYS = {
     ("webapp", "theme"): "theme",
     ("webapp", "text_scale"): "text_scale",
     ("webapp", "interface"): "interface",
+    ("webapp", "redesign"): "redesign",
     ("webapp", "known_models"): "known_models",
     ("access", "default"): "access_default",
     ("access", "lan_address"): "lan_address",

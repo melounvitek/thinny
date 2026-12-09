@@ -224,7 +224,8 @@ edit` drops them. Avoid `sudo -E`: it also keeps your `HOME`, where Incus then l
 
 Applying restarts gateways one by one where needed. `policy.language`, `port_range` and the
 `[webapp]` look apply only to instances added afterwards; `webapp.frontend` is what `instance add`
-suggests. A new `language_pack` reaches existing
+suggests. `webapp.redesign` reaches every instance, and when it changes, it replaces what users chose in
+Settings → Appearance. A new `language_pack` reaches existing
 instances with their next Hermes update. `model_provider` and `model` count only with the model
 lock, which needs `model`. Without it, `model_provider` is only the provider `instance add`
 suggests, `model` is ignored, and `reasoning_effort` is where new instances start; turning the
@@ -390,7 +391,8 @@ thinny instance restart --group sales   # instead of names: resize, login, model
 - `move` takes whole containers over SSH to another server that runs thinny, one at a time, each
   down meanwhile. Everything inside comes along: data, sign-ins, the password, Webapp or WebUI (at
   the new server's WebUI release), the model (unless the new server's model lock pins it),
-  language, look and limits; its own `lock` or `unlock` does not: it follows the new server's
+  language, look and limits (with no choice of the redesigned or classic Webapp stored, it gets the new
+  server's `webapp.redesign`); its own `lock` or `unlock` does not: it follows the new server's
   `policy.model_lock`. The new server gives it its own port, address, policy and packages: `lan`,
   `tailscale` and `local` instances get a new address; for `url` ones, point your DNS or tunnel at
   the new server. The old copy stays here, disabled.
@@ -757,7 +759,8 @@ thinny backup restore alice --from 2026-11-18T03:00:12   # a run from thinny bac
 
 - Only an active instance: it stops `alice`, backs up its state then (`before-restore.alice.<time>`,
   kept 30 days; `--from` takes it back), replaces its container with the backup's and finishes it
-  like a [moved](#instances) instance, at the server's Hermes release.
+  like a [moved](#instances) instance, at the server's Hermes release (and its `webapp.redesign`, with no
+  choice of the redesigned or classic Webapp stored).
 - Everything in it is as it was then: data, the password, sign-ins and its users' settings. A sign-in
   renewed since may need `thinny instance login alice` again.
 - It refuses a backup from a newer Hermes release than the server's, and runs only when no update is

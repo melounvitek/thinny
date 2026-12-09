@@ -48,6 +48,9 @@ def apply(s: Settings) -> None:
         instances.ensure_mail_client(inst)   # and mailboxes from before it, the email client
         inst.url = instances.url_for(s, inst)
         instances.configure_webapp(s, inst)  # remembers the restart when it changes something
+        if inst.redesign != s.redesign:   # until it changes, what its users switch to stays
+            instances.set_redesign(s, inst)
+            reg.save()   # should a later instance fail
     reg.save()
     host.reconcile_access(s, reg)
     instances.restart_all(s, [], reg)

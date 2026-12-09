@@ -66,6 +66,9 @@ rootless Podman); it still holds unless a later subsection says otherwise.
   `hermes_cli.ui_preferences.write_preferences`, run as the user with the home's venv
   Python **[proto]**. The template must include `known-models`. Some settings (e.g. the Bots
   plugin toggle) are browser localStorage only.
+- Hermes 1.0's redesigned Webapp is on unless `hermes.desktop.agentShell.v1` in that store is
+  `"false"`, the classic look; its switch in Settings → Appearance writes the same key. Older
+  Webapps leave the key alone **[src]**.
 - Without a ChatGPT login, the Webapp's first screen invites the user to connect other
   providers **[tested]**: do the login before the hand-over.
 - `hermes -p <profile> webapp` does not lock a Webapp to one profile; profiles of one gateway

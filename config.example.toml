@@ -33,6 +33,7 @@ frontend = "webapp"             # webapp (Hermes's built-in) | webui (hermes-web
 theme = "light"                 # light | dark, for new instances
 text_scale = 125                # chat text size in %
 interface = "simple"
+redesign = false                # Hermes 1.0's redesigned Webapp (true) or its classic look (false), not WebUI's
 known_models = []               # with model_lock: other model ids the model picker should not announce as new
 
 [access]
