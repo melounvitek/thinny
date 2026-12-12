@@ -83,6 +83,7 @@ def test_a_moved_instance_keeps_its_users_settings_and_gets_this_servers_port_an
     assert not incus.ran("display.language") and not incus.ran("hermes config set model.")
     assert not incus.ran("tts.piper")
     assert not incus.ran("hermes-install.sh")
+    assert incus.containers["alice"]["files"]["/home/alice/.hermes/hermes-agent/.install_method"] == "unknown\n"
     # from before Hermes 1.0, its look lacks only the redesign's switch: this server's
     assert incus.containers["alice"]["ui"] == {instances.REDESIGN: "false"}
     out = capsys.readouterr().out

@@ -652,6 +652,11 @@ Only `anna@example.com` and `boss@example.com` can write to alice.
 
 ## Updates
 
+thinny manages Hermes updates for all instances. It hides the Webapp's update notification and
+blocks Hermes's own updater, including `hermes update` in the terminal. The command palette may
+still list “Update Hermes”, but it cannot install an update. This does not prevent someone with
+shell access from changing the checkout directly.
+
 Every night at `hermes.update_time`, after the [backup](#backups) when it is on, thinny:
 
 1. Updates itself: it pulls the clone it was installed from (`git pull --ff-only`) and, on a new
