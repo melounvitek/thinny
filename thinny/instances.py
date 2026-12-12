@@ -449,6 +449,12 @@ def ensure_mail_client(inst: Instance) -> None:
         log(f"{name}: {path} gets no account for {inst.mailbox}, which its agent sends mail with: {e}")
 
 
+def hide_update_offer(name: str) -> None:
+    """The Webapp offers updates on git installs even when image-provenance.json blocks them.
+    'unknown' makes its update check report can_apply: false without pointing users at another installer."""
+    write_user_file(name, str(home(name) / "hermes-agent/.install_method"), "unknown\n")
+
+
 def install_hermes(s: Settings, name: str, commit: str, enable: bool) -> None:
     """Hermes at exactly `commit` with the official installer (a first install or an update),
     the Webapp, the Claude Code CLI, the language pack and the built-in plugins. `enable` turns the
@@ -457,6 +463,7 @@ def install_hermes(s: Settings, name: str, commit: str, enable: bool) -> None:
         write_user_file(name, "/tmp/hermes-install.sh", host.installer())
         as_user(name, ["bash", "/tmp/hermes-install.sh", "--channel", "stable", "--commit", commit,
                        "--non-interactive"], timeout=3600)
+        hide_update_offer(name)   # the installer can replace the checkout
     with step("  building the Webapp"):
         hermes(name, ["webapp", "--build-only"], timeout=3600)  # the installer does not build it
     with step("  Claude Code"):
@@ -821,6 +828,8 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
     if not just_imported or new_built_ins:
         log(f"{name}: Hermes {tag}")
         install_hermes(s, name, commit, enable=not inst.moved or new_built_ins)
+    else:
+        hide_update_offer(name)   # the old server may not have done it
     if inst.frontend == "webui":   # a moved instance too: this server's release
         with step(f"{name}: WebUI"):
             install_webui(name)

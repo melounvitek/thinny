@@ -46,6 +46,7 @@ def apply(s: Settings) -> None:
     for inst in active:
         instances.ensure_trace(inst.name)   # instances added before the trace get it too
         instances.ensure_mail_client(inst)   # and mailboxes from before it, the email client
+        instances.hide_update_offer(inst.name)
         inst.url = instances.url_for(s, inst)
         instances.configure_webapp(s, inst)  # remembers the restart when it changes something
         if inst.redesign != s.redesign:   # until it changes, what its users switch to stays

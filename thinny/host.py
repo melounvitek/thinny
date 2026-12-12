@@ -98,6 +98,10 @@ def policy_current(s: Settings, name: str) -> bool:
 def write_policy(s: Settings, name: str) -> None:
     for path, text in policy_files(s, name).items():
         write_file(path, text)
+    # Hermes refuses its own updater on finding this read-only marker. It checks at each attempt,
+    # so unlike a change to policy_files this needs no gateway restart.
+    write_file(POLICIES / name / "image-provenance.json",
+               '{"schema": 1, "deployment_kind": "image", "manager": "thinny"}\n')
 
 
 def ensure_profile(s: Settings) -> None:

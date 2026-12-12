@@ -22,6 +22,7 @@ def policies(monkeypatch):
     written = []
     monkeypatch.setattr(instances, "container_state", lambda name: "RUNNING")
     monkeypatch.setattr(instances, "ensure_device", lambda *a: None)
+    monkeypatch.setattr(instances, "hide_update_offer", lambda name: None)
     monkeypatch.setattr(instances, "devices", lambda name: {})
     monkeypatch.setattr(host, "write_policy", lambda s, name: written.append(name))
     return written
@@ -118,6 +119,21 @@ def test_apply_moves_every_container_to_a_policy_of_its_own(server, incus):
 
     apply.apply(S)
     assert restarted == ["alice"]
+
+
+def test_apply_stops_self_updates_on_existing_instances_without_restarting_them(server, incus):
+    reg, restarted = server
+    reg.instances["alice"] = Instance("alice", 9120, "local", state="active")
+    stamp = "/home/alice/.hermes/hermes-agent/.install_method"
+    incus.containers["alice"] = {"state": "RUNNING", "devices": {}, "files": {stamp: "git\n"}}
+    host.write_policy(S, "alice")
+    marker = host.POLICIES / "alice/image-provenance.json"
+    marker.unlink(missing_ok=True)   # a policy from before thinny blocked Hermes's updater
+
+    apply.apply(S)
+    assert marker.is_file()
+    assert incus.containers["alice"]["files"][stamp] == "unknown\n"
+    assert not restarted
 
 
 def test_apply_takes_the_shift_off_the_disks_containers_have(server, incus):
@@ -358,7 +374,8 @@ def test_mailboxes_from_before_get_the_email_client(server, incus):
     # its provider's, as its .env has them
     assert (account["backend"]["host"], account["message"]["send"]["backend"]["host"]) == \
         ("imap.example.net", "smtp.example.net")
-    assert "himalaya" not in incus.containers["bob"] and "files" not in incus.containers["bob"]
+    assert "himalaya" not in incus.containers["bob"]
+    assert "/home/bob/.config/himalaya/config.toml" not in incus.containers["bob"].get("files", {})
 
 
 def test_agents_of_mailboxes_from_before_learn_how_to_send_mail_after_their_groups_own_hint(server, incus):

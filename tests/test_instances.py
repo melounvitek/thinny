@@ -365,6 +365,21 @@ def test_a_new_instance_gets_its_own_container_with_hermes(incus):
         < incus.index("incus config device add alice model-guard")
 
 
+def test_only_thinny_updates_hermes_even_after_the_installer_replaces_the_checkout(incus):
+    instances.add(S, Registry(), "alice", "local")
+    marker = host.POLICIES / "alice/image-provenance.json"
+    assert json.loads(marker.read_text()) == {"schema": 1, "deployment_kind": "image", "manager": "thinny"}
+    assert marker.stat().st_mode & 0o777 == 0o644   # readable inside the unprivileged container
+    files = incus.containers["alice"]["files"]
+    stamp = "/home/alice/.hermes/hermes-agent/.install_method"
+    assert files.pop(stamp) == "unknown\n"
+
+    incus.calls.clear()
+    instances.install_hermes(S, "alice", "f00d", enable=False)
+    assert incus.where("bash /tmp/hermes-install.sh --channel stable --commit f00d --non-interactive") < incus.where(stamp)
+    assert files[stamp] == "unknown\n"
+
+
 @pytest.mark.parametrize("provider, model", [("openai-codex", "gpt-6-sol"),
                                              (instances.CLAUDE_PROVIDER, "claude-sonnet-5-5[1m]")])
 def test_a_new_instance_starts_on_hermess_default_model_for_its_provider(incus, capsys, provider, model):
