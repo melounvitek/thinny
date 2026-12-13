@@ -674,7 +674,7 @@ def test_config_edit_overrides_one_instance_without_a_group_and_can_clear_it(ser
     site, calls = server
     alice = Instance("alice", 9120, "local", state="active")
     monkeypatch.setattr(Registry, "load", lambda: Registry({"alice": alice}))
-    worker = 'terminal.backend = "worker_ssh"\nplugins.enabled = ["worker-ssh"]\n'
+    worker = 'terminal.backend = "worker_ssh"\n'
     editor(monkeypatch, worker, worker, "")
     command = ["config", "edit", "--instance", "alice"]
     assert cli.main(command) == 0
@@ -711,7 +711,7 @@ def test_neither_edit_can_save_a_conflicting_worker_policy(server, monkeypatch, 
     reg = Registry({"alice": Instance("alice", 9120, "local", state="active", group="sales")})
     monkeypatch.setattr(Registry, "load", lambda: reg)
     (tmp_path / folder).mkdir()
-    (tmp_path / folder / f"{other}.toml").write_text('terminal.backend = "worker_ssh"\nplugins.enabled = ["worker-ssh"]')
+    (tmp_path / folder / f"{other}.toml").write_text('terminal.backend = "worker_ssh"')
     editor(monkeypatch, 'plugins.disabled = ["worker-ssh"]')
     monkeypatch.setattr("builtins.input", lambda prompt: "d")
     assert cli.main(["config", "edit", option, target]) == 0

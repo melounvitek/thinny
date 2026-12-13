@@ -423,6 +423,35 @@ def test_only_group_members_use_the_worker_and_leaving_restores_both_local_pins(
     assert restarted == ["alice", "alice"] and host.policy_current(S, "alice")
 
 
+def test_a_terminal_only_override_leaves_the_instances_plugins_alone(server, incus):
+    reg, _ = server
+    reg.instances["alice"] = Instance("alice", 9120, "local", state="active")
+    enabled = json.dumps([instances.CLAUDE_PROVIDER, "extra", "worker-ssh"])
+    incus.containers["alice"] = {"state": "RUNNING", "devices": {}, "hermes_config": {"plugins.enabled": enabled}}
+    worker = parse_group('terminal.backend = "worker_ssh"', "alice.toml")
+    apply.apply(dataclasses.replace(S, overrides={"alice": worker}))
+    policy = yaml.safe_load((host.POLICIES / "alice/config.yaml").read_text())
+    assert policy["terminal"]["backend"] == "worker_ssh"
+    assert "enabled" not in policy.get("plugins", {})
+    assert incus.containers["alice"]["hermes_config"]["plugins.enabled"] == enabled
+    apply.apply(S)
+    assert incus.containers["alice"]["hermes_config"]["plugins.enabled"] == enabled
+
+
+def test_a_terminal_only_override_keeps_the_worker_and_claude_on_unlock(server, incus):
+    reg, _ = server
+    reg.instances["alice"] = Instance("alice", 9120, "local", state="active")
+    incus.containers["alice"] = {"state": "RUNNING", "devices": {}}
+    s = dataclasses.replace(LOCKED, overrides={"alice": {"terminal": {"backend": "worker_ssh"}}})
+    apply.apply(s)
+    policy = host.POLICIES / "alice/config.yaml"
+    enabled = [*json.loads(LOCKS_PLUGINS["plugins.enabled"]), "worker-ssh"]
+    assert yaml.safe_load(policy.read_text())["plugins"]["enabled"] == ["model-guard", *enabled]
+    apply.apply(dataclasses.replace(s, model_lock=False))
+    assert "enabled" not in yaml.safe_load(policy.read_text()).get("plugins", {})
+    assert json.loads(incus.containers["alice"]["hermes_config"]["plugins.enabled"]) == enabled
+
+
 def test_instance_settings_override_just_one_members_policy_until_cleared(server, incus):
     reg, restarted = server
     sales = {"terminal": {"timeout": 90, "backend": "local"}, "plugins": {"enabled": ["sales"]}}

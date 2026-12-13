@@ -164,9 +164,13 @@ def check_terminal(config: dict, source: str) -> None:
         raise SettingsError(f"{source}: terminal.backend must be local or worker_ssh")
     if terminal.get("backend") == "worker_ssh":
         plugins = config.get("plugins", {})
-        enabled = plugins.get("enabled") if isinstance(plugins, dict) else None
-        if not isinstance(enabled, list) or "worker-ssh" not in enabled or not all(isinstance(p, str) for p in enabled):
-            raise SettingsError(f"{source}: worker_ssh needs worker-ssh in the plugins.enabled list")
+        if not isinstance(plugins, dict):
+            raise SettingsError(f"{source}: plugins must be a table")
+        # Without a managed list, Hermes can enable the worker alongside the instance's own plugins.
+        enabled = plugins.get("enabled")
+        if enabled is not None and (not isinstance(enabled, list) or "worker-ssh" not in enabled
+                                    or not all(isinstance(p, str) for p in enabled)):
+            raise SettingsError(f"{source}: a pinned plugins.enabled list must include worker-ssh")
         disabled = plugins.get("disabled", [])
         if not isinstance(disabled, list) or "worker-ssh" in disabled:
             raise SettingsError(f"{source}: plugins.disabled must be a list without worker-ssh")
