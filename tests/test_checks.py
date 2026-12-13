@@ -148,6 +148,24 @@ def test_missing_built_ins_are_reported(monkeypatch, plugins, has_claude, expect
                if level == "WARN")
 
 
+@pytest.mark.parametrize("status", [None, "not enabled", "disabled", "enabled"])
+def test_doctor_checks_the_worker_plugin_only_for_members(monkeypatch, status):
+    plugins = {name: "enabled" for name, _ in render.PLUGINS}
+    if status:
+        plugins["worker-ssh"] = status
+    monkeypatch.setattr(instances, "plugin_states", lambda name: plugins)
+    monkeypatch.setattr(system, "as_user", lambda name, cmd, **kw: subprocess.CompletedProcess(cmd, 0))
+    s = dataclasses.replace(S, groups={"worker": {"terminal": {"backend": "worker_ssh"},
+                                                 "plugins": {"enabled": ["worker-ssh"]}}})
+    alice = Instance("alice", 9120, "local", state="active", group="worker")
+    bob = Instance("bob", 9121, "local", state="active")
+    assert [level for level, _, _ in checks.built_ins(s, bob)] == ["OK"]
+    [(level, message, _)] = checks.built_ins(s, alice)
+    assert level == ("OK" if status == "enabled" else "WARN")
+    if level == "WARN":
+        assert "worker-ssh" in message
+
+
 @pytest.mark.parametrize("auth, commit, expected", [
     ({"password_auth_enabled": True}, "d1", [("OK", "alice: WebUI asks for a password"), ("OK", "alice: WebUI w1")]),
     ({"password_auth_enabled": False}, "d1", [("FAIL", "alice: WebUI does not ask for a password"),

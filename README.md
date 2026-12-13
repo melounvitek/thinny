@@ -13,7 +13,7 @@ Status: in development. Design notes: [`NOTES.md`](NOTES.md). Website, in Czech:
   process and disk limits. A firewall lets it reach the internet but not mail servers on port 25,
   and nothing else. Its users have `sudo` in it.
 - **One central policy** from `config.toml`, mounted read-only as each container's `/etc/hermes`
-  (Hermes "managed scope"): approvals, the agent kept in its container, Hermes not borrowing
+  (Hermes "managed scope"): approvals, the agent's terminal in its container by default, Hermes not borrowing
   Claude Code's or Codex CLI's sign-ins on its own (it could log them out), and no messages to
   users on Telegram, email or the phone whenever Hermes restarts, such as at the nightly update or
   a reboot. It also tells the agent that it runs on a server its users reach from their own
@@ -62,7 +62,8 @@ to mail servers on port 25 either, so spam sent that way cannot get the server's
   when the admin enters a container;
 - the policy from an instance's users: they are root in their container, so the policy is a
   guardrail. `doctor` reports the bypasses it can see;
-- users from their own agent: it can do whatever they can in the container, but cannot leave it;
+- users from their own agent: it can do whatever they can in the container, and on any
+  [SSH worker](#ssh-worker) you give it;
 - a little of the server, which a shared kernel shows every container: an instance sees the server's
   number of CPUs and amount of memory, the size and use of the server's disk (through the folders
   thinny mounts into it), and kernel counters of how busy the whole server is, such as its load.
@@ -425,8 +426,8 @@ thinny instance restart --group sales   # also resize, login, model, lock, unloc
   language = "cs"
   ```
 
-- They join each member's policy, so its users cannot change them. thinny's own policy (the
-  sandbox, approvals, the model lock) wins over them, and `webapp` is thinny's. A group's
+- They join each member's policy, so its users cannot change them. thinny's own policy
+  (approvals and the model lock) wins over them, and `webapp` is thinny's. A group's
   `agent.environment_hint` follows thinny's own. A list, such as
   `plugins.enabled`, replaces the instance's own.
 - Joining a group removes the instance's own values of those settings, and leaving it does not
@@ -438,6 +439,37 @@ thinny instance restart --group sales   # also resize, login, model, lock, unloc
   `login` waits for each instance's users in turn.
 - To remove a group, move its instances to another group or none, then delete its file. While an
   instance is in a group without a file, `config apply` changes nothing and says so.
+
+### SSH worker
+
+By default thinny pins the agent's terminal to `local` in each container. To use a separate
+worker for just one instance, install and configure the `worker-ssh` plugin in that instance
+first, then put it in a group of its own with these settings:
+
+```toml
+[terminal]
+backend = "worker_ssh"
+
+[plugins]
+enabled = ["worker-ssh"]
+```
+
+With the model lock, thinny adds just `worker-ssh` to the lock's plugins. **Without the lock,
+list every plugin you want to keep** (e.g. `hermes-3310`): this list replaces the instance's.
+Leaving the group restores `local`, not the previous plugin list. `thinny doctor` checks whether
+Hermes lists the plugin as enabled, not whether it can connect. Check the worker's identity from
+an agent chat, not the Webapp's interactive terminal, which stays in the container.
+
+- The plugin must run inside Hermes (`plugins.isolation = "in_process"`, the default). Check
+  that it keeps command approvals (`skip_container_guards = False`) and what it copies to the
+  worker. Keep keys out of group files.
+- Give the instance its own SSH and network access. The agent and the instance's users get that
+  access too. The worker's files, processes and network are outside thinny's limits, monitoring
+  and backups. Leaving the group does not revoke credentials or stop remote jobs.
+- File tools and `execute_code` follow the terminal. The email gateway and its Himalaya account
+  stay in the container. Bot Screen, Chromium and `computer_use` need a streaming backend
+  (`supports_streams` and `exec_prefix`) and desktop software on the worker. The browser's
+  Python harness still runs in the container.
 
 ## Access
 

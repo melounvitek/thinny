@@ -187,7 +187,7 @@ def settings_for(s: Settings, inst: Instance) -> Settings:
         if inst.group not in s.groups:
             raise CommandError(f"{inst.name} is in the group {inst.group}, but {group_file(inst.group)} is missing")
         s = dataclasses.replace(s, hermes=s.groups[inst.group])
-    if inst.mailbox:
+    if inst.mailbox and s.terminal_backend == "local":   # himalaya and its account live in the container
         groups = s.hermes.get("agent", {}).get("environment_hint")
         hint = "\n\n".join(filter(None, [groups, render.mail_hint(inst.mailbox, HIMALAYA_BIN)]))
         s = dataclasses.replace(s, hermes=render.merged(s.hermes, {"agent": {"environment_hint": hint}}))

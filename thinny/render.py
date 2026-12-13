@@ -102,7 +102,8 @@ def managed_config(s: Settings) -> str:
         "platforms": {platform: {"gateway_restart_notification": False} for platform in ("email", "phone", "telegram")},
     }
     config = merged(s.hermes, config)   # the instance's group's settings, under thinny's own
-    hint = "\n\n".join(filter(None, [SERVER_HINT, s.hermes.get("agent", {}).get("environment_hint")]))
+    server = SERVER_HINT if s.terminal_backend == "local" else WORKER_HINT
+    hint = "\n\n".join(filter(None, [server, s.hermes.get("agent", {}).get("environment_hint")]))
     config = merged(config, {"agent": {"environment_hint": hint}})   # the group's and the mail hints after it
     return f"# {HEADER}\n# Hermes managed scope: these values win over every instance's own config.\n{to_yaml(config)}\n"
 
@@ -143,6 +144,9 @@ def himalaya_account(address: str, imap: str, smtp: str, env: str, default: bool
 SERVER_HINT = ("You run on a remote server, not on the user's computer: the host and paths above are the server's. "
                "Users reach you from their own devices, which you can't touch, and they get only what you send "
                "them. Act and speak accordingly.")
+WORKER_HINT = ("Your terminal, file tools and execute_code run on a separate SSH worker, not on the user's "
+               "computer or in the container running Hermes. Do not assume they share files or installed programs. "
+               "Send results to the user rather than assuming they can see the worker's files.")
 
 
 def mail_hint(address: str, client: str) -> str:

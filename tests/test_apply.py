@@ -423,6 +423,19 @@ def test_only_group_members_use_the_worker_and_leaving_restores_both_local_pins(
     assert restarted == ["alice", "alice"] and host.policy_current(S, "alice")
 
 
+def test_a_worker_does_not_get_instructions_to_read_the_containers_mail_config(server, incus):
+    reg, _ = server
+    reg.instances["alice"] = Instance("alice", 9120, "local", state="active", group="worker", frontend="webui",
+                                      mailbox="alice@example.org")
+    incus.containers["alice"] = {"state": "RUNNING", "devices": {}}
+    worker = {"terminal": {"backend": "worker_ssh"}, "plugins": {"enabled": ["worker-ssh"]},
+              "agent": {"environment_hint": "Office hours: 9-17."}}
+    apply.apply(dataclasses.replace(LOCKED, groups={"worker": worker}))
+    config = yaml.safe_load((host.POLICIES / "alice/config.yaml").read_text())
+    assert config["agent"]["environment_hint"] == f"{render.WORKER_HINT}\n\nOffice hours: 9-17."
+    assert config["plugins"]["enabled"] == ["worker-ssh"]   # WebUI has no lock
+
+
 def test_the_model_lock_adds_only_the_worker_plugin_and_does_not_hand_it_over_on_unlock(server, incus):
     reg, _ = server
     alice = Instance("alice", 9120, "local", state="active", group="worker")
