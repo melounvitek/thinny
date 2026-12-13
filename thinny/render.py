@@ -89,8 +89,7 @@ def managed_config(s: Settings) -> str:
             "plugins": {"enabled": plugins, "disabled": []},
         }
     config |= {
-        # The instance's container is the agent's sandbox.
-        "terminal": {"backend": "local"},
+        "terminal": {"backend": s.terminal_backend},
         "bot_desktop": {"placement": "terminal"},
         "security": {"redact_secrets": True},
         "approvals": {"mode": s.approvals},
@@ -159,9 +158,9 @@ def mail_hint(address: str, client: str) -> str:
             "answers only unread mail.")
 
 
-def managed_env() -> str:
+def managed_env(s: Settings) -> str:
     return (f"# {HEADER}\n# World-readable: never put secrets here.\n"
-            "TERMINAL_ENV=local\n"
+            f"TERMINAL_ENV={s.terminal_backend}\n"
             "HERMES_CONFIG_BACKEND=file\n")
 
 

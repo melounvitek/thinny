@@ -205,6 +205,15 @@ def test_groups_are_the_toml_files_next_to_config_toml(tmp_path):
 
 @pytest.mark.parametrize("text, message", [
     ("[webapp]\nhost = \"0.0.0.0\"\n", "webapp is thinny's"),   # each instance's address and port
+    ('terminal.backend = "docker"', "terminal.backend"),
+    ('terminal.backend = "worker_ssh\\nOTHER=value"', "terminal.backend"),
+    ('terminal = false', "terminal"),
+    ('terminal.backend = "worker_ssh"', "plugins.enabled"),
+    ('terminal.backend = "worker_ssh"\nplugins.enabled = "worker-ssh"', "plugins.enabled"),
+    ('terminal.backend = "worker_ssh"\nplugins.enabled = ["worker-ssh"]\nplugins.disabled = ["worker-ssh"]',
+     "plugins.disabled"),
+    ('terminal.backend = "worker_ssh"\nplugins.enabled = ["worker-ssh"]\nplugins.isolation = "host"',
+     "plugins.isolation"),
     ("cron.start = 2026-11-15\n", "no dates"),
     ("display = \n", "sales.toml"),
 ])

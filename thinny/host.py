@@ -85,7 +85,7 @@ def installer() -> str:
 
 def policy_files(s: Settings, name: str) -> dict[Path, str]:
     return {POLICIES / name / "config.yaml": render.managed_config(s),
-            POLICIES / name / ".env": render.managed_env(),
+            POLICIES / name / ".env": render.managed_env(s),
             POLICIES / name / "allowed-models.txt": render.allowed_models(s),
             POLICIES / name / "model-guard-message.txt": render.model_guard_message(s)}
 

@@ -69,6 +69,10 @@ class Settings:
     groups: dict[str, dict] = field(default_factory=dict)   # name -> the Hermes settings its members' policies pin
     hermes: dict = field(default_factory=dict)   # one instance's: its group's and mailbox's (instances.settings_for)
 
+    @property
+    def terminal_backend(self) -> str:
+        return self.hermes.get("terminal", {}).get("backend", "local")
+
 
 # (section, key) in config.toml -> Settings field
 KEYS = {
@@ -140,6 +144,20 @@ def parse_group(text: str, source: str) -> dict:
                             "no dates, nan or inf") from None
     if "webapp" in config:
         raise SettingsError(f"{source}: webapp is thinny's: it gives each instance its address and port")
+    # Written to the managed .env too: accept only the two literal backend names.
+    terminal = config.get("terminal", {})
+    if not isinstance(terminal, dict) or terminal.get("backend", "local") not in ("local", "worker_ssh"):
+        raise SettingsError(f"{source}: terminal.backend must be local or worker_ssh")
+    if terminal.get("backend") == "worker_ssh":
+        plugins = config.get("plugins", {})
+        enabled = plugins.get("enabled") if isinstance(plugins, dict) else None
+        if not isinstance(enabled, list) or "worker-ssh" not in enabled or not all(isinstance(p, str) for p in enabled):
+            raise SettingsError(f"{source}: worker_ssh needs worker-ssh in the plugins.enabled list")
+        disabled = plugins.get("disabled", [])
+        if not isinstance(disabled, list) or "worker-ssh" in disabled:
+            raise SettingsError(f"{source}: plugins.disabled must be a list without worker-ssh")
+        if plugins.get("isolation", "in_process") != "in_process":
+            raise SettingsError(f"{source}: worker_ssh needs plugins.isolation = \"in_process\"")
     return config
 
 

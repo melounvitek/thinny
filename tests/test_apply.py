@@ -10,7 +10,7 @@ from test_instances import LOCKED, incus  # noqa: F401 - incus: the fake Incus f
 
 from thinny import apply, dashboard, host, instances, render, system, trace
 from thinny.registry import Instance, Registry
-from thinny.settings import Settings
+from thinny.settings import Settings, parse_group
 from thinny.system import CommandError
 
 S = Settings(model="m1", allowed_models=("m1",), access_default="local")
@@ -397,6 +397,30 @@ def test_agents_of_mailboxes_from_before_learn_how_to_send_mail_after_their_grou
     assert incus.containers["alice"]["hermes_config"] == {}   # pinned now
     assert restarted == ["alice", "bob"]
     assert sales == {"agent": {"environment_hint": "Office hours: 9-17."}}   # the group's own stays as it is
+
+
+def test_only_group_members_use_the_worker_and_leaving_restores_both_local_pins(server, incus):
+    reg, restarted = server
+    reg.instances.update(alice=Instance("alice", 9120, "local", state="active"),
+                         bob=Instance("bob", 9121, "local", state="active"))
+    for name in reg.instances:
+        incus.containers[name] = {"state": "RUNNING", "devices": {}}
+        host.write_policy(S, name)
+    worker = parse_group('terminal.backend = "worker_ssh"\nterminal.timeout = 90\nplugins.enabled = ["worker-ssh"]',
+                         "worker.toml")
+    s = dataclasses.replace(S, groups={"worker": worker})
+    instances.set_group(s, reg, "alice", "worker")
+    policy = host.POLICIES / "alice"
+    config = yaml.safe_load((policy / "config.yaml").read_text())
+    assert config["terminal"] == {"backend": "worker_ssh", "timeout": 90}
+    assert config["bot_desktop"] == {"placement": "terminal"}
+    assert config["plugins"]["enabled"] == ["worker-ssh"]
+    assert "TERMINAL_ENV=worker_ssh\n" in (policy / ".env").read_text()
+    apply.apply(s)
+    assert restarted == ["alice"] and host.policy_current(S, "bob")
+
+    instances.set_group(s, reg, "alice", "")
+    assert restarted == ["alice", "alice"] and host.policy_current(S, "alice")
 
 
 def test_members_of_a_group_get_its_settings_after_losing_their_own(server, incus):
