@@ -356,6 +356,7 @@ def ensure_container(s: Settings, inst: Instance, disk_gb: int | None = None) ->
     ensure_device(inst.name, "webapp", "proxy", f"listen=tcp:127.0.0.1:{inst.port}",
                   f"connect=tcp:127.0.0.1:{inst.port}")
     ensure_trace(inst.name)
+    trace.start_sign_ins(inst.name, dt.datetime.now(dt.UTC))   # not sign-ins from the old server or backup
     if inst.moved:  # its old server turned autostart off for the move; the profile's applies again
         run(["incus", "config", "unset", inst.name, "boot.autostart"], check=False)  # 1 when unset already
     if container_state(inst.name) != "RUNNING":

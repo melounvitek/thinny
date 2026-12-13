@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import sys
 import threading
 import time
@@ -159,6 +160,103 @@ def test_a_command_stays_one_line_a_terminal_shows_as_it_is(traced, tmp_path):
         "incus exec alice -- sh -c 'true\\n2026-01-01T00:00:00+01:00 nothing\\x1b[2J'\n"
 
 
+def login(ip="192.0.2.7", **fields):
+    return json.dumps({"ts": "2026-12-13T08:14:32.123456+00:00", "event": "login_success", "provider": "basic",
+                       "user_id": "alice", "ip": ip, **fields}) + "\n"
+
+
+@pytest.mark.parametrize("ip,source", [
+    ("192.0.2.7", "from 192.0.2.7"), ("2001:db8::1", "from 2001:db8::1"),
+    ("127.0.0.1", "(IP unavailable)"), ("::1", "(IP unavailable)"), (None, "(IP unavailable)"),
+    ("::ffff:127.0.0.1", "(IP unavailable)"), ("fe80::1%eth0\nforged", "(IP unavailable)"),
+    ("proxy", "(IP unavailable)"), (1234, "(IP unavailable)"),
+])
+def test_a_webapp_sign_in_uses_only_the_time_and_address_from_hermes(ip, source):
+    assert trace.sign_in("alice", login(ip, user_id="bob\nforged")) == (
+        dt.datetime(2026, 12, 13, 8, 14, 32, 123456, tzinfo=dt.UTC), f"Webapp sign-in to alice {source}")
+
+
+@pytest.mark.parametrize("line", [login(event="login_failure"), login(event="refresh_success"),
+                                   login(event="ws_ticket_minted"), login(ts="yesterday"), login(ts=None),
+                                   login(ts="2026-12-13"), "not JSON", "[]", "{}"])
+def test_only_successful_sign_ins_with_a_time_are_traced(line):
+    assert trace.sign_in("alice", line) is None
+
+
+@pytest.fixture
+def auth_log(traced, tmp_path, monkeypatch):
+    """Run the reader as a subprocess in a stand-in for the instance's home."""
+    def as_user(name, cmd, **kw):
+        assert name == "alice"
+        return system.run(cmd, cwd=tmp_path / name, **kw)
+    monkeypatch.setattr(trace, "as_user", as_user)
+    Registry.load().get("alice").access = "lan"
+    Registry.load().get("bob").frontend = "webui"
+    path = tmp_path / "alice/.hermes/logs/dashboard-auth.log"
+    path.parent.mkdir(parents=True)
+    return path
+
+
+def test_sign_ins_start_now_and_resume_after_a_restart_and_rotation(auth_log):
+    started = dt.datetime(2026, 12, 13, tzinfo=dt.UTC)
+    noted = []
+    auth_log.write_text(login(ts="2026-12-12T00:00:00+00:00") + login() + login(event="refresh_success"))
+    trace.poll_sign_ins(started, lambda *args: noted.append(args))
+    assert noted == [("alice", *trace.sign_in("alice", login()))]
+    with auth_log.open("a") as f:
+        f.write(login("192.0.2.8"))   # even at the same timestamp
+    auth_log.rename(str(auth_log) + ".2")
+    auth_log.with_suffix(".log.1").write_text(login("192.0.2.9"))
+    auth_log.write_text(login("192.0.2.10")[:-1])   # still being written
+    restarted = started + dt.timedelta(days=1)
+    trace.poll_sign_ins(restarted, lambda *args: noted.append(args))
+    assert [text.split()[-1] for _, _, text in noted] == ["192.0.2.7", "192.0.2.8", "192.0.2.9"]
+    with auth_log.open("a") as f:
+        f.write("\n")
+    for _ in range(2):
+        trace.poll_sign_ins(restarted, lambda *args: noted.append(args))
+    assert [text.split()[-1] for _, _, text in noted] == ["192.0.2.7", "192.0.2.8", "192.0.2.9", "192.0.2.10"]
+
+
+def test_a_restart_before_the_first_read_keeps_the_original_start_time(auth_log):
+    start = dt.datetime(2026, 12, 13, tzinfo=dt.UTC)
+    trace.poll_sign_ins(start)
+    auth_log.write_text(login(ts="2026-12-12T00:00:00+00:00") + login())
+    noted = []
+    trace.poll_sign_ins(start + dt.timedelta(days=1), lambda *args: noted.append(args))
+    assert noted == [("alice", *trace.sign_in("alice", login()))]
+
+
+def test_a_large_backlog_is_read_in_bounded_batches_without_replaying_history(auth_log):
+    started = dt.datetime(2026, 12, 13, tzinfo=dt.UTC)
+    auth_log.write_text(login(ts="2026-12-12T00:00:00+00:00") * 105 + login() * 110)
+    noted = []
+    for _ in range(4):
+        before = len(noted)
+        trace.poll_sign_ins(started, lambda *args: noted.append(args))
+        assert len(noted) - before <= 100
+    assert noted == [("alice", *trace.sign_in("alice", login()))] * 110
+
+
+def test_a_missing_log_and_an_unavailable_instance_do_not_hide_the_first_login(auth_log, monkeypatch, capsys):
+    reg = Registry.load()
+    reg.instances["down"] = Instance("down", 9119, "local", state="active")
+    reg.instances["disabled"] = Instance("disabled", 9118, "local", state="disabled")
+    reader = trace.as_user
+
+    def as_user(name, cmd, **kw):
+        if name == "down":
+            raise CommandError("timeout")
+        return reader(name, cmd, **kw)
+    monkeypatch.setattr(trace, "as_user", as_user)
+    noted = []
+    for _ in range(2):
+        trace.poll_sign_ins(dt.datetime(2026, 12, 13, tzinfo=dt.UTC), lambda *args: noted.append(args))
+        auth_log.write_text(login())
+    assert noted == [("alice", *trace.sign_in("alice", login()))]
+    assert "down" in capsys.readouterr().err
+
+
 class Script(http.server.BaseHTTPRequestHandler):
     """A sheet's Apps Script web app as Google serves it: the POST gets a redirect, the script's answer
     comes at the address it points to."""
@@ -205,6 +303,34 @@ def sheet():
 
 def waiting(tmp_path, name):
     return sorted((tmp_path / "unsent" / name).glob("*.json"))
+
+
+def test_webapp_sign_ins_reach_the_journal_log_and_sheet_alongside_incus(auth_log, tmp_path, sheet, monkeypatch,
+                                                                       capsys):
+    Registry.load().get("alice").trace_sheet = sheet.url
+    when = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=5)
+    trace.poll_sign_ins(when, lambda *args: pytest.fail("no sign-ins yet"))
+    auth_log.write_text(login(ts=when.isoformat()) + login(event="login_failure"))
+    monkeypatch.setattr(trace, "SIGN_IN_INTERVAL", 0.02)
+    path = tmp_path / "alice/admin-access.log"
+    command = f'import time; print({json.dumps(event("instance-console"))!r}, flush=True); time.sleep(3)'
+    monkeypatch.setattr(trace, "MONITOR", [sys.executable, "-c", command])
+    handlers = {}
+    monkeypatch.setattr(signal, "signal", lambda sig, handler: handlers.setdefault(sig, handler))
+
+    def restart(file, content, mode):
+        if file.suffix == ".json" and "Webapp" in content:   # after logging, before saving the position
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+        return system.write_file(file, content, mode)
+    monkeypatch.setattr(trace, "write_file", restart)
+    assert trace.run() == 1
+    trace.poll_sign_ins(when, lambda *args: pytest.fail("replayed after restart"))
+    message = "Webapp sign-in to alice from 192.0.2.7"
+    timestamp = when.astimezone().isoformat(timespec="seconds")
+    assert sorted(row["entry"] for row in sheet.rows) == [message, "incus console alice"]
+    assert {"time": timestamp, "instance": "alice", "entry": message} in sheet.rows
+    assert f"{timestamp} {message}" in path.read_text().splitlines()
+    assert f"{timestamp} {message}" in capsys.readouterr().out
 
 
 def test_an_instance_with_a_sheet_gets_each_entry_as_a_row(traced, tmp_path, sheet):

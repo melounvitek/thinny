@@ -1,6 +1,6 @@
-"""The trace of admins' access to containers: every `incus exec` (`incus shell` too) and `incus console`,
+"""The trace of Webapp sign-ins and admins' access to containers: every `incus exec` (`incus shell` too) and `incus console`,
 `incus file`, snapshots and exports, from Incus's lifecycle events and its log of API requests; thinny's own
-commands once per run. It goes to the journal (and so to syslog) and,
+commands once per run. Sign-ins come from Hermes's authentication log. The trace goes to the journal and,
 for an instance, to its trace directory, which its container sees read-only, and to its Google Sheet if
 it has one. A trace, not a guard: root on the host can stop it, or reach a container around Incus."""
 
@@ -8,24 +8,28 @@ from __future__ import annotations
 
 import datetime as dt
 import http.client
+import ipaddress
 import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import threading
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 
 from .host import THINNY
 from .registry import Registry, RegistryError
-from .system import STATE_DIR, CommandError, write_file
+from .system import STATE_DIR, CommandError, as_user, write_file
 
 DIR = STATE_DIR / "trace"   # an instance's admin-access.log in DIR/<name>
 IN_CONTAINER = "/var/log/thinny"   # DIR/<name>, as the instance's container sees it
 UNSENT = STATE_DIR / "trace-unsent"   # each row for an instance's sheet as UNSENT/<name>/<number>.json until sent
 RETRY = 300   # seconds between tries to send the rows a sheet did not take
+SIGN_IN_INTERVAL = 60   # seconds between reads of Hermes's authentication log
 # A sheet's Apps Script as a web app. Nothing else: the server would post the trace wherever an URL points.
 SHEET_URL = re.compile(r"https://script\.google\.com/macros/s/[\w-]+/exec")
 MONITOR = ["incus", "monitor", "--project", "default", "--type", "lifecycle", "--type", "logging", "--format", "json"]
@@ -87,6 +91,102 @@ def entry(event: dict, noted: set[tuple[str, str]]) -> tuple[str, str] | None:
                                            item=found[2].rpartition("/")[2])
     # One line, with nothing a terminal would act on.
     return name, "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+
+
+def sign_in(name: str, line: str) -> tuple[dt.datetime, str] | None:
+    """One line of Hermes's dashboard-auth.log. The instance controls the file, not its name in the trace."""
+    try:
+        row = json.loads(line)
+        if not isinstance(row, dict) or row.get("event") != "login_success":
+            return None
+        when = dt.datetime.fromisoformat(row["ts"])
+        if when.tzinfo is None:
+            return None
+        when = when.astimezone()
+    except (KeyError, TypeError, ValueError, OverflowError, OSError, RecursionError):
+        return None
+    source = "(IP unavailable)"
+    raw = row.get("ip")
+    if isinstance(raw, str) and "%" not in raw:   # an IPv6 scope can contain arbitrary text
+        try:
+            ip = ipaddress.ip_address(raw)
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
+            if not ip.is_loopback and not ip.is_unspecified:
+                source = f"from {ip}"
+        except ValueError:
+            pass
+    return when, f"Webapp sign-in to {name} {source}"
+
+
+# Read from the last complete line in the instance, not across the host's filesystem. Open newest first
+# to find our place even after Hermes has rotated the log (up to three old copies), then read oldest first.
+READ_SIGN_INS = r'''
+import os, sys
+inode, offset = map(int, sys.argv[1].split())
+logs = {}
+for suffix in ("", ".1", ".2", ".3"):
+    try:
+        f = open(".hermes/logs/dashboard-auth.log" + suffix, "rb")
+    except FileNotFoundError:
+        continue
+    info = os.fstat(f.fileno())
+    logs[info.st_ino] = f
+    if info.st_ino == inode:
+        if offset <= info.st_size:
+            f.seek(offset)
+        break
+count = 0
+for inode, f in reversed(logs.items()):
+    offset = f.tell()
+    for line in iter(f.readline, b""):
+        if not line.endswith(b"\n"):
+            break
+        offset += len(line)
+        if b"login_success" in line and len(line) <= 16384:
+            sys.stdout.buffer.write(line)
+            count += 1
+            if count == 100:
+                print(inode, offset)
+                sys.exit()
+print(inode, offset)
+'''
+
+
+def start_sign_ins(name: str, since: dt.datetime) -> None:
+    """Keep the cutoff with the position across restarts and batches, but not a purge or restore."""
+    write_file(DIR / name / ".webapp-position", f"{since.isoformat()} 0 0", 0o600)
+
+
+def poll_sign_ins(started: dt.datetime, note: Callable[[str, dt.datetime, str], None] | None = None,
+                  stop: threading.Event | None = None) -> None:
+    """At startup only save the cutoff. Then take one bounded batch per Webapp each minute."""
+    for inst in Registry.load().current():
+        if stop and stop.is_set():
+            break
+        if inst.state != "active" or inst.frontend != "webapp":
+            continue
+        name = inst.name
+        cursor = DIR / name / ".webapp-position"
+        try:
+            if not cursor.exists():
+                start_sign_ins(name, started)
+            if note is None:
+                continue
+            since, previous = cursor.read_text().split(" ", 1)
+            cutoff = dt.datetime.fromisoformat(since)
+            result = as_user(name, ["python3", "-c", READ_SIGN_INS, previous], timeout=10, check=False)
+            *lines, position = result.stdout.splitlines()
+            if result.returncode or len(lines) > 100 or not re.fullmatch(r"[0-9]{1,20} [0-9]{1,20}", position):
+                raise ValueError("no log position")
+            for line in lines:
+                found = sign_in(name, line)
+                if found and found[0] >= cutoff:
+                    note(name, *found)
+            if previous != position and cursor.exists():
+                write_file(cursor, f"{since} {position}", 0o600)
+        except (CommandError, OSError, ValueError):
+            print(f"{name}: cannot collect Webapp sign-ins; will retry", file=sys.stderr, flush=True)
 
 
 def send(url: str, row: dict) -> None:
@@ -171,21 +271,15 @@ def connect_sheet(reg: Registry, name: str, url: str) -> None:
 def run() -> int:
     """Trace until the monitor ends (incusd stopped or restarted); systemd then starts the trace again."""
     wake, stop = threading.Event(), threading.Event()
-    sending = threading.Thread(target=sender, args=(wake, stop), daemon=True)
-    sending.start()
-    noted = set()
-    with subprocess.Popen(MONITOR, stdout=subprocess.PIPE, encoding="utf-8", errors="replace") as monitor:
-        for raw in monitor.stdout:
-            if not raw.strip():   # every event ends with an empty line
-                continue
-            found = entry(json.loads(raw), noted)
-            if found is None:
-                continue
-            name, text = found
-            print(text, flush=True)
+    started = dt.datetime.now(dt.UTC)
+    writing = threading.Lock()
+
+    def note(name: str, when: dt.datetime | None, text: str) -> None:
+        now = (when or dt.datetime.now().astimezone()).isoformat(timespec="seconds")
+        with writing:   # Incus and sign-ins share the file and number the sheet's rows together
+            print(f"{now} {text}" if when else text, flush=True)
             path = DIR / name
             if path.is_dir():   # an instance's
-                now = dt.datetime.now().astimezone().isoformat(timespec="seconds")
                 try:
                     with (path / "admin-access.log").open("a", encoding="utf-8") as f:
                         f.write(f"{now} {text}\n")
@@ -199,7 +293,38 @@ def run() -> int:
                     wake.set()
                 except OSError as e:
                     print(f"{name}: its sheet misses this entry: {e}", file=sys.stderr, flush=True)
+
+    def poll(*, initialize: bool = False) -> None:
+        try:
+            poll_sign_ins(started, None if initialize else note, stop)
+        except Exception as e:  # noqa: BLE001 - e.g. the registry is unreadable; try again next minute
+            print(f"cannot collect Webapp sign-ins: {e}", file=sys.stderr, flush=True)
+
+    def collect() -> None:
+        while not stop.wait(SIGN_IN_INTERVAL):
+            poll()
+
+    poll(initialize=True)
+    finish = threading.Event()
+    sending = threading.Thread(target=sender, args=(wake, finish), daemon=True)
+    sending.start()
+    noted = set()
+    with subprocess.Popen(MONITOR, stdout=subprocess.PIPE, encoding="utf-8", errors="replace") as monitor:
+        # A systemd restart should finish the current batch just like an Incus restart.
+        previous = signal.signal(signal.SIGTERM, lambda *_: monitor.terminate())
+        collecting = threading.Thread(target=collect, daemon=True)
+        collecting.start()
+        for raw in monitor.stdout:
+            if not raw.strip():   # every event ends with an empty line
+                continue
+            found = entry(json.loads(raw), noted)
+            if found is not None:
+                name, text = found
+                note(name, None, text)
     stop.set()
+    collecting.join()   # finish the current batch and save its position before a restart
+    finish.set()
     wake.set()
     sending.join(5)   # what is left goes now, or when the trace starts again
+    signal.signal(signal.SIGTERM, previous)
     return 1
