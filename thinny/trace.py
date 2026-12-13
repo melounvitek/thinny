@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -87,6 +88,32 @@ def entry(event: dict, noted: set[tuple[str, str]]) -> tuple[str, str] | None:
                                            item=found[2].rpartition("/")[2])
     # One line, with nothing a terminal would act on.
     return name, "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+
+
+def sign_in(name: str, line: str) -> tuple[dt.datetime, str] | None:
+    """One line of Hermes's dashboard-auth.log. The instance controls the file, not its name in the trace."""
+    try:
+        row = json.loads(line)
+        if not isinstance(row, dict) or row.get("event") != "login_success":
+            return None
+        when = dt.datetime.fromisoformat(row["ts"])
+        if when.tzinfo is None:
+            return None
+        when = when.astimezone()
+    except (KeyError, TypeError, ValueError, OverflowError, OSError, RecursionError):
+        return None
+    source = "(IP unavailable)"
+    raw = row.get("ip")
+    if isinstance(raw, str) and "%" not in raw:   # an IPv6 scope can contain arbitrary text
+        try:
+            ip = ipaddress.ip_address(raw)
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
+            if not ip.is_loopback and not ip.is_unspecified:
+                source = f"from {ip}"
+        except ValueError:
+            pass
+    return when, f"Webapp sign-in to {name} {source}"
 
 
 def send(url: str, row: dict) -> None:

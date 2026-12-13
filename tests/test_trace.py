@@ -159,6 +159,29 @@ def test_a_command_stays_one_line_a_terminal_shows_as_it_is(traced, tmp_path):
         "incus exec alice -- sh -c 'true\\n2026-01-01T00:00:00+01:00 nothing\\x1b[2J'\n"
 
 
+def login(ip="192.0.2.7", **fields):
+    return json.dumps({"ts": "2026-12-13T08:14:32.123456+00:00", "event": "login_success", "provider": "basic",
+                       "user_id": "alice", "ip": ip, **fields}) + "\n"
+
+
+@pytest.mark.parametrize("ip,source", [
+    ("192.0.2.7", "from 192.0.2.7"), ("2001:db8::1", "from 2001:db8::1"),
+    ("127.0.0.1", "(IP unavailable)"), ("::1", "(IP unavailable)"), (None, "(IP unavailable)"),
+    ("::ffff:127.0.0.1", "(IP unavailable)"), ("fe80::1%eth0\nforged", "(IP unavailable)"),
+    ("proxy", "(IP unavailable)"), (1234, "(IP unavailable)"),
+])
+def test_a_webapp_sign_in_uses_only_the_time_and_address_from_hermes(ip, source):
+    assert trace.sign_in("alice", login(ip, user_id="bob\nforged")) == (
+        dt.datetime(2026, 12, 13, 8, 14, 32, 123456, tzinfo=dt.UTC), f"Webapp sign-in to alice {source}")
+
+
+@pytest.mark.parametrize("line", [login(event="login_failure"), login(event="refresh_success"),
+                                   login(event="ws_ticket_minted"), login(ts="yesterday"), login(ts=None),
+                                   login(ts="2026-12-13"), "not JSON", "[]", "{}"])
+def test_only_successful_sign_ins_with_a_time_are_traced(line):
+    assert trace.sign_in("alice", line) is None
+
+
 class Script(http.server.BaseHTTPRequestHandler):
     """A sheet's Apps Script web app as Google serves it: the POST gets a redirect, the script's answer
     comes at the address it points to."""
