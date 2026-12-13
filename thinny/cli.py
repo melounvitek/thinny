@@ -72,19 +72,17 @@ def complete(parser: argparse.ArgumentParser, words: list[str]) -> list[str]:
         else:
             given += 1
     commands = next((a for a in parser._actions if isinstance(a, argparse._SubParsersAction)), None)
-    if value_of:
-        offered = value_of.choices or []
-    elif typed.startswith("-"):
+    if not value_of and typed.startswith("-"):
         offered = list(parser._option_string_actions)
-    elif commands:
+    elif not value_of and commands:
         offered = [command.dest for command in commands._choices_actions]   # those with help
     else:
-        argument = next((a for i, a in enumerate(parser._get_positional_actions()) if i == given or a.nargs == "*"),
-                        None)
+        argument = value_of or next((a for i, a in enumerate(parser._get_positional_actions())
+                                     if i == given or a.nargs == "*"), None)
         offered = []
         if argument and argument.choices:
             offered = argument.choices
-        elif argument and argument.dest in ("name", "names") and parser.prog != "thinny instance add" \
+        elif argument and argument.dest in ("name", "names", "instance") and parser.prog != "thinny instance add" \
                 and os.geteuid() == 0:   # add takes a new name
             offered = [inst.name for inst in Registry.load().instances.values()
                        if inst.state != "removed" or "--purge" in before]
@@ -108,9 +106,10 @@ def main(argv: list[str] | None = None) -> int:
     upd.add_argument("--scheduled", action="store_true", help="as the nightly timer: --all, but respect auto_update")
     cfg = sub.add_parser("config", help="the server settings, /etc/thinny/config.toml")
     cfg = cfg.add_subparsers(dest="action", required=True, metavar="action")
-    edt = cfg.add_parser("edit", help="edit config.toml (or a group's file, or the tokens) in $VISUAL or $EDITOR, "
-                                      "check it, then apply it").add_mutually_exclusive_group()
+    edt = cfg.add_parser("edit", help="edit server, group or instance settings or tokens in $VISUAL or $EDITOR, "
+                                      "check them, then apply them").add_mutually_exclusive_group()
     edt.add_argument("--group", help="the group's Hermes settings instead, /etc/thinny/groups/<group>.toml")
+    edt.add_argument("--instance", help="one instance's Hermes settings, /etc/thinny/instances/<instance>.toml")
     edt.add_argument("--secrets", action="store_true",
                      help="the tokens instead, /etc/thinny/secrets.env (commands read them when they need them)")
     cfg.add_parser("apply", help="bring the server in line with config.toml after editing it")
@@ -269,12 +268,12 @@ def main(argv: list[str] | None = None) -> int:
                 uninstall.run()
             return 0
         if command == "config edit":
-            if a.group:
+            if a.group is not None:
                 validate_name(a.group)
                 if a.group == "none":
                     raise CommandError("'none' means no group; choose another name")
             with lock():  # before editing: a running update says so now, not after the edit
-                if edit_config(a.group, a.secrets) and not a.secrets:
+                if edit_config(a.group, a.instance, a.secrets) and not a.secrets:
                     apply.apply(load())
             return 0
         s = load()
@@ -426,15 +425,23 @@ def check_group(s: settings.Settings, group: str) -> None:
         raise CommandError(f"no group {group}: create it with thinny config edit --group {group}")
 
 
-def edit_config(group: str | None = None, secrets: bool = False) -> bool:
-    """Edit a copy of config.toml, of a group's file or of secrets.env (a new one starts as its example), like
-    visudo: only a valid change replaces it. True when it did."""
-    path = settings.SECRETS_ENV if secrets else settings.group_file(group) if group else settings.CONFIG_TOML
+def edit_config(group: str | None, instance: str | None, secrets: bool) -> bool:
+    """Edit a copy like visudo: only a valid change replaces the file. True when it did."""
+    if instance is not None:
+        validate_name(instance)
+        inst = Registry.load().get(instance)
+        if inst.state == "removed":
+            raise CommandError(f"{instance} has been removed")
+        path = settings.instance_file(instance)
+    elif group:
+        path = settings.group_file(group)
+    else:
+        path = settings.SECRETS_ENV if secrets else settings.CONFIG_TOML
     # sudo drops the admin's $EDITOR; `editor` is Debian's and Ubuntu's default (nano).
     editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or shutil.which("editor")
     if not editor:
         raise CommandError(f"no editor found (set EDITOR), or edit {path}, then run: thinny config apply")
-    original = (path if path.exists() or not (group or secrets) else
+    original = (path if path.exists() or not (group or instance or secrets) else
                 host.LIB / ("secrets.example.env" if secrets else "group.example.toml")).read_text(encoding="utf-8")
     fd, name = tempfile.mkstemp(prefix="config-", suffix=path.suffix)   # only root reads it
     copy = Path(name)
@@ -455,8 +462,18 @@ def edit_config(group: str | None = None, secrets: bool = False) -> bool:
             try:
                 if secrets:
                     settings.parse_secrets(text, str(path))
-                elif group:
-                    settings.parse_group(text, str(path))
+                elif group or instance:
+                    # Read only the other layer: this edit may be fixing a broken file.
+                    policy = settings.parse_group(text, str(path))
+                    if instance:
+                        groups = settings.read_policies(path.parent.parent / "groups")
+                        instances.hermes_settings(settings.Settings(groups=groups, overrides={instance: policy}), inst)
+                    else:
+                        overrides = settings.read_policies(path.parent.parent / "instances")
+                        candidate = settings.Settings(groups={group: policy}, overrides=overrides)
+                        for member in Registry.load().instances.values():
+                            if member.group == group and member.state != "removed":
+                                instances.hermes_settings(candidate, member)
                 else:
                     settings.parse(text, source=str(path))
             except SettingsError as e:   # never what secrets.env holds

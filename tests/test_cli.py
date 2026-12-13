@@ -670,6 +670,46 @@ def test_config_edit_starts_a_new_group_from_the_example_and_applies_it(server, 
     assert not (tmp_path / "groups/support.toml").exists() and len(calls) == 1
 
 
+def test_config_edit_overrides_one_instance_without_a_group_and_can_clear_it(server, monkeypatch, tmp_path):
+    site, calls = server
+    alice = Instance("alice", 9120, "local", state="active")
+    monkeypatch.setattr(Registry, "load", lambda: Registry({"alice": alice}))
+    worker = 'terminal.backend = "worker_ssh"\nplugins.enabled = ["worker-ssh"]\n'
+    editor(monkeypatch, worker, worker, "")
+    command = ["config", "edit", "--instance", "alice"]
+    assert cli.main(command) == 0
+    path = tmp_path / "instances/alice.toml"
+    assert path.read_text() == worker and path.stat().st_mode & 0o777 == 0o600
+    assert instances.settings_for(settings.load(site), alice).terminal_backend == "worker_ssh"
+    assert cli.main(command) == 0 and calls == [("apply", "m1")]   # unchanged
+    assert cli.main(command) == 0 and calls == [("apply", "m1")] * 2
+    assert instances.settings_for(settings.load(site), alice).terminal_backend == "local"
+
+
+def test_config_edit_rejects_unknown_and_removed_instances_before_editing(server, monkeypatch, tmp_path):
+    reg = Registry({"alice": Instance("alice", 9120, "local", state="removed")})
+    monkeypatch.setattr(Registry, "load", lambda: reg)
+    started = editor(monkeypatch)
+    for name in ("alice", "bob", "../alice", ""):
+        assert cli.main(["config", "edit", "--instance", name]) == 1
+    assert not started and not (tmp_path / "instances").exists()
+
+
+@pytest.mark.parametrize("option, target, folder, other", [("--instance", "alice", "groups", "sales"),
+                                                          ("--group", "sales", "instances", "alice")])
+def test_neither_edit_can_save_a_conflicting_worker_policy(server, monkeypatch, tmp_path, capsys,
+                                                           option, target, folder, other):
+    reg = Registry({"alice": Instance("alice", 9120, "local", state="active", group="sales")})
+    monkeypatch.setattr(Registry, "load", lambda: reg)
+    (tmp_path / folder).mkdir()
+    (tmp_path / folder / f"{other}.toml").write_text('terminal.backend = "worker_ssh"\nplugins.enabled = ["worker-ssh"]')
+    editor(monkeypatch, 'plugins.disabled = ["worker-ssh"]')
+    monkeypatch.setattr("builtins.input", lambda prompt: "d")
+    assert cli.main(["config", "edit", option, target]) == 0
+    assert "alice: plugins.disabled" in capsys.readouterr().out
+    assert not list(tmp_path.glob(f"*/{target}.toml")) and not server[1]
+
+
 def test_config_edit_secrets_starts_from_the_example_and_applies_nothing(server, monkeypatch):
     _, calls = server
     example = (host.LIB / "secrets.example.env").read_text()
@@ -848,6 +888,7 @@ def tab(capsys, *words):
     (["instance", "add", "alice", "--frontend", "webu"], ["webui"]),
     (["instance", "frontend", "alice", ""], ["webapp", "webui"]),
     (["instance", "login", ""], []),   # only root reads the instances
+    (["config", "edit", "--instance", ""], []),
 ])
 def test_tab_completes_commands_and_options_without_root(monkeypatch, capsys, words, offered):
     monkeypatch.setattr(cli.os, "geteuid", lambda: 1000)
@@ -866,6 +907,7 @@ def test_tab_completes_the_names_of_instances_for_root(monkeypatch, capsys):
     assert tab(capsys, "instance", "login", "--provider", "=", "openai", "") == ["alice", "bob"]
     assert tab(capsys, "instance", "restart", "alice", "") == ["alice", "bob"]
     assert tab(capsys, "instance", "group", "set", "a") == ["alice"]
+    assert tab(capsys, "config", "edit", "--instance", "") == ["alice", "bob"]
     assert tab(capsys, "instance", "export", "") == ["alice", "bob"]
     assert tab(capsys, "instance", "remove", "--purge", "") == ["alice", "bob", "carol"]
     assert tab(capsys, "instance", "lock", "alice", "") == []   # models
