@@ -245,6 +245,9 @@ def update_policy(s: Settings, inst: Instance) -> None:
         kept.unlink()
     elif kept.exists():   # also after a failure here: apply finishes it
         values = json.loads(kept.read_text(encoding="utf-8"))
+        # The backend may change with the unlock, or before a failed handover finishes.
+        if "plugins.enabled" in values and s.terminal_backend == "worker_ssh":
+            values["plugins.enabled"] = json.dumps([*json.loads(values["plugins.enabled"]), "worker-ssh"])
         # A model of its own stays with its own provider and effort, but a provider pinned without a model is the one
         # it went with, unless it has one of its own too (WebUI's settings set both). Hermes shows a group's model
         # too, which leaves it the lock's provider and effort.
@@ -278,7 +281,7 @@ def locked_model(name: str, webui: bool = False) -> dict[str, str]:
     plugins = json.loads(values.get("plugins.enabled", "[]"))
     if "model-guard" in plugins:   # the lock's own plugin
         keys = ("model.provider", "agent.reasoning_effort", "model.default")
-        # The worker belongs to the group, not the lock. Leaving the group must not keep it enabled.
+        # The new policy decides whether the instance still needs the worker.
         kept = {"plugins.enabled": json.dumps([p for p in plugins if p not in ("model-guard", "worker-ssh")])}
     elif webui:   # its group's model
         keys, kept = ("model.provider", "model.default"), {}

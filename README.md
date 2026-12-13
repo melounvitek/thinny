@@ -456,22 +456,27 @@ this file before freeing the name.
 ### SSH worker
 
 By default thinny pins the agent's terminal to `local` in each container. To use a separate
-worker for just one instance, install and configure the `worker-ssh` plugin in that instance
-first, then run `thinny config edit --instance alice` and add:
+worker, install and configure `worker-ssh` in the instance first. With a model lock, thinny
+adds it to the lock's plugins automatically. Without a lock, enable it before switching:
+
+- Normally, run this on the server as root:
+  `incus exec alice -- runuser -l alice -c 'hermes plugins enable worker-ssh'`.
+- If thinny already pins `plugins.enabled`, include `worker-ssh` alongside all the existing
+  entries in the instance file. Editing the group's list would affect everyone in it.
+
+On the server, run `thinny config edit --instance alice` and add:
 
 ```toml
 [terminal]
 backend = "worker_ssh"
-
-[plugins]
-enabled = ["worker-ssh"]
 ```
 
-With the model lock, thinny adds just `worker-ssh` to the lock's plugins. **Without the lock,
-list every plugin you want to keep** (e.g. `hermes-3310`): this list replaces the instance's.
-Removing these settings restores the group's backend or `local`. `thinny doctor` checks whether
-Hermes lists the plugin as enabled, not whether it can connect. Check the worker's identity from
-an agent chat, not the Webapp's interactive terminal, which stays in the container.
+**Do not set `plugins.enabled` to just `worker-ssh`**: without a lock, that would replace the
+instance's enabled plugins, including any model provider.
+
+Removing the backend setting restores the group's backend or `local`. `thinny doctor` checks
+whether Hermes lists the plugin as enabled, not whether it can connect. Check the worker's
+identity from an agent chat, not the Webapp's interactive terminal, which stays in the container.
 
 - The plugin must run inside Hermes (`plugins.isolation = "in_process"`, the default). Check
   that it keeps command approvals (`skip_container_guards = False`) and what it copies to the

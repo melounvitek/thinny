@@ -453,9 +453,12 @@ def built_ins(s: Settings, inst: Instance):
         if name not in installed:
             found.append(warn(f"{inst.name}: plugin {name} is missing",
                               fix + f"'hermes plugins install {' '.join(args)} --yes-deps --enable'"))
-    if instances.settings_for(s, inst).terminal_backend == "worker_ssh" and installed.get("worker-ssh") != "enabled":
-        found.append(warn(f"{inst.name}: terminal needs worker-ssh, but it is missing or not enabled",
-                          "check its installation and plugins.disabled in the instance"))
+    policy = instances.settings_for(s, inst)
+    if policy.terminal_backend == "worker_ssh" and installed.get("worker-ssh") != "enabled":
+        hint = "check its installation and plugins.disabled in the instance"
+        if "worker-ssh" in installed and not policy.model_lock and "plugins.enabled" not in instances.pinned_keys(policy):
+            hint = fix + "'hermes plugins enable worker-ssh'"
+        found.append(warn(f"{inst.name}: terminal needs worker-ssh, but it is missing or not enabled", hint))
     return found or [ok(f"{inst.name}: Claude Code and the built-in plugins installed")]
 
 

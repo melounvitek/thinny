@@ -155,15 +155,17 @@ def test_doctor_checks_the_worker_plugin_only_for_members(monkeypatch, status):
         plugins["worker-ssh"] = status
     monkeypatch.setattr(instances, "plugin_states", lambda name: plugins)
     monkeypatch.setattr(system, "as_user", lambda name, cmd, **kw: subprocess.CompletedProcess(cmd, 0))
-    s = dataclasses.replace(S, groups={"worker": {"terminal": {"backend": "worker_ssh"},
-                                                 "plugins": {"enabled": ["worker-ssh"]}}})
+    s = dataclasses.replace(S, groups={"worker": {"terminal": {"backend": "worker_ssh"}}})
     alice = Instance("alice", 9120, "local", state="active", group="worker")
     bob = Instance("bob", 9121, "local", state="active")
     assert [level for level, _, _ in checks.built_ins(s, bob)] == ["OK"]
-    [(level, message, _)] = checks.built_ins(s, alice)
+    [(level, message, fix)] = checks.built_ins(s, alice)
     assert level == ("OK" if status == "enabled" else "WARN")
     if level == "WARN":
         assert "worker-ssh" in message
+        assert ("hermes plugins enable worker-ssh" in fix) == (status is not None)
+        locked = dataclasses.replace(s, model_lock=True)
+        assert "hermes plugins enable" not in checks.built_ins(locked, alice)[0][2]
 
 
 @pytest.mark.parametrize("auth, commit, expected", [
