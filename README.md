@@ -485,9 +485,21 @@ identity from an agent chat, not the Webapp's interactive terminal, which stays 
   access too. The worker's files, processes and network are outside thinny's limits, monitoring
   and backups. Removing the settings does not revoke credentials or stop remote jobs.
 - File tools and `execute_code` follow the terminal. The email gateway and its Himalaya account
-  stay in the container. Bot Screen, Chromium and `computer_use` need a streaming backend
-  (`supports_streams` and `exec_prefix`) and desktop software on the worker. The browser's
-  Python harness still runs in the container.
+  stay in the container. The browser's Python harness also runs there.
+
+By default, Bot Screen, Chromium and `computer_use` follow the terminal (`placement = "terminal"`).
+On a worker they need a streaming backend (`supports_streams` and `exec_prefix`) and desktop
+software. If the worker lacks these, Hermes refuses to start the desktop. To run it in the
+instance's container instead, add this to the instance or group file:
+
+```toml
+[bot_desktop]
+placement = "gateway"
+```
+
+This gives the desktop access to the container's files and network, not the worker's. Terminal
+commands still run on the worker. `placement = "auto"` lets Hermes decide; it does not fall back
+to the gateway when the worker cannot stream.
 
 ## Access
 

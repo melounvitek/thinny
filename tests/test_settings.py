@@ -218,6 +218,8 @@ def test_groups_are_the_toml_files_next_to_config_toml(tmp_path):
     ('terminal.backend = "docker"', "terminal.backend"),
     ('terminal.backend = "worker_ssh\\nOTHER=value"', "terminal.backend"),
     ('terminal = false', "terminal"),
+    ('bot_desktop = false', "bot_desktop.placement"),
+    ('bot_desktop.placement = "worker"', "bot_desktop.placement"),
     ('terminal.backend = "worker_ssh"\nplugins = false', "plugins"),
     ('terminal.backend = "worker_ssh"\nplugins.enabled = ["other"]', "plugins.enabled"),
     ('terminal.backend = "worker_ssh"\nplugins.enabled = "worker-ssh"', "plugins.enabled"),

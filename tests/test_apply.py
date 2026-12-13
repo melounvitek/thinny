@@ -423,6 +423,26 @@ def test_only_group_members_use_the_worker_and_leaving_restores_both_local_pins(
     assert restarted == ["alice", "alice"] and host.policy_current(S, "alice")
 
 
+def test_a_worker_can_run_its_desktop_in_the_gateway_without_moving_its_terminal(server, incus):
+    reg, restarted = server
+    reg.instances["alice"] = Instance("alice", 9120, "local", state="active", group="workers")
+    incus.containers["alice"] = {"state": "RUNNING", "devices": {}}
+    group = parse_group('terminal.backend = "worker_ssh"\nbot_desktop.placement = "auto"', "workers.toml")
+    override = parse_group('bot_desktop.placement = "gateway"', "alice.toml")
+    s = dataclasses.replace(S, groups={"workers": group}, overrides={"alice": override})
+    policy = host.POLICIES / "alice"
+    apply.apply(s)
+    config = yaml.safe_load((policy / "config.yaml").read_text())
+    assert config["bot_desktop"]["placement"] == "gateway"
+    assert config["terminal"]["backend"] == "worker_ssh"
+    assert "TERMINAL_ENV=worker_ssh\n" in (policy / ".env").read_text()
+    apply.apply(s)
+    assert restarted == ["alice"]
+    apply.apply(dataclasses.replace(s, overrides={}))
+    assert yaml.safe_load((policy / "config.yaml").read_text())["bot_desktop"]["placement"] == "auto"
+    assert restarted == ["alice", "alice"]
+
+
 def test_a_terminal_only_override_leaves_the_instances_plugins_alone(server, incus):
     reg, _ = server
     reg.instances["alice"] = Instance("alice", 9120, "local", state="active")

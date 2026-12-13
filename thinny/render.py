@@ -92,7 +92,7 @@ def managed_config(s: Settings) -> str:
         }
     config |= {
         "terminal": {"backend": s.terminal_backend},
-        "bot_desktop": {"placement": "terminal"},
+        "bot_desktop": {"placement": s.hermes.get("bot_desktop", {}).get("placement", "terminal")},
         "security": {"redact_secrets": True},
         "approvals": {"mode": s.approvals},
         # Hermes does not borrow Claude Code's or Codex CLI's sign-ins on its own: their refresh tokens rotate, so it
