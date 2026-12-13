@@ -33,8 +33,8 @@ rootless Podman); it still holds unless a later subsection says otherwise.
   the unit.
 - `approvals.mode` must not be `off`: with approvals off, computer_use runs "unrestricted"
   and looks for `cua-driver` on the host instead of in the sandbox, which breaks the Bot
-  Screen **[proto, src]**. Pin `bot_desktop.placement: terminal` so the browser and
-  computer_use stay with the terminal backend **[static]**.
+  Screen **[proto, src]**. Default `bot_desktop.placement` to `terminal` so the browser and
+  computer_use stay with the terminal backend unless the admin selects `gateway` **[static]**.
 - There is no built-in model allowlist for the main agent **[src]**. model-guard's `pre_llm_call`
   hook blocks any turn whose model is not in `allowed-models.txt` (fail closed when empty)
   **[proto]**. The hook gets the model but not the provider or effort, and does not see a

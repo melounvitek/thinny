@@ -153,6 +153,9 @@ def parse_group(text: str, source: str) -> dict:
                             "no dates, nan or inf") from None
     if "webapp" in config:
         raise SettingsError(f"{source}: webapp is thinny's: it gives each instance its address and port")
+    desktop = config.get("bot_desktop", {})
+    if not isinstance(desktop, dict) or desktop.get("placement", "terminal") not in ("terminal", "gateway", "auto"):
+        raise SettingsError(f"{source}: bot_desktop.placement must be terminal, gateway or auto")
     check_terminal(config, source)
     return config
 
