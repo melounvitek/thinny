@@ -1,4 +1,5 @@
 import dataclasses
+import datetime as dt
 import io
 import json
 import subprocess
@@ -8,7 +9,7 @@ from pathlib import Path
 import pytest
 from test_instances import LOCKED, MARK, S, incus, server_disk  # noqa: F401 - incus: the fake Incus fixture
 
-from thinny import host, instances, move, render, update
+from thinny import host, instances, move, render, trace, update
 from thinny.registry import Instance, Registry, RegistryError
 from thinny.system import CommandError
 
@@ -89,6 +90,20 @@ def test_a_moved_instance_keeps_its_users_settings_and_gets_this_servers_port_an
     out = capsys.readouterr().out
     assert "Password: unchanged" in out
     assert "if alice did not use openai-codex before, sign it in: thinny instance login alice" in out
+
+
+def test_a_move_does_not_import_sign_ins_from_the_previous_server(target, incus, monkeypatch):
+    started = dt.datetime.now(dt.UTC) - dt.timedelta(days=1)
+    old = dt.datetime.now(dt.UTC) - dt.timedelta(hours=1)
+    move.receive(S, target, "alice", "local", "", RELEASE, render.BUILT_INS, 30, archive())
+    new = dt.datetime.now(dt.UTC)
+    lines = "".join(json.dumps({"ts": t.isoformat(), "event": "login_success"}) + "\n" for t in (old, new))
+    monkeypatch.setattr(Registry, "load", lambda: target)
+    monkeypatch.setattr(trace, "as_user", lambda name, *a, **kw: subprocess.CompletedProcess(
+        [], 0, (lines if name == "alice" else "") + "123 400\n"))
+    seen = []
+    trace.poll_sign_ins(started, lambda name, when, text: seen.append((name, when)))
+    assert seen == [("alice", new)]
 
 
 def test_a_moved_instance_keeps_the_webapp_look_its_users_switched_to(target, incus):

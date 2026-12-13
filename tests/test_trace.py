@@ -217,6 +217,26 @@ def test_sign_ins_start_now_and_resume_after_a_restart_and_rotation(auth_log):
     assert [text.split()[-1] for _, _, text in noted] == ["192.0.2.7", "192.0.2.8", "192.0.2.9", "192.0.2.10"]
 
 
+def test_a_restart_before_the_first_read_keeps_the_original_start_time(auth_log):
+    start = dt.datetime(2026, 12, 13, tzinfo=dt.UTC)
+    trace.poll_sign_ins(start)
+    auth_log.write_text(login(ts="2026-12-12T00:00:00+00:00") + login())
+    noted = []
+    trace.poll_sign_ins(start + dt.timedelta(days=1), lambda *args: noted.append(args))
+    assert noted == [("alice", *trace.sign_in("alice", login()))]
+
+
+def test_a_large_backlog_is_read_in_bounded_batches_without_replaying_history(auth_log):
+    started = dt.datetime(2026, 12, 13, tzinfo=dt.UTC)
+    auth_log.write_text(login(ts="2026-12-12T00:00:00+00:00") * 105 + login() * 110)
+    noted = []
+    for _ in range(4):
+        before = len(noted)
+        trace.poll_sign_ins(started, lambda *args: noted.append(args))
+        assert len(noted) - before <= 100
+    assert noted == [("alice", *trace.sign_in("alice", login()))] * 110
+
+
 def test_a_missing_log_and_an_unavailable_instance_do_not_hide_the_first_login(auth_log, monkeypatch, capsys):
     reg = Registry.load()
     reg.instances["down"] = Instance("down", 9119, "local", state="active")
@@ -230,7 +250,7 @@ def test_a_missing_log_and_an_unavailable_instance_do_not_hide_the_first_login(a
     monkeypatch.setattr(trace, "as_user", as_user)
     noted = []
     for _ in range(2):
-        trace.poll_sign_ins(dt.datetime.now(dt.UTC), lambda *args: noted.append(args))
+        trace.poll_sign_ins(dt.datetime(2026, 12, 13, tzinfo=dt.UTC), lambda *args: noted.append(args))
         auth_log.write_text(login())
     assert noted == [("alice", *trace.sign_in("alice", login()))]
     assert "down" in capsys.readouterr().err

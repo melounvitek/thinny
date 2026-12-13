@@ -135,38 +135,55 @@ for suffix in ("", ".1", ".2", ".3"):
         if offset <= info.st_size:
             f.seek(offset)
         break
+count = 0
 for inode, f in reversed(logs.items()):
     offset = f.tell()
     for line in iter(f.readline, b""):
         if not line.endswith(b"\n"):
             break
         offset += len(line)
-        if b"login_success" in line:
+        if b"login_success" in line and len(line) <= 16384:
             sys.stdout.buffer.write(line)
+            count += 1
+            if count == 100:
+                print(inode, offset)
+                sys.exit()
 print(inode, offset)
 '''
 
 
-def poll_sign_ins(started: dt.datetime, note: Callable[[str, dt.datetime, str], None]) -> None:
-    """Keep the position with the instance's trace, so it survives restarts but not a purge. On first
-    contact skip entries from before the trace started, not sign-ins during the first minute."""
+def start_sign_ins(name: str, since: dt.datetime) -> None:
+    """Keep the cutoff with the position across restarts and batches, but not a purge or restore."""
+    write_file(DIR / name / ".webapp-position", f"{since.isoformat()} 0 0", 0o600)
+
+
+def poll_sign_ins(started: dt.datetime, note: Callable[[str, dt.datetime, str], None] | None = None,
+                  stop: threading.Event | None = None) -> None:
+    """At startup only save the cutoff. Then take one bounded batch per Webapp each minute."""
     for inst in Registry.load().current():
+        if stop and stop.is_set():
+            break
         if inst.state != "active" or inst.frontend != "webapp":
             continue
         name = inst.name
         cursor = DIR / name / ".webapp-position"
         try:
-            previous = cursor.read_text() if cursor.exists() else ""
-            result = as_user(name, ["python3", "-c", READ_SIGN_INS, previous or "0 0"], timeout=10, check=False)
+            if not cursor.exists():
+                start_sign_ins(name, started)
+            if note is None:
+                continue
+            since, previous = cursor.read_text().split(" ", 1)
+            cutoff = dt.datetime.fromisoformat(since)
+            result = as_user(name, ["python3", "-c", READ_SIGN_INS, previous], timeout=10, check=False)
             *lines, position = result.stdout.splitlines()
-            if result.returncode or not re.fullmatch(r"[0-9]{1,20} [0-9]{1,20}", position):
+            if result.returncode or len(lines) > 100 or not re.fullmatch(r"[0-9]{1,20} [0-9]{1,20}", position):
                 raise ValueError("no log position")
             for line in lines:
                 found = sign_in(name, line)
-                if found and (previous or found[0] >= started):
+                if found and found[0] >= cutoff:
                     note(name, *found)
-            if previous != position:
-                write_file(cursor, position, 0o600)
+            if previous != position and cursor.exists():
+                write_file(cursor, f"{since} {position}", 0o600)
         except (CommandError, OSError, ValueError):
             print(f"{name}: cannot collect Webapp sign-ins; will retry", file=sys.stderr, flush=True)
 
@@ -277,17 +294,20 @@ def run() -> int:
                     print(f"{name}: its sheet misses this entry: {e}", file=sys.stderr, flush=True)
 
     def collect() -> None:
-        while not stop.wait(SIGN_IN_INTERVAL):
+        first = True
+        while first or not stop.wait(SIGN_IN_INTERVAL):
             try:
-                poll_sign_ins(started, note)
+                poll_sign_ins(started, None if first else note, stop)
             except Exception as e:  # noqa: BLE001 - e.g. the registry is unreadable; try again next minute
                 print(f"cannot collect Webapp sign-ins: {e}", file=sys.stderr, flush=True)
+            first = False
 
     sending = threading.Thread(target=sender, args=(wake, stop), daemon=True)
     sending.start()
     noted = set()
     with subprocess.Popen(MONITOR, stdout=subprocess.PIPE, encoding="utf-8", errors="replace") as monitor:
-        threading.Thread(target=collect, daemon=True).start()
+        collecting = threading.Thread(target=collect, daemon=True)
+        collecting.start()
         for raw in monitor.stdout:
             if not raw.strip():   # every event ends with an empty line
                 continue
@@ -296,6 +316,7 @@ def run() -> int:
                 name, text = found
                 note(name, None, text)
     stop.set()
+    collecting.join()   # finish the current batch and save its position before a restart
     wake.set()
     sending.join(5)   # what is left goes now, or when the trace starts again
     return 1

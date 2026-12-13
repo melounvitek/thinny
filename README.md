@@ -909,7 +909,8 @@ thinny notes successful **Webapp sign-ins** (not WebUI), for example:
 Once a minute it reads new `login_success` entries in Hermes's `~/.hermes/logs/dashboard-auth.log`.
 It uses the time of sign-in, not the time of the check. It starts without importing old sign-ins and
 resumes where it left off after a restart. Opening another tab or renewing a session does not count.
-Hermes can record a desktop app sign-in the same way. The checks themselves show up as
+Hermes also logs a desktop app's sign-in once it accepts the credentials, even if the app never
+finishes connecting. The checks themselves show up as
 `thinny trace ran its commands in alice` once per run of the trace, not every minute.
 
 **The IP goes everywhere the trace goes**, including the instance's users and their Google Sheet.
