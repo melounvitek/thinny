@@ -30,7 +30,7 @@ from pathlib import Path
 from . import apply, export, host, instances, settings, trace, update
 from .registry import Instance, Registry
 from .settings import Settings, secret
-from .system import STATE_DIR, CommandError, log, run, step, write_file
+from .system import STATE_DIR, CommandError, log, printable, run, step, write_file
 
 KEY = settings.CONFIG_TOML.parent / "backup-key"   # thinny's SSH key on the backup machine, with KEY.pub beside it
 KNOWN_HOSTS = settings.CONFIG_TOML.parent / "backup-known-hosts"   # the backup machine's host key, confirmed at init
@@ -255,7 +255,7 @@ def archive(s: Settings, inst: Instance, name: str, timestamp: str, disk: int) -
     comment has what a restore needs: the Hermes release its server was at (or going to), its built-ins and disk
     size."""
     folder = Path(instances.SERVER_DISK) / "storage-pools" / instances.pool_of(inst.name) / "containers" / inst.name
-    check_room(inst.name, int(run(["du", "-sb", str(folder)], timeout=3600).stdout.split()[0]), "back up")
+    check_room(inst.name, container_size(folder), "back up")
     tag, commit = (update.UNFINISHED.read_text().split()[:2] if update.UNFINISHED.exists() else
                    host.release() or ("", ""))
     comment = json.dumps({"release": [tag, commit], "built_ins": inst.built_ins, "disk_gb": disk // 2**30})
@@ -266,6 +266,23 @@ def archive(s: Settings, inst: Instance, name: str, timestamp: str, disk: int) -
              "incus", "export", inst.name, "-", "--instance-only", "--optimized-storage", "--compression", "none",
              "--quiet",
              timeout=ARCHIVE_TIMEOUT)
+
+
+def container_size(folder: Path) -> int:
+    """du measures a live container: a file may disappear between listing its directory and measuring it."""
+    res = run(["du", "-sb", str(folder)], check=False, env={"LC_ALL": "C"}, timeout=3600)
+    if res.returncode:
+        errors = res.stderr.splitlines()
+        if res.returncode != 1 or not errors or not all(
+            line.startswith(f"du: cannot access '{folder}/") and line.endswith("': No such file or directory")
+            for line in errors
+        ):
+            tail = "\n".join(map(printable, errors[-15:]))
+            raise CommandError(f"du -sb {folder} -> exit {res.returncode}\n{tail}")
+    size, _, path = res.stdout.partition("\t")
+    if not size.isdecimal() or path.rstrip("\n") != str(folder):
+        raise CommandError(f"du -sb {folder} did not report a valid size")
+    return int(size)
 
 
 def check_room(name: str, size: int, doing: str) -> None:
