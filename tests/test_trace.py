@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import sys
 import threading
 import time
@@ -312,18 +313,18 @@ def test_webapp_sign_ins_reach_the_journal_log_and_sheet_alongside_incus(auth_lo
     auth_log.write_text(login(ts=when.isoformat()) + login(event="login_failure"))
     monkeypatch.setattr(trace, "SIGN_IN_INTERVAL", 0.02)
     path = tmp_path / "alice/admin-access.log"
-    command = f'''
-import time
-from pathlib import Path
-print({json.dumps(event("instance-console"))!r}, flush=True)
-for _ in range(300):
-    path = Path({str(path)!r})
-    if path.exists() and "Webapp" in path.read_text():
-        break
-    time.sleep(0.01)
-'''
+    command = f'import time; print({json.dumps(event("instance-console"))!r}, flush=True); time.sleep(3)'
     monkeypatch.setattr(trace, "MONITOR", [sys.executable, "-c", command])
+    handlers = {}
+    monkeypatch.setattr(signal, "signal", lambda sig, handler: handlers.setdefault(sig, handler))
+
+    def restart(file, content, mode):
+        if file.suffix == ".json" and "Webapp" in content:   # after logging, before saving the position
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+        return system.write_file(file, content, mode)
+    monkeypatch.setattr(trace, "write_file", restart)
     assert trace.run() == 1
+    trace.poll_sign_ins(when, lambda *args: pytest.fail("replayed after restart"))
     message = "Webapp sign-in to alice from 192.0.2.7"
     timestamp = when.astimezone().isoformat(timespec="seconds")
     assert sorted(row["entry"] for row in sheet.rows) == [message, "incus console alice"]

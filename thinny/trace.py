@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import threading
@@ -293,19 +294,24 @@ def run() -> int:
                 except OSError as e:
                     print(f"{name}: its sheet misses this entry: {e}", file=sys.stderr, flush=True)
 
-    def collect() -> None:
-        first = True
-        while first or not stop.wait(SIGN_IN_INTERVAL):
-            try:
-                poll_sign_ins(started, None if first else note, stop)
-            except Exception as e:  # noqa: BLE001 - e.g. the registry is unreadable; try again next minute
-                print(f"cannot collect Webapp sign-ins: {e}", file=sys.stderr, flush=True)
-            first = False
+    def poll(*, initialize: bool = False) -> None:
+        try:
+            poll_sign_ins(started, None if initialize else note, stop)
+        except Exception as e:  # noqa: BLE001 - e.g. the registry is unreadable; try again next minute
+            print(f"cannot collect Webapp sign-ins: {e}", file=sys.stderr, flush=True)
 
-    sending = threading.Thread(target=sender, args=(wake, stop), daemon=True)
+    def collect() -> None:
+        while not stop.wait(SIGN_IN_INTERVAL):
+            poll()
+
+    poll(initialize=True)
+    finish = threading.Event()
+    sending = threading.Thread(target=sender, args=(wake, finish), daemon=True)
     sending.start()
     noted = set()
     with subprocess.Popen(MONITOR, stdout=subprocess.PIPE, encoding="utf-8", errors="replace") as monitor:
+        # A systemd restart should finish the current batch just like an Incus restart.
+        previous = signal.signal(signal.SIGTERM, lambda *_: monitor.terminate())
         collecting = threading.Thread(target=collect, daemon=True)
         collecting.start()
         for raw in monitor.stdout:
@@ -317,6 +323,8 @@ def run() -> int:
                 note(name, None, text)
     stop.set()
     collecting.join()   # finish the current batch and save its position before a restart
+    finish.set()
     wake.set()
     sending.join(5)   # what is left goes now, or when the trace starts again
+    signal.signal(signal.SIGTERM, previous)
     return 1

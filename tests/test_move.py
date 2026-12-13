@@ -92,10 +92,12 @@ def test_a_moved_instance_keeps_its_users_settings_and_gets_this_servers_port_an
     assert "if alice did not use openai-codex before, sign it in: thinny instance login alice" in out
 
 
-def test_a_move_does_not_import_sign_ins_from_the_previous_server(target, incus, monkeypatch):
+@pytest.mark.parametrize("frontend", ["webapp", "webui"])
+def test_a_move_does_not_import_sign_ins_from_the_previous_server(target, incus, monkeypatch, frontend):
     started = dt.datetime.now(dt.UTC) - dt.timedelta(days=1)
     old = dt.datetime.now(dt.UTC) - dt.timedelta(hours=1)
-    move.receive(S, target, "alice", "local", "", RELEASE, render.BUILT_INS, 30, archive())
+    move.receive(S, target, "alice", "local", "", RELEASE, render.BUILT_INS, 30, archive(), frontend=frontend)
+    target.get("alice").frontend = "webapp"   # even if switched later
     new = dt.datetime.now(dt.UTC)
     lines = "".join(json.dumps({"ts": t.isoformat(), "event": "login_success"}) + "\n" for t in (old, new))
     monkeypatch.setattr(Registry, "load", lambda: target)
