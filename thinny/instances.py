@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 
 from . import host, purelymail, render, trace
 from .registry import Instance, Registry, RegistryError, validate_name
-from .settings import ACCESS_METHODS, Settings, group_file, secret
+from .settings import ACCESS_METHODS, Settings, check_terminal, group_file, instance_file, secret
 from .system import (INSTANCE_UID, STATE_DIR, CommandError, as_user, as_user_cmd, as_user_interactive, gateway_active,
                      http_status, in_container, log, printable, read_user_file, run, step, tailscale_name, uid_of,
                      write_file, write_user_file)
@@ -179,14 +179,28 @@ def devices(name: str) -> dict[str, dict[str, str]]:
     return json.loads(run(["incus", "query", f"/1.0/instances/{name}"]).stdout)["devices"]
 
 
+def hermes_settings(s: Settings, inst: Instance) -> dict:
+    """The admin's settings for this instance, before thinny's own policy."""
+    if inst.group and inst.group not in s.groups:
+        raise CommandError(f"{inst.name} is in the group {inst.group}, but {group_file(inst.group)} is missing")
+    group = s.groups.get(inst.group, {})
+    override = s.overrides.get(inst.name)
+    if not override:
+        return group
+    # A model written as a string sets just model.default, not the whole table.
+    if "model" in override:
+        override = override | {"model": model_table(override)}
+        if "model" in group:
+            group = group | {"model": model_table(group)}
+    merged = render.merged(group, override)
+    check_terminal(merged, inst.name)   # e.g. one file enables the worker and the other disables it
+    return merged
+
+
 def settings_for(s: Settings, inst: Instance) -> Settings:
-    """The settings with the Hermes settings of the instance's group and its mailbox, and its own model lock, when it
-    has them. For WebUI, never a lock nor its group's model: it reads only the instance's own config, where Hermes
-    keeps nothing the policy pins, so it would start new chats on a model of its own choosing."""
-    if inst.group:
-        if inst.group not in s.groups:
-            raise CommandError(f"{inst.name} is in the group {inst.group}, but {group_file(inst.group)} is missing")
-        s = dataclasses.replace(s, hermes=s.groups[inst.group])
+    """Apply the mailbox and model lock after the admin's group and instance settings. WebUI reads only the
+    instance's own config, where Hermes keeps nothing the policy pins, so never pin its model or lock it."""
+    s = dataclasses.replace(s, hermes=hermes_settings(s, inst))
     if inst.mailbox and s.terminal_backend == "local":   # himalaya and its account live in the container
         groups = s.hermes.get("agent", {}).get("environment_hint")
         hint = "\n\n".join(filter(None, [groups, render.mail_hint(inst.mailbox, HIMALAYA_BIN)]))
@@ -813,8 +827,8 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
     inst.frontend = frontend or inst.frontend
     inst.group = inst.group if group is None else group
     unlocked_webui = s.model_lock and inst.frontend == "webui"   # starts on the server's lock's model, unlocked
+    managed_model = model_table(hermes_settings(s, inst))   # before WebUI drops the pin
     s = settings_for(s, inst)
-    group_model = model_table(s.groups[inst.group]) if inst.group else {}   # for WebUI, not pinned
     reg.save()
 
     with step(f"{name}: container {inst.address}"):
@@ -843,8 +857,8 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
         configure_webapp(s, inst)
         if not inst.moved:  # a moved instance keeps its users' choices
             if not (s.model_lock or unlocked_webui):   # else the lock's: its group's, or its Hermes's default
-                s = dataclasses.replace(s, model_provider=str(group_model.get("provider", s.model_provider)))
-                s = dataclasses.replace(s, model=str(group_model["default"]) if group_model.get("default")
+                s = dataclasses.replace(s, model_provider=str(managed_model.get("provider", s.model_provider)))
+                s = dataclasses.replace(s, model=str(managed_model["default"]) if managed_model.get("default")
                                         else hermes_default_model(name, s.model_provider))
             # Piper (the phone's voice) speaks slowly at its own speed; lower is faster. In the Webapp's
             # chats, the Claude plugin (0.4) uses Claude Code's login only from a directory its setting names.
@@ -881,12 +895,14 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
         if unlocked_webui:
             print(f"{name} is not locked: WebUI can't keep a model lock. New chats start on {s.model}, but its users "
                   "can choose any model.")
-        elif not s.model_lock and inst.frontend == "webui" and group_model.get("default"):
-            print(group_model_note(name, s.model))
+        elif not s.model_lock and inst.frontend == "webui" and managed_model.get("default"):
+            print(webui_model_note(name, s.model))
         elif not s.model_lock:
-            print(f"{name} starts on {s.model}" + (f", which its group sets: thinny config edit --group {inst.group}"
-                  if "model.default" in pinned_keys(s) else
-                  f". To pick another once it is signed in: thinny instance model {name} <model>"))
+            if "model.default" in pinned_keys(s):
+                print(f"{name} starts on {s.model}, set by {model_edit(s, inst)}")
+            else:
+                print(f"{name} starts on {s.model}. To pick another once it is signed in: "
+                      f"thinny instance model {name} <model>")
         if secret("THINNY_TELEGRAM_MANAGER_TOKEN"):
             print(f"Then send its user a Telegram bot: thinny instance telegram {name}")
         if s.email_provider == "purelymail":
@@ -1014,12 +1030,17 @@ def change_frontend(s: Settings, reg: Registry, name: str, frontend: str) -> Non
         print(f"{name} is no longer locked: WebUI can't keep a model lock. New chats start on "
               f"{model_of(s, reg, name)[1]}, but its users can now choose any model.")
     elif model_table(before.hermes).get("default"):
-        print(group_model_note(name, model_of(s, reg, name)[1]))
+        print(webui_model_note(name, model_of(s, reg, name)[1]))
 
 
-def group_model_note(name: str, model: str) -> str:
-    return (f"{name} starts on {model}, its group's model. WebUI can't keep a group's model: its users can change "
-            "it, and it won't follow the group's.")
+def webui_model_note(name: str, model: str) -> str:
+    return f"{name} starts on {model}. WebUI can't pin a model: its users can change it."
+
+
+def model_edit(s: Settings, inst: Instance) -> str:
+    if {"provider", "default"} & model_table(s.overrides.get(inst.name, {})).keys():
+        return f"thinny config edit --instance {inst.name}"
+    return f"thinny config edit --group {inst.group}"
 
 
 def limits(reg: Registry, name: str, cpu: int | None, memory_mb: int | None, disk_gb: int | None) -> None:
@@ -1090,8 +1111,7 @@ def default_model(s: Settings, reg: Registry, name: str, model: str | None = Non
         return
     # Before either is set: Hermes would refuse the second after setting the first.
     if model and (pinned := [key for key in ("model.provider", "model.default") if key in pinned_keys(policy)]):
-        raise CommandError(f"{name}'s group {inst.group} decides its {' and '.join(pinned)}: "
-                           f"thinny config edit --group {inst.group}")
+        raise CommandError(f"{name}'s policy decides its {' and '.join(pinned)}: {model_edit(s, inst)}")
     uses, default = model_of(s, reg, name)
     available = available_models(name)
     if not model:
@@ -1208,6 +1228,7 @@ def remove(s: Settings, reg: Registry, name: str, purge: bool = False, keep_mail
             kept = kept.rename(trace.DIR / f"{name}.purged-{time.strftime('%Y-%m-%dT%H%M%S')}")
         if (trace.UNSENT / name).exists():   # not for the sheet of a new instance of the name
             shutil.rmtree(trace.UNSENT / name)
+        instance_file(name).unlink(missing_ok=True)   # a new instance of this name must not inherit the policy
         del reg.instances[name]
     else:
         inst.state = "removed"
@@ -1229,6 +1250,7 @@ def stop(name: str) -> None:
 def set_group(s: Settings, reg: Registry, name: str, group: str) -> None:
     """Put the instance in the group ("": in none); its policy pins the group's Hermes settings."""
     inst = _active(reg, name)
+    hermes_settings(s, dataclasses.replace(inst, group=group))   # check conflicts before saving the membership
     inst.group = group
     reg.save()  # first: a failure on the way leaves the change for apply to finish
     update_policy(s, inst)

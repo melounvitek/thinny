@@ -1,10 +1,9 @@
-# thinny group: /etc/thinny/groups/<group>.toml
-# Edit with: thinny config edit --group <group>
+# thinny config edit --group <group>     /etc/thinny/groups/<group>.toml
+# thinny config edit --instance <name>   /etc/thinny/instances/<name>.toml
 #
-# Hermes settings for every instance in the group (thinny instance group set <name> <group>), as in
-# Hermes's config.yaml, written in TOML. Their policy pins them: users cannot change them, and an
-# instance that joins the group loses its own values for them. thinny's own policy wins over them,
-# and webapp is thinny's. Every account in the members' containers can read them.
+# Hermes's config.yaml settings in TOML. An instance's file overrides its group's, and thinny's
+# own policy wins over both. Tables merge by key, lists replace lists. The Webapp is thinny's.
+# Pinned settings replace users' own values. Every account in the container can read them.
 # To run the agent's terminal on a separate machine instead, see README → Groups → SSH worker.
 #
 # [display]

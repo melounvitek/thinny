@@ -7,6 +7,7 @@ import json
 import os
 import re
 import tomllib
+from collections.abc import Iterable
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
@@ -67,7 +68,8 @@ class Settings:
     dashboard_subscription_usage: bool = False
     backup_target: str = ""
     groups: dict[str, dict] = field(default_factory=dict)   # name -> the Hermes settings its members' policies pin
-    hermes: dict = field(default_factory=dict)   # one instance's: its group's and mailbox's (instances.settings_for)
+    overrides: dict[str, dict] = field(default_factory=dict)   # instance name -> settings over its group's
+    hermes: dict = field(default_factory=dict)   # one instance's effective settings (instances.settings_for)
 
     @property
     def terminal_backend(self) -> str:
@@ -122,17 +124,24 @@ def load(path: Path = CONFIG_TOML) -> Settings:
         text = path.read_text(encoding="utf-8")
     except OSError as e:
         raise SettingsError(f"cannot read {path}: {e.strerror}") from e
-    groups = {group.stem: parse_group(group.read_text(encoding="utf-8"), str(group))
-              for group in sorted((path.parent / "groups").glob("*.toml"))}
-    return replace(parse(text, source=str(path)), groups=groups)
+    return replace(parse(text, source=str(path)), groups=read_policies(path.parent.glob("groups/*.toml")),
+                   overrides=read_policies(path.parent.glob("instances/*.toml")))
+
+
+def read_policies(paths: Iterable[Path]) -> dict[str, dict]:
+    return {path.stem: parse_group(path.read_text(encoding="utf-8"), str(path)) for path in sorted(paths)}
 
 
 def group_file(name: str) -> Path:
     return CONFIG_TOML.parent / "groups" / f"{name}.toml"
 
 
+def instance_file(name: str) -> Path:
+    return CONFIG_TOML.parent / "instances" / f"{name}.toml"
+
+
 def parse_group(text: str, source: str) -> dict:
-    """A group's Hermes settings: keys of Hermes's config.yaml, in TOML."""
+    """A group's or one instance's Hermes settings: keys of Hermes's config.yaml, in TOML."""
     try:
         config = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
@@ -144,6 +153,11 @@ def parse_group(text: str, source: str) -> dict:
                             "no dates, nan or inf") from None
     if "webapp" in config:
         raise SettingsError(f"{source}: webapp is thinny's: it gives each instance its address and port")
+    check_terminal(config, source)
+    return config
+
+
+def check_terminal(config: dict, source: str) -> None:
     # Written to the managed .env too: accept only the two literal backend names.
     terminal = config.get("terminal", {})
     if not isinstance(terminal, dict) or terminal.get("backend", "local") not in ("local", "worker_ssh"):
@@ -158,7 +172,6 @@ def parse_group(text: str, source: str) -> dict:
             raise SettingsError(f"{source}: plugins.disabled must be a list without worker-ssh")
         if plugins.get("isolation", "in_process") != "in_process":
             raise SettingsError(f"{source}: worker_ssh needs plugins.isolation = \"in_process\"")
-    return config
 
 
 def secret(name: str) -> str:

@@ -57,7 +57,7 @@ def apply(s: Settings) -> None:
     instances.restart_all(s, [], reg)
     if s.model_lock and (webui := [inst.name for inst in active if inst.frontend == "webui"]):
         print(f"The server's model lock doesn't apply to WebUI instances: {', '.join(webui)}")
-    if grouped := [f"{inst.name} ({inst.group})" for inst in active if inst.frontend == "webui" and inst.group
-                   and {"provider", "default"} & instances.model_table(s.groups[inst.group]).keys()]:
-        print(f"WebUI instances don't follow their group's model: {', '.join(grouped)}")
+    if unpinned := [inst.name for inst in active if inst.frontend == "webui"
+                    and {"provider", "default"} & instances.model_table(instances.hermes_settings(s, inst)).keys()]:
+        print(f"WebUI instances don't follow the model in their policy: {', '.join(unpinned)}")
     log("applied")

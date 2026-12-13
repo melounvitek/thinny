@@ -516,7 +516,7 @@ def restore_files(root: Path) -> None:
     for path in (settings.CONFIG_TOML, settings.SECRETS_ENV):
         if old(path).exists():
             shutil.copy2(old(path), path)
-    for folder in (settings.CONFIG_TOML.parent / "groups", trace.DIR):
+    for folder in (settings.CONFIG_TOML.parent / "groups", settings.CONFIG_TOML.parent / "instances", trace.DIR):
         if old(folder).exists():
             shutil.copytree(old(folder), folder, dirs_exist_ok=True)
     for path, into in ((host.RELEASE_FILE, host.RELEASE_FILE), (host.WEBUI_RELEASE_FILE, host.WEBUI_RELEASE_FILE),

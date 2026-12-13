@@ -644,6 +644,7 @@ def new_server(incus, tmp_path):
     settings.CONFIG_TOML.write_text(CONFIG)
     settings.SECRETS_ENV.write_text("THINNY_BACKUP_PASSPHRASE=kept-in-a-password-manager\n")
     shutil.rmtree(settings.CONFIG_TOML.parent / "groups", ignore_errors=True)
+    shutil.rmtree(settings.CONFIG_TOML.parent / "instances", ignore_errors=True)
     incus.containers.clear()
     incus.pools.clear()
     return Registry()
@@ -658,6 +659,8 @@ def old_server(server, nas, incus, tmp_path):
                                     "THINNY_PURELYMAIL_API_TOKEN=pm-live-x\n")
     (settings.CONFIG_TOML.parent / "groups").mkdir()
     (settings.CONFIG_TOML.parent / "groups" / "sales.toml").write_text('[agent]\nenvironment_hint = "Sales"\n')
+    (settings.CONFIG_TOML.parent / "instances").mkdir()
+    (settings.CONFIG_TOML.parent / "instances/alice.toml").write_text('terminal.timeout = 90\n')
     (trace.DIR / "alice").mkdir(parents=True)
     (trace.DIR / "alice" / "admin-access.log").write_text("2026-11-10 incus exec alice\n")
     ca = host.caddy_root_ca().parent
@@ -680,6 +683,8 @@ def test_a_new_server_gets_the_old_ones_settings_and_instances_as_they_were(old_
     # its settings, tokens, group and access traces; its own key to the backups and passphrase stay
     restored = settings.load(settings.CONFIG_TOML)
     assert restored.container_cpu == 3 and restored.groups["sales"]
+    assert restored.overrides == {"alice": {"terminal": {"timeout": 90}}}
+    assert '"timeout": 90' in (host.POLICIES / "alice/config.yaml").read_text()
     assert settings.secret("THINNY_PURELYMAIL_API_TOKEN") == "pm-live-x"
     assert (trace.DIR / "alice" / "admin-access.log").read_text() == "2026-11-10 incus exec alice\n"
     assert backup.KEY.read_text() == "PRIVATE\n"
