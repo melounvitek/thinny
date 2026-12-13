@@ -433,8 +433,16 @@ def edit_config(group: str | None, instance: str | None, secrets: bool) -> bool:
         if inst.state == "removed":
             raise CommandError(f"{instance} has been removed")
         path = settings.instance_file(instance)
+        members = [inst]
+        # Read the other layer before opening the editor: this edit can't fix a missing or broken group.
+        files = [settings.group_file(inst.group)] if inst.group else []
+        candidate = settings.Settings(groups=settings.read_policies(p for p in files if p.exists()))
+        instances.hermes_settings(candidate, inst)
     elif group:
         path = settings.group_file(group)
+        members = [i for i in Registry.load().instances.values() if i.group == group and i.state != "removed"]
+        files = (settings.instance_file(i.name) for i in members)
+        candidate = settings.Settings(overrides=settings.read_policies(p for p in files if p.exists()))
     else:
         path = settings.SECRETS_ENV if secrets else settings.CONFIG_TOML
     # sudo drops the admin's $EDITOR; `editor` is Debian's and Ubuntu's default (nano).
@@ -463,17 +471,10 @@ def edit_config(group: str | None, instance: str | None, secrets: bool) -> bool:
                 if secrets:
                     settings.parse_secrets(text, str(path))
                 elif group or instance:
-                    # Read only the other layer: this edit may be fixing a broken file.
-                    policy = settings.parse_group(text, str(path))
-                    if instance:
-                        groups = settings.read_policies(path.parent.parent / "groups")
-                        instances.hermes_settings(settings.Settings(groups=groups, overrides={instance: policy}), inst)
-                    else:
-                        overrides = settings.read_policies(path.parent.parent / "instances")
-                        candidate = settings.Settings(groups={group: policy}, overrides=overrides)
-                        for member in Registry.load().instances.values():
-                            if member.group == group and member.state != "removed":
-                                instances.hermes_settings(candidate, member)
+                    policies = candidate.overrides if instance else candidate.groups
+                    policies[path.stem] = settings.parse_group(text, str(path))
+                    for member in members:
+                        instances.hermes_settings(candidate, member)
                 else:
                     settings.parse(text, source=str(path))
             except SettingsError as e:   # never what secrets.env holds

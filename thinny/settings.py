@@ -7,6 +7,7 @@ import json
 import os
 import re
 import tomllib
+from collections.abc import Iterable
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
@@ -123,13 +124,12 @@ def load(path: Path = CONFIG_TOML) -> Settings:
         text = path.read_text(encoding="utf-8")
     except OSError as e:
         raise SettingsError(f"cannot read {path}: {e.strerror}") from e
-    return replace(parse(text, source=str(path)), groups=read_policies(path.parent / "groups"),
-                   overrides=read_policies(path.parent / "instances"))
+    return replace(parse(text, source=str(path)), groups=read_policies(path.parent.glob("groups/*.toml")),
+                   overrides=read_policies(path.parent.glob("instances/*.toml")))
 
 
-def read_policies(folder: Path) -> dict[str, dict]:
-    return {path.stem: parse_group(path.read_text(encoding="utf-8"), str(path))
-            for path in sorted(folder.glob("*.toml"))}
+def read_policies(paths: Iterable[Path]) -> dict[str, dict]:
+    return {path.stem: parse_group(path.read_text(encoding="utf-8"), str(path)) for path in sorted(paths)}
 
 
 def group_file(name: str) -> Path:

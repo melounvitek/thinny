@@ -695,6 +695,15 @@ def test_config_edit_rejects_unknown_and_removed_instances_before_editing(server
     assert not started and not (tmp_path / "instances").exists()
 
 
+def test_instance_edit_reports_a_missing_group_before_opening_the_editor(server, monkeypatch, capsys):
+    reg = Registry({"alice": Instance("alice", 9120, "local", state="active", group="sales")})
+    monkeypatch.setattr(Registry, "load", lambda: reg)
+    started = editor(monkeypatch, 'terminal.timeout = 90')
+    assert cli.main(["config", "edit", "--instance", "alice"]) == 1
+    assert "sales.toml is missing" in capsys.readouterr().err
+    assert not started
+
+
 @pytest.mark.parametrize("option, target, folder, other", [("--instance", "alice", "groups", "sales"),
                                                           ("--group", "sales", "instances", "alice")])
 def test_neither_edit_can_save_a_conflicting_worker_policy(server, monkeypatch, tmp_path, capsys,
