@@ -43,7 +43,7 @@ def test_without_the_model_lock_users_choose_their_model_effort_and_plugins():
 
 def test_a_groups_hermes_settings_join_the_policy_under_thinnys():
     yaml = pytest.importorskip("yaml")
-    group = {"display": {"language": "cs"}, "terminal": {"timeout": 60, "backend": "docker"},
+    group = {"display": {"language": "cs"}, "terminal": {"timeout": 60},
              "mcp_servers": {"github: work": {"command": "npx", "args": ["-y", "server-github"], "env": {}},
                              "on": {"command": "on-mcp"}, "123": {"url": "https://mcp.example.org/"}},
              "approvals": {"mode": "off"}, "security": False, "model": {"default": "m9"},
@@ -59,10 +59,11 @@ def test_a_groups_hermes_settings_join_the_policy_under_thinnys():
     assert config["approvals"] == {"mode": "smart"} and config["security"] == {"redact_secrets": True}
     assert config["model"] == {"default": "m1", "provider": "openai-codex"}
     # the group's own settings stay as they are
-    assert group["terminal"]["backend"] == "docker" and group["agent"] == {"environment_hint": "Office hours: 9-17."}
+    assert group["terminal"] == {"timeout": 60} and group["agent"] == {"environment_hint": "Office hours: 9-17."}
+
 
 def test_managed_env_keeps_the_agent_in_the_container():
-    env = render.managed_env()
+    env = render.managed_env(S)
     assert "TERMINAL_ENV=local\n" in env
     assert "DOCKER" not in env
 

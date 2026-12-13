@@ -10,7 +10,7 @@ from test_instances import LOCKED, incus  # noqa: F401 - incus: the fake Incus f
 
 from thinny import apply, dashboard, host, instances, render, system, trace
 from thinny.registry import Instance, Registry
-from thinny.settings import Settings
+from thinny.settings import Settings, parse_group
 from thinny.system import CommandError
 
 S = Settings(model="m1", allowed_models=("m1",), access_default="local")
@@ -397,6 +397,63 @@ def test_agents_of_mailboxes_from_before_learn_how_to_send_mail_after_their_grou
     assert incus.containers["alice"]["hermes_config"] == {}   # pinned now
     assert restarted == ["alice", "bob"]
     assert sales == {"agent": {"environment_hint": "Office hours: 9-17."}}   # the group's own stays as it is
+
+
+def test_only_group_members_use_the_worker_and_leaving_restores_both_local_pins(server, incus):
+    reg, restarted = server
+    reg.instances.update(alice=Instance("alice", 9120, "local", state="active"),
+                         bob=Instance("bob", 9121, "local", state="active"))
+    for name in reg.instances:
+        incus.containers[name] = {"state": "RUNNING", "devices": {}}
+        host.write_policy(S, name)
+    worker = parse_group('terminal.backend = "worker_ssh"\nterminal.timeout = 90\nplugins.enabled = ["worker-ssh"]',
+                         "worker.toml")
+    s = dataclasses.replace(S, groups={"worker": worker})
+    instances.set_group(s, reg, "alice", "worker")
+    policy = host.POLICIES / "alice"
+    config = yaml.safe_load((policy / "config.yaml").read_text())
+    assert config["terminal"] == {"backend": "worker_ssh", "timeout": 90}
+    assert config["bot_desktop"] == {"placement": "terminal"}
+    assert config["plugins"]["enabled"] == ["worker-ssh"]
+    assert "TERMINAL_ENV=worker_ssh\n" in (policy / ".env").read_text()
+    apply.apply(s)
+    assert restarted == ["alice"] and host.policy_current(S, "bob")
+
+    instances.set_group(s, reg, "alice", "")
+    assert restarted == ["alice", "alice"] and host.policy_current(S, "alice")
+
+
+def test_a_worker_does_not_get_instructions_to_read_the_containers_mail_config(server, incus):
+    reg, _ = server
+    reg.instances["alice"] = Instance("alice", 9120, "local", state="active", group="worker", frontend="webui",
+                                      mailbox="alice@example.org")
+    incus.containers["alice"] = {"state": "RUNNING", "devices": {}}
+    worker = {"terminal": {"backend": "worker_ssh"}, "plugins": {"enabled": ["worker-ssh"]},
+              "agent": {"environment_hint": "Office hours: 9-17."}}
+    apply.apply(dataclasses.replace(LOCKED, groups={"worker": worker}))
+    config = yaml.safe_load((host.POLICIES / "alice/config.yaml").read_text())
+    assert config["agent"]["environment_hint"] == f"{render.WORKER_HINT}\n\nOffice hours: 9-17."
+    assert config["plugins"]["enabled"] == ["worker-ssh"]   # WebUI has no lock
+
+
+def test_the_model_lock_adds_only_the_worker_plugin_and_does_not_hand_it_over_on_unlock(server, incus):
+    reg, _ = server
+    alice = Instance("alice", 9120, "local", state="active", group="worker")
+    reg.instances["alice"] = alice
+    incus.containers["alice"] = {"state": "RUNNING", "devices": {}}
+    worker = {"terminal": {"backend": "worker_ssh"}, "plugins": {"enabled": ["worker-ssh", "extra", "hermes-3310"]}}
+    s = dataclasses.replace(LOCKED, groups={"worker": worker})
+    apply.apply(s)
+    policy = host.POLICIES / "alice/config.yaml"
+    plugins = yaml.safe_load(policy.read_text())["plugins"]
+    assert plugins == {"enabled": ["model-guard", *json.loads(LOCKS_PLUGINS["plugins.enabled"]), "worker-ssh"],
+                       "disabled": []}
+
+    # Leaving the group and lifting the lock in one apply must not copy worker-ssh into the user's config.
+    alice.group = ""
+    apply.apply(S)
+    assert incus.containers["alice"]["hermes_config"]["plugins.enabled"] == LOCKS_PLUGINS["plugins.enabled"]
+    assert host.policy_current(S, "alice")
 
 
 def test_members_of_a_group_get_its_settings_after_losing_their_own(server, incus):
