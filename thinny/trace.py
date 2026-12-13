@@ -1,6 +1,6 @@
-"""The trace of admins' access to containers: every `incus exec` (`incus shell` too) and `incus console`,
+"""The trace of Webapp sign-ins and admins' access to containers: every `incus exec` (`incus shell` too) and `incus console`,
 `incus file`, snapshots and exports, from Incus's lifecycle events and its log of API requests; thinny's own
-commands once per run. It goes to the journal (and so to syslog) and,
+commands once per run. Sign-ins come from Hermes's authentication log. The trace goes to the journal and,
 for an instance, to its trace directory, which its container sees read-only, and to its Google Sheet if
 it has one. A trace, not a guard: root on the host can stop it, or reach a container around Incus."""
 
@@ -28,6 +28,7 @@ DIR = STATE_DIR / "trace"   # an instance's admin-access.log in DIR/<name>
 IN_CONTAINER = "/var/log/thinny"   # DIR/<name>, as the instance's container sees it
 UNSENT = STATE_DIR / "trace-unsent"   # each row for an instance's sheet as UNSENT/<name>/<number>.json until sent
 RETRY = 300   # seconds between tries to send the rows a sheet did not take
+SIGN_IN_INTERVAL = 60   # seconds between reads of Hermes's authentication log
 # A sheet's Apps Script as a web app. Nothing else: the server would post the trace wherever an URL points.
 SHEET_URL = re.compile(r"https://script\.google\.com/macros/s/[\w-]+/exec")
 MONITOR = ["incus", "monitor", "--project", "default", "--type", "lifecycle", "--type", "logging", "--format", "json"]
@@ -252,21 +253,15 @@ def connect_sheet(reg: Registry, name: str, url: str) -> None:
 def run() -> int:
     """Trace until the monitor ends (incusd stopped or restarted); systemd then starts the trace again."""
     wake, stop = threading.Event(), threading.Event()
-    sending = threading.Thread(target=sender, args=(wake, stop), daemon=True)
-    sending.start()
-    noted = set()
-    with subprocess.Popen(MONITOR, stdout=subprocess.PIPE, encoding="utf-8", errors="replace") as monitor:
-        for raw in monitor.stdout:
-            if not raw.strip():   # every event ends with an empty line
-                continue
-            found = entry(json.loads(raw), noted)
-            if found is None:
-                continue
-            name, text = found
-            print(text, flush=True)
+    started = dt.datetime.now(dt.UTC)
+    writing = threading.Lock()
+
+    def note(name: str, when: dt.datetime | None, text: str) -> None:
+        now = (when or dt.datetime.now().astimezone()).isoformat(timespec="seconds")
+        with writing:   # Incus and sign-ins share the file and number the sheet's rows together
+            print(f"{now} {text}" if when else text, flush=True)
             path = DIR / name
             if path.is_dir():   # an instance's
-                now = dt.datetime.now().astimezone().isoformat(timespec="seconds")
                 try:
                     with (path / "admin-access.log").open("a", encoding="utf-8") as f:
                         f.write(f"{now} {text}\n")
@@ -280,6 +275,26 @@ def run() -> int:
                     wake.set()
                 except OSError as e:
                     print(f"{name}: its sheet misses this entry: {e}", file=sys.stderr, flush=True)
+
+    def collect() -> None:
+        while not stop.wait(SIGN_IN_INTERVAL):
+            try:
+                poll_sign_ins(started, note)
+            except Exception as e:  # noqa: BLE001 - e.g. the registry is unreadable; try again next minute
+                print(f"cannot collect Webapp sign-ins: {e}", file=sys.stderr, flush=True)
+
+    sending = threading.Thread(target=sender, args=(wake, stop), daemon=True)
+    sending.start()
+    noted = set()
+    with subprocess.Popen(MONITOR, stdout=subprocess.PIPE, encoding="utf-8", errors="replace") as monitor:
+        threading.Thread(target=collect, daemon=True).start()
+        for raw in monitor.stdout:
+            if not raw.strip():   # every event ends with an empty line
+                continue
+            found = entry(json.loads(raw), noted)
+            if found is not None:
+                name, text = found
+                note(name, None, text)
     stop.set()
     wake.set()
     sending.join(5)   # what is left goes now, or when the trace starts again

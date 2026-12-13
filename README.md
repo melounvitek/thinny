@@ -900,6 +900,24 @@ what they say.
 
 ## Access trace
 
+thinny notes successful **Webapp sign-ins** (not WebUI), for example:
+
+```text
+2026-12-13T09:14:32+01:00 Webapp sign-in to alice from 192.0.2.7
+```
+
+Once a minute it reads new `login_success` entries in Hermes's `~/.hermes/logs/dashboard-auth.log`.
+It uses the time of sign-in, not the time of the check. It starts without importing old sign-ins and
+resumes where it left off after a restart. Opening another tab or renewing a session does not count.
+Hermes can record a desktop app sign-in the same way. The checks themselves show up as
+`thinny trace ran its commands in alice` once per run of the trace, not every minute.
+
+**The IP goes everywhere the trace goes**, including the instance's users and their Google Sheet.
+It is the address Hermes reports, not proof of who signed in. It depends on what the proxy passes on;
+with only a loopback address (as through SSH) the trace says `IP unavailable`. Unlike Incus events,
+sign-ins come from inside the instance: its users can change the log, and entries can be lost if
+Hermes rotates them out before thinny reads them.
+
 When someone reaches into an instance's container through Incus, with `incus exec`, `incus shell`,
 `incus console` (or its log), `incus file`, a snapshot or an export, thinny notes the time and the
 command. thinny's own commands there are noted once per run of thinny, e.g. `thinny doctor ran its

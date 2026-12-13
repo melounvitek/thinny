@@ -189,6 +189,7 @@ def auth_log(traced, tmp_path, monkeypatch):
         assert name == "alice"
         return system.run(cmd, cwd=tmp_path / name, **kw)
     monkeypatch.setattr(trace, "as_user", as_user)
+    Registry.load().get("alice").access = "lan"
     Registry.load().get("bob").frontend = "webui"
     path = tmp_path / "alice/.hermes/logs/dashboard-auth.log"
     path.parent.mkdir(parents=True)
@@ -281,6 +282,34 @@ def sheet():
 
 def waiting(tmp_path, name):
     return sorted((tmp_path / "unsent" / name).glob("*.json"))
+
+
+def test_webapp_sign_ins_reach_the_journal_log_and_sheet_alongside_incus(auth_log, tmp_path, sheet, monkeypatch,
+                                                                       capsys):
+    Registry.load().get("alice").trace_sheet = sheet.url
+    when = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=5)
+    trace.poll_sign_ins(when, lambda *args: pytest.fail("no sign-ins yet"))
+    auth_log.write_text(login(ts=when.isoformat()) + login(event="login_failure"))
+    monkeypatch.setattr(trace, "SIGN_IN_INTERVAL", 0.02)
+    path = tmp_path / "alice/admin-access.log"
+    command = f'''
+import time
+from pathlib import Path
+print({json.dumps(event("instance-console"))!r}, flush=True)
+for _ in range(300):
+    path = Path({str(path)!r})
+    if path.exists() and "Webapp" in path.read_text():
+        break
+    time.sleep(0.01)
+'''
+    monkeypatch.setattr(trace, "MONITOR", [sys.executable, "-c", command])
+    assert trace.run() == 1
+    message = "Webapp sign-in to alice from 192.0.2.7"
+    timestamp = when.astimezone().isoformat(timespec="seconds")
+    assert sorted(row["entry"] for row in sheet.rows) == [message, "incus console alice"]
+    assert {"time": timestamp, "instance": "alice", "entry": message} in sheet.rows
+    assert f"{timestamp} {message}" in path.read_text().splitlines()
+    assert f"{timestamp} {message}" in capsys.readouterr().out
 
 
 def test_an_instance_with_a_sheet_gets_each_entry_as_a_row(traced, tmp_path, sheet):
