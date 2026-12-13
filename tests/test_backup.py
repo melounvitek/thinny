@@ -43,7 +43,7 @@ class Machine:
         self.archives = {}   # name -> {"time", "comment", "data" (bytes) or "files" (path -> bytes)}, in order
         self.down = False   # whether the backup machine answers
         self.server = None   # the fake Incus, for the commands thinny runs on the server
-        self.sizes = {}   # container -> what du says its folder takes
+        self.du = {}   # container -> (size or None, errors)
         self.applied = []   # thinny config apply's runs on the server
 
     def tool(self, name, script):
@@ -87,7 +87,9 @@ class Machine:
             return "".join(line for address, line in lines.items()
                            if ipaddress.ip_address(address) == ipaddress.ip_address(cmd[5])), "", 0
         elif cmd[0] == "du":
-            return f"{self.sizes.get(Path(cmd[-1]).name, 2**20)}\t{cmd[-1]}\n", "", 0
+            size, errors = self.du.get(Path(cmd[-1]).name, (2**20, ""))
+            out = f"{size}\t{cmd[-1]}\n" if size is not None else ""
+            return out, errors.format(folder=cmd[-1]), 1 if errors else 0
         elif self.server:
             res = self.server.run(cmd, check=False)
             return res.stdout, res.stderr, res.returncode
@@ -445,9 +447,39 @@ def test_an_instance_without_its_container_fails_the_backup(server, nas, incus):
     assert not nas.archives
 
 
-def test_a_container_without_room_on_the_servers_disk_for_its_archive_is_not_exported(server, nas, incus, monkeypatch):
+VANISHED = "du: cannot access '{folder}/rootfs/kanban.db-wal': No such file or directory\n"
+
+
+def test_files_disappearing_while_du_measures_a_live_container_do_not_stop_the_backup(server, nas):
+    nas.du["bob"] = 2**20, (VANISHED +
+                            "du: cannot read directory '{folder}/tmp/cache': No such file or directory\n"
+                            "du: cannot access \"{folder}/it's gone\": No such file or directory\n"
+                            "du: cannot access $'{folder}/has\\nnewline': No such file or directory\n")
+    assert backup.create(S, server, scheduled=True) == 0
+    [run] = runs(nas)
+    assert f"{run}.instance.bob" in nas.archives and f"{run}.server" in nas.archives
+
+
+@pytest.mark.parametrize("size, errors", [
+    (2**20, "du: cannot read directory '{folder}/private': Permission denied\n"),
+    (2**20, VANISHED + "du: cannot access '{folder}/state.db': Input/output error\n"),
+    (None, "du: cannot access '{folder}': No such file or directory\n"),
+    (0, "du: cannot read directory '{folder}': No such file or directory\n"),
+    (None, VANISHED),
+    ("invalid", VANISHED),
+])
+def test_other_du_failures_still_stop_the_backup(server, nas, incus, size, errors):
+    nas.du["bob"] = size, errors
+    assert backup.create(S, server, scheduled=True) == 1
+    assert "du" in json.loads(backup.STATUS_FILE.read_text())["detail"]
+    assert not incus.ran("incus export bob") and not nas.archives
+
+
+@pytest.mark.parametrize("errors", ["", VANISHED])
+def test_a_container_without_room_on_the_servers_disk_for_its_archive_is_not_exported(server, nas, incus, monkeypatch,
+                                                                                    errors):
     server_disk(monkeypatch, 100 * 2**30, free=15 * 2**30)   # 5 GiB above the last tenth
-    nas.sizes["bob"] = 6 * 2**30
+    nas.du["bob"] = 6 * 2**30, errors
     assert backup.create(S, server) == 1
     assert "the server needs 6.0 GiB free on top of 10% of its disk to back up bob" in \
         json.loads(backup.STATUS_FILE.read_text())["detail"]
