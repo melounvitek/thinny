@@ -182,6 +182,59 @@ def test_only_successful_sign_ins_with_a_time_are_traced(line):
     assert trace.sign_in("alice", line) is None
 
 
+@pytest.fixture
+def auth_log(traced, tmp_path, monkeypatch):
+    """Run the reader as a subprocess in a stand-in for the instance's home."""
+    def as_user(name, cmd, **kw):
+        assert name == "alice"
+        return system.run(cmd, cwd=tmp_path / name, **kw)
+    monkeypatch.setattr(trace, "as_user", as_user)
+    Registry.load().get("bob").frontend = "webui"
+    path = tmp_path / "alice/.hermes/logs/dashboard-auth.log"
+    path.parent.mkdir(parents=True)
+    return path
+
+
+def test_sign_ins_start_now_and_resume_after_a_restart_and_rotation(auth_log):
+    started = dt.datetime(2026, 12, 13, tzinfo=dt.UTC)
+    noted = []
+    auth_log.write_text(login(ts="2026-12-12T00:00:00+00:00") + login() + login(event="refresh_success"))
+    trace.poll_sign_ins(started, lambda *args: noted.append(args))
+    assert noted == [("alice", *trace.sign_in("alice", login()))]
+    with auth_log.open("a") as f:
+        f.write(login("192.0.2.8"))   # even at the same timestamp
+    auth_log.rename(str(auth_log) + ".2")
+    auth_log.with_suffix(".log.1").write_text(login("192.0.2.9"))
+    auth_log.write_text(login("192.0.2.10")[:-1])   # still being written
+    restarted = started + dt.timedelta(days=1)
+    trace.poll_sign_ins(restarted, lambda *args: noted.append(args))
+    assert [text.split()[-1] for _, _, text in noted] == ["192.0.2.7", "192.0.2.8", "192.0.2.9"]
+    with auth_log.open("a") as f:
+        f.write("\n")
+    for _ in range(2):
+        trace.poll_sign_ins(restarted, lambda *args: noted.append(args))
+    assert [text.split()[-1] for _, _, text in noted] == ["192.0.2.7", "192.0.2.8", "192.0.2.9", "192.0.2.10"]
+
+
+def test_a_missing_log_and_an_unavailable_instance_do_not_hide_the_first_login(auth_log, monkeypatch, capsys):
+    reg = Registry.load()
+    reg.instances["down"] = Instance("down", 9119, "local", state="active")
+    reg.instances["disabled"] = Instance("disabled", 9118, "local", state="disabled")
+    reader = trace.as_user
+
+    def as_user(name, cmd, **kw):
+        if name == "down":
+            raise CommandError("timeout")
+        return reader(name, cmd, **kw)
+    monkeypatch.setattr(trace, "as_user", as_user)
+    noted = []
+    for _ in range(2):
+        trace.poll_sign_ins(dt.datetime.now(dt.UTC), lambda *args: noted.append(args))
+        auth_log.write_text(login())
+    assert noted == [("alice", *trace.sign_in("alice", login()))]
+    assert "down" in capsys.readouterr().err
+
+
 class Script(http.server.BaseHTTPRequestHandler):
     """A sheet's Apps Script web app as Google serves it: the POST gets a redirect, the script's answer
     comes at the address it points to."""

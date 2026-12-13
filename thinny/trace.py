@@ -17,11 +17,12 @@ import subprocess
 import sys
 import threading
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 
 from .host import THINNY
 from .registry import Registry, RegistryError
-from .system import STATE_DIR, CommandError, write_file
+from .system import STATE_DIR, CommandError, as_user, write_file
 
 DIR = STATE_DIR / "trace"   # an instance's admin-access.log in DIR/<name>
 IN_CONTAINER = "/var/log/thinny"   # DIR/<name>, as the instance's container sees it
@@ -114,6 +115,59 @@ def sign_in(name: str, line: str) -> tuple[dt.datetime, str] | None:
         except ValueError:
             pass
     return when, f"Webapp sign-in to {name} {source}"
+
+
+# Read from the last complete line in the instance, not across the host's filesystem. Open newest first
+# to find our place even after Hermes has rotated the log (up to three old copies), then read oldest first.
+READ_SIGN_INS = r'''
+import os, sys
+inode, offset = map(int, sys.argv[1].split())
+logs = {}
+for suffix in ("", ".1", ".2", ".3"):
+    try:
+        f = open(".hermes/logs/dashboard-auth.log" + suffix, "rb")
+    except FileNotFoundError:
+        continue
+    info = os.fstat(f.fileno())
+    logs[info.st_ino] = f
+    if info.st_ino == inode:
+        if offset <= info.st_size:
+            f.seek(offset)
+        break
+for inode, f in reversed(logs.items()):
+    offset = f.tell()
+    for line in iter(f.readline, b""):
+        if not line.endswith(b"\n"):
+            break
+        offset += len(line)
+        if b"login_success" in line:
+            sys.stdout.buffer.write(line)
+print(inode, offset)
+'''
+
+
+def poll_sign_ins(started: dt.datetime, note: Callable[[str, dt.datetime, str], None]) -> None:
+    """Keep the position with the instance's trace, so it survives restarts but not a purge. On first
+    contact skip entries from before the trace started, not sign-ins during the first minute."""
+    for inst in Registry.load().current():
+        if inst.state != "active" or inst.frontend != "webapp":
+            continue
+        name = inst.name
+        cursor = DIR / name / ".webapp-position"
+        try:
+            previous = cursor.read_text() if cursor.exists() else ""
+            result = as_user(name, ["python3", "-c", READ_SIGN_INS, previous or "0 0"], timeout=10, check=False)
+            *lines, position = result.stdout.splitlines()
+            if result.returncode or not re.fullmatch(r"[0-9]{1,20} [0-9]{1,20}", position):
+                raise ValueError("no log position")
+            for line in lines:
+                found = sign_in(name, line)
+                if found and (previous or found[0] >= started):
+                    note(name, *found)
+            if previous != position:
+                write_file(cursor, position, 0o600)
+        except (CommandError, OSError, ValueError):
+            print(f"{name}: cannot collect Webapp sign-ins; will retry", file=sys.stderr, flush=True)
 
 
 def send(url: str, row: dict) -> None:
