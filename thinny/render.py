@@ -82,6 +82,8 @@ def managed_config(s: Settings) -> str:
     config = {}
     if s.model_lock:  # without it, the instance's own config holds these, seeded at instance add
         plugins = ["model-guard", *([s.language_pack] if s.language_pack else []), *(name for name, _ in PLUGINS)]
+        if s.terminal_backend == "worker_ssh":   # only the terminal plugin gets through the lock
+            plugins.append("worker-ssh")
         config = {
             "model": {"provider": s.model_provider, "default": s.model},
             "agent": {"reasoning_effort": s.reasoning_effort},

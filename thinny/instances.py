@@ -264,7 +264,8 @@ def locked_model(name: str, webui: bool = False) -> dict[str, str]:
     plugins = json.loads(values.get("plugins.enabled", "[]"))
     if "model-guard" in plugins:   # the lock's own plugin
         keys = ("model.provider", "agent.reasoning_effort", "model.default")
-        kept = {"plugins.enabled": json.dumps([p for p in plugins if p != "model-guard"])}
+        # The worker belongs to the group, not the lock. Leaving the group must not keep it enabled.
+        kept = {"plugins.enabled": json.dumps([p for p in plugins if p not in ("model-guard", "worker-ssh")])}
     elif webui:   # its group's model
         keys, kept = ("model.provider", "model.default"), {}
         model = json.loads(values.get("model") or "null")

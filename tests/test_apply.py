@@ -423,6 +423,26 @@ def test_only_group_members_use_the_worker_and_leaving_restores_both_local_pins(
     assert restarted == ["alice", "alice"] and host.policy_current(S, "alice")
 
 
+def test_the_model_lock_adds_only_the_worker_plugin_and_does_not_hand_it_over_on_unlock(server, incus):
+    reg, _ = server
+    alice = Instance("alice", 9120, "local", state="active", group="worker")
+    reg.instances["alice"] = alice
+    incus.containers["alice"] = {"state": "RUNNING", "devices": {}}
+    worker = {"terminal": {"backend": "worker_ssh"}, "plugins": {"enabled": ["worker-ssh", "extra", "hermes-3310"]}}
+    s = dataclasses.replace(LOCKED, groups={"worker": worker})
+    apply.apply(s)
+    policy = host.POLICIES / "alice/config.yaml"
+    plugins = yaml.safe_load(policy.read_text())["plugins"]
+    assert plugins == {"enabled": ["model-guard", *json.loads(LOCKS_PLUGINS["plugins.enabled"]), "worker-ssh"],
+                       "disabled": []}
+
+    # Leaving the group and lifting the lock in one apply must not copy worker-ssh into the user's config.
+    alice.group = ""
+    apply.apply(S)
+    assert incus.containers["alice"]["hermes_config"]["plugins.enabled"] == LOCKS_PLUGINS["plugins.enabled"]
+    assert host.policy_current(S, "alice")
+
+
 def test_members_of_a_group_get_its_settings_after_losing_their_own(server, incus):
     reg, restarted = server
     reg.instances.update(alice=Instance("alice", 9120, "local", state="active", group="sales"),
