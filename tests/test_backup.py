@@ -451,7 +451,10 @@ VANISHED = "du: cannot access '{folder}/rootfs/kanban.db-wal': No such file or d
 
 
 def test_files_disappearing_while_du_measures_a_live_container_do_not_stop_the_backup(server, nas):
-    nas.du["bob"] = 2**20, VANISHED + VANISHED.replace("-wal", "-shm")
+    nas.du["bob"] = 2**20, (VANISHED +
+                            "du: cannot read directory '{folder}/tmp/cache': No such file or directory\n"
+                            "du: cannot access \"{folder}/it's gone\": No such file or directory\n"
+                            "du: cannot access $'{folder}/has\\nnewline': No such file or directory\n")
     assert backup.create(S, server, scheduled=True) == 0
     [run] = runs(nas)
     assert f"{run}.instance.bob" in nas.archives and f"{run}.server" in nas.archives
@@ -461,6 +464,7 @@ def test_files_disappearing_while_du_measures_a_live_container_do_not_stop_the_b
     (2**20, "du: cannot read directory '{folder}/private': Permission denied\n"),
     (2**20, VANISHED + "du: cannot access '{folder}/state.db': Input/output error\n"),
     (None, "du: cannot access '{folder}': No such file or directory\n"),
+    (0, "du: cannot read directory '{folder}': No such file or directory\n"),
     (None, VANISHED),
     ("invalid", VANISHED),
 ])

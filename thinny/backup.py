@@ -273,10 +273,9 @@ def container_size(folder: Path) -> int:
     res = run(["du", "-sb", str(folder)], check=False, env={"LC_ALL": "C"}, timeout=3600)
     if res.returncode:
         errors = res.stderr.splitlines()
-        if res.returncode != 1 or not errors or not all(
-            line.startswith(f"du: cannot access '{folder}/") and line.endswith("': No such file or directory")
-            for line in errors
-        ):
+        missing = re.compile(rf"""du: cannot (?:access|read directory) \$?(['"]){re.escape(str(folder))}/"""
+                             r".+\1: No such file or directory")
+        if res.returncode != 1 or not errors or not all(map(missing.fullmatch, errors)):
             tail = "\n".join(map(printable, errors[-15:]))
             raise CommandError(f"du -sb {folder} -> exit {res.returncode}\n{tail}")
     size, _, path = res.stdout.partition("\t")
