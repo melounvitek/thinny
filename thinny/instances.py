@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 
 from . import host, purelymail, render, trace
 from .registry import Instance, Registry, RegistryError, validate_name
-from .settings import ACCESS_METHODS, Settings, check_terminal, group_file, secret
+from .settings import ACCESS_METHODS, Settings, check_terminal, group_file, instance_file, secret
 from .system import (INSTANCE_UID, STATE_DIR, CommandError, as_user, as_user_cmd, as_user_interactive, gateway_active,
                      http_status, in_container, log, printable, read_user_file, run, step, tailscale_name, uid_of,
                      write_file, write_user_file)
@@ -1228,6 +1228,7 @@ def remove(s: Settings, reg: Registry, name: str, purge: bool = False, keep_mail
             kept = kept.rename(trace.DIR / f"{name}.purged-{time.strftime('%Y-%m-%dT%H%M%S')}")
         if (trace.UNSENT / name).exists():   # not for the sheet of a new instance of the name
             shutil.rmtree(trace.UNSENT / name)
+        instance_file(name).unlink(missing_ok=True)   # a new instance of this name must not inherit the policy
         del reg.instances[name]
     else:
         inst.state = "removed"

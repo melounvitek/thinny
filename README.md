@@ -298,7 +298,7 @@ thinny instance restart --group sales   # instead of names: resize, login, model
   instance is not under the server's lock (`config apply` names those it leaves out), `lock`
   refuses it, and `lock --group` skips it and names it. Switching to WebUI removes the instance's
   own lock and keeps the lock's model as its own; back on the Webapp, it is under the server's
-  lock, if any. A group's `model.default` and `model.provider` are not pinned for it either: they
+  lock, if any. Group and instance files cannot pin `model.default` or `model.provider` either: they
   are where it starts when it has no model of its own, and it does not follow their changes
   (`config apply` names it).
 - Since thinny has WebUI, an instance keeps its password in plain text in
@@ -360,8 +360,8 @@ thinny instance restart --group sales   # instead of names: resize, login, model
   (ChatGPT: the first of Hermes's list, such as `gpt-6-sol`; Claude, for which Hermes has none:
   the Claude plugin's first model); `model` changes it. On a locked instance (the server's lock,
   or its own `lock`), the lock decides where new chats start, so `model` refuses it: change its
-  lock with `lock`, or `unlock` it first. Without a lock, a group that sets `model.default` or
-  `model.provider` decides those (but not WebUI's), and `model` refuses too: change the group's file.
+  lock with `lock`, or `unlock` it first. Without a lock, a group or instance file can pin
+  `model.default` or `model.provider` (except for WebUI), and `model` refuses too: edit that file.
 - Names are 2-32 lowercase letters, digits and `-`, starting with a letter and not ending with
   `-`. Names and ports are
   not reused, and a disabled instance cannot be re-enabled.
@@ -403,7 +403,7 @@ thinny instance restart --group sales   # instead of names: resize, login, model
   with sudo without a password. It asks nothing, so connect once as root by hand to accept the
   host key (`sudo ssh admin@new-server true`). sudo hides your SSH agent: thinny uses root's key
   unless you run `sudo --preserve-env=SSH_AUTH_SOCK thinny instance move ...`.
-- A moved instance arrives in no [group](#groups).
+- A moved instance arrives in no [group](#groups). Its [instance settings](#instance-settings) stay on the old server.
 
 ## Groups
 
@@ -440,11 +440,24 @@ thinny instance restart --group sales   # also resize, login, model, lock, unloc
 - To remove a group, move its instances to another group or none, then delete its file. While an
   instance is in a group without a file, `config apply` changes nothing and says so.
 
+### Instance settings
+
+To change just one instance, with or without a group, run `thinny config edit --instance alice`.
+It checks and applies `/etc/thinny/instances/alice.toml` when you save. Use the same TOML as
+for a group. For example, `terminal.timeout = 90` changes only Alice's timeout, even if the
+group sets other terminal options.
+
+The instance file overrides the group file key by key. Lists replace whole lists. Thinny's
+own policy still wins over both. As with groups, every account in the container can read the
+settings. Remove a key to inherit it again, or clear the file to drop all overrides. This does
+not recover values removed from the user's Hermes config. `instance remove --purge` deletes
+this file before freeing the name.
+
 ### SSH worker
 
 By default thinny pins the agent's terminal to `local` in each container. To use a separate
 worker for just one instance, install and configure the `worker-ssh` plugin in that instance
-first, then put it in a group of its own with these settings:
+first, then run `thinny config edit --instance alice` and add:
 
 ```toml
 [terminal]
@@ -456,16 +469,16 @@ enabled = ["worker-ssh"]
 
 With the model lock, thinny adds just `worker-ssh` to the lock's plugins. **Without the lock,
 list every plugin you want to keep** (e.g. `hermes-3310`): this list replaces the instance's.
-Leaving the group restores `local`, not the previous plugin list. `thinny doctor` checks whether
+Removing these settings restores the group's backend or `local`. `thinny doctor` checks whether
 Hermes lists the plugin as enabled, not whether it can connect. Check the worker's identity from
 an agent chat, not the Webapp's interactive terminal, which stays in the container.
 
 - The plugin must run inside Hermes (`plugins.isolation = "in_process"`, the default). Check
   that it keeps command approvals (`skip_container_guards = False`) and what it copies to the
-  worker. Keep keys out of group files.
+  worker. Keep keys out of group and instance files.
 - Give the instance its own SSH and network access. The agent and the instance's users get that
   access too. The worker's files, processes and network are outside thinny's limits, monitoring
-  and backups. Leaving the group does not revoke credentials or stop remote jobs.
+  and backups. Removing the settings does not revoke credentials or stop remote jobs.
 - File tools and `execute_code` follow the terminal. The email gateway and its Himalaya account
   stay in the container. Bot Screen, Chromium and `computer_use` need a streaming backend
   (`supports_streams` and `exec_prefix`) and desktop software on the worker. The browser's
@@ -813,7 +826,7 @@ thinny backup restore alice --from 2026-11-18T03:00:12   # a run from thinny bac
    removed ones, a run that lacks an active or disabled instance's backup, and names that the new
    server uses for its own containers, pools or accounts.
 
-- It brings back `config.toml`, `secrets.env`, the groups, the access traces and the certificate
+- It brings back `config.toml`, `secrets.env`, group and instance files, access traces and the certificate
   authority, and every instance at its old port and address, with everything in it, at the Hermes
   release of the backup. Disabled instances stay disabled.
 - If it stops halfway, run it again. A `config.toml` that names a network interface, or for `lan`

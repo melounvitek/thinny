@@ -296,6 +296,7 @@ def incus(tmp_path, monkeypatch):
     monkeypatch.setattr(host, "ufw_lacks_forward", lambda: False)   # whatever this machine's ufw does
     server_disk(monkeypatch, 1000 * 2**30)
     monkeypatch.setattr(host, "POLICIES", tmp_path / "policies")
+    monkeypatch.setattr(settings, "CONFIG_TOML", tmp_path / "config.toml")
     monkeypatch.setattr(Registry, "save", lambda self, path=None: None)
     monkeypatch.setattr(instances, "RESTART_PENDING", tmp_path / "restart-pending")
     monkeypatch.setattr(system, "LOG_FILE", tmp_path / "log")
@@ -1564,15 +1565,18 @@ def test_purging_an_instance_frees_its_name_and_port_and_keeps_its_trace_renamed
     assert (new.port, new.address) == (9120, "10.78.0.1")
 
 
-def test_an_instance_removed_before_can_be_purged_once_the_admin_types_its_name(incus, typed):
+def test_an_instance_removed_before_can_be_purged_once_the_admin_types_its_name(incus, typed, tmp_path):
     reg = Registry({"alice": Instance("alice", 9120, "local", state="removed")})
+    policy = tmp_path / "instances/alice.toml"
+    policy.parent.mkdir()
+    policy.write_text('display.language = "cs"')
     typed("bob")
     with pytest.raises(CommandError, match="nothing removed"):
         instances.remove(S, reg, "alice", purge=True)
-    assert reg.get("alice").state == "removed"
+    assert reg.get("alice").state == "removed" and policy.exists()
     typed("alice")
     instances.remove(S, reg, "alice", purge=True)
-    assert "alice" not in reg.instances
+    assert "alice" not in reg.instances and not policy.exists()
 
 
 def test_removing_a_pending_instance_withdraws_its_access(incus, typed, monkeypatch):
