@@ -10,7 +10,7 @@ from test_instances import LOCKED, incus  # noqa: F401 - incus: the fake Incus f
 
 from thinny import apply, dashboard, host, instances, render, system, trace
 from thinny.registry import Instance, Registry
-from thinny.settings import Settings, parse_group
+from thinny.settings import Settings, SettingsError, parse_group
 from thinny.system import CommandError
 
 S = Settings(model="m1", allowed_models=("m1",), access_default="local")
@@ -272,7 +272,7 @@ def test_webui_members_of_a_group_that_sets_the_model_have_it_as_their_own(serve
         assert host.policy_current(dataclasses.replace(s, hermes={"display": {"language": "cs"}}), name)
     assert incus.containers["carol"]["hermes_config"] == {"model.default": "m9"}
     assert incus.containers["dave"]["hermes_config"] == {"model.default": "gpt-5.5"}
-    assert "WebUI instances don't follow their group's model: carol (sales), dave (sales)" \
+    assert "WebUI instances don't follow the model in their policy: carol, dave" \
         in capsys.readouterr().out.splitlines()
 
 
@@ -421,6 +421,47 @@ def test_only_group_members_use_the_worker_and_leaving_restores_both_local_pins(
 
     instances.set_group(s, reg, "alice", "")
     assert restarted == ["alice", "alice"] and host.policy_current(S, "alice")
+
+
+def test_instance_settings_override_just_one_members_policy_until_cleared(server, incus):
+    reg, restarted = server
+    sales = {"terminal": {"timeout": 90, "backend": "local"}, "plugins": {"enabled": ["sales"]}}
+    s = dataclasses.replace(S, groups={"sales": sales})
+    for port, name in enumerate(("alice", "bob"), 9120):
+        reg.instances[name] = Instance(name, port, "local", state="active", group="sales")
+        incus.containers[name] = {"state": "RUNNING", "devices": {}}
+        host.write_policy(dataclasses.replace(s, hermes=sales), name)
+    worker = {"terminal": {"backend": "worker_ssh"}, "plugins": {"enabled": ["worker-ssh"]},
+              "approvals": {"mode": "off"}}
+    changed = dataclasses.replace(s, overrides={"alice": worker})
+    apply.apply(changed)
+    apply.apply(changed)
+    policy = host.POLICIES / "alice"
+    config = yaml.safe_load((policy / "config.yaml").read_text())
+    assert config["terminal"] == {"backend": "worker_ssh", "timeout": 90}
+    assert config["plugins"]["enabled"] == ["worker-ssh"]
+    assert config["approvals"]["mode"] == S.approvals
+    assert "TERMINAL_ENV=worker_ssh\n" in (policy / ".env").read_text()
+    assert restarted == ["alice"]
+    apply.apply(s)
+    assert restarted == ["alice", "alice"]
+    for inst in reg.current():
+        assert inst.group == "sales" and host.policy_current(dataclasses.replace(s, hermes=sales), inst.name)
+
+
+def test_a_group_change_cannot_break_an_instance_worker(server, incus):
+    reg, restarted = server
+    alice = Instance("alice", 9120, "local", state="active")
+    reg.instances["alice"] = alice
+    worker = {"terminal": {"backend": "worker_ssh"}, "plugins": {"enabled": ["worker-ssh"]}}
+    s = dataclasses.replace(S, groups={"sales": {"plugins": {"isolation": "host"}}}, overrides={"alice": worker})
+    with pytest.raises(SettingsError, match="alice.*plugins.isolation"):
+        instances.set_group(s, reg, "alice", "sales")
+    assert not alice.group and not restarted
+    alice.group = "sales"   # the same conflict after editing the files by hand
+    with pytest.raises(SettingsError, match="alice.*plugins.isolation"):
+        apply.apply(s)
+    assert not restarted
 
 
 def test_a_worker_does_not_get_instructions_to_read_the_containers_mail_config(server, incus):

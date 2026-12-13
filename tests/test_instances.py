@@ -394,7 +394,7 @@ def test_a_new_instance_in_a_group_that_sets_the_model_starts_on_the_groups(incu
     s = dataclasses.replace(S, groups={"sales": {"model": {"default": "gpt-5.5"}}})
     instances.add(s, Registry(), "alice", "local", group="sales")
     assert not incus.ran(instances.DEFAULT_MODEL) and not incus.ran("hermes config set model.default")
-    assert "alice starts on gpt-5.5, which its group sets: thinny config edit --group sales" \
+    assert "alice starts on gpt-5.5, set by thinny config edit --group sales" \
         in capsys.readouterr().out.splitlines()
 
 
@@ -1002,10 +1002,22 @@ def test_a_group_that_sets_the_model_keeps_it(incus):
     reg = unlocked_alice(incus, {"openai-codex": CODEX, instances.CLAUDE_PROVIDER: CLAUDE})
     reg.get("alice").group = "sales"
     s = dataclasses.replace(S, groups={"sales": {"model": {"default": "gpt-5.5"}}})
-    with pytest.raises(CommandError, match=re.escape("alice's group sales decides its model.default: "
+    with pytest.raises(CommandError, match=re.escape("alice's policy decides its model.default: "
                                                      "thinny config edit --group sales")):
         instances.default_model(s, reg, "alice", "claude-opus-5-5", instances.CLAUDE_PROVIDER)
     assert not incus.ran("hermes config set")
+
+
+def test_an_instance_model_override_wins_and_points_to_its_own_file(incus):
+    reg = unlocked_alice(incus, {"openai-codex": CODEX})
+    reg.get("alice").group = "sales"
+    s = dataclasses.replace(S, groups={"sales": {"model": {"provider": "nous", "default": "old"}}},
+                            overrides={"alice": {"model": "new"}})
+    instances.update_policy(s, reg.get("alice"))
+    assert host.policy_current(dataclasses.replace(s, hermes={"model": {"provider": "nous", "default": "new"}}),
+                               "alice")
+    with pytest.raises(CommandError, match="thinny config edit --instance alice"):
+        instances.default_model(s, reg, "alice", "gpt-6-sol")
 
 
 def test_only_providers_the_instance_is_signed_in_to_list_their_models(tmp_path):
@@ -1243,8 +1255,7 @@ def test_a_new_webui_instance_under_the_servers_lock_starts_unlocked_on_its_mode
 
 
 NOUS = {"model": {"provider": "nous", "default": "hermes-4"}, "display": {"language": "cs"}}
-GROUP_NOTE = ("alice starts on hermes-4, its group's model. WebUI can't keep a group's model: its users can change "
-              "it, and it won't follow the group's.")
+GROUP_NOTE = "alice starts on hermes-4. WebUI can't pin a model: its users can change it."
 
 
 @pytest.mark.parametrize("model, provider, default", [

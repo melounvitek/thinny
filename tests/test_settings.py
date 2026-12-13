@@ -195,6 +195,16 @@ def test_the_tunnel_port_is_off_by_default():
     assert parse(site(access__tunnel_port=8080)).tunnel_port == 8080
 
 
+def test_instance_settings_are_separate_from_groups_of_the_same_name(tmp_path):
+    (tmp_path / "config.toml").write_text(site())
+    for folder in ("groups", "instances"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "alice.toml").write_text(f'display.skin = "{folder}"')
+    s = load(tmp_path / "config.toml")
+    assert s.groups["alice"]["display"]["skin"] == "groups"
+    assert s.overrides["alice"]["display"]["skin"] == "instances"
+
+
 def test_groups_are_the_toml_files_next_to_config_toml(tmp_path):
     (tmp_path / "config.toml").write_text(site())
     (tmp_path / "groups").mkdir()
