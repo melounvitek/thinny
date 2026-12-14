@@ -338,6 +338,12 @@ thinny instance restart --group sales   # instead of names: resize, login, model
 - `add` takes the same `--cpu`, `--memory-mb` and `--disk-gb`. CPU and memory limits an instance was
   not given follow `[container]` in `config.toml`, also when it changes; its disk gets `disk_gb` when
   it is added. `resize` applies at once, even to a running instance. A disk can grow but not shrink.
+- Building Hermes can need more memory than running it. During each install or update, thinny raises
+  the container's live memory limit to at least `[container] update_memory_mb` (6144 MiB), even if
+  `resize` set a lower limit. It leaves higher limits alone. Afterwards it restores the normal limit
+  (`memory_mb`, 4096 MiB by default, or the instance's own). If memory is still in use, thinny logs
+  a warning and retries at the next nightly update or `thinny update --all`. A container restart
+  always uses the normal limit.
 - Each instance's disk is a storage pool of its own, a file on the server's disk that grows as the
   instance writes, so `df` in the container shows its size. Its name does not tell whose it is, as
   every instance sees it: `incus config device get alice root pool` shows alice's. `add` and `resize`

@@ -132,6 +132,8 @@ class Incus:
             if any(c.get("pool") == cmd[3] for c in self.containers.values()):
                 return "Error: The storage pool is currently in use", 1
             del self.pools[cmd[3]]
+        elif cmd[:3] == ["incus", "config", "get"] and cmd[4:] == ["limits.memory", "--expanded"]:
+            return self.containers[cmd[3]].get("config", {}).get("limits.memory", "4096MiB"), 0
         elif cmd[:3] == ["incus", "config", "set"]:
             self.containers[cmd[3]].setdefault("config", {}).update(p.split("=", 1) for p in cmd[4:])
             for setting in cmd[4:]:
@@ -296,7 +298,6 @@ PINS = {"hermes-lang-cs": "1" * 40, "claude-subscription-directsdk": "2" * 40}  
 @pytest.fixture
 def incus(tmp_path, monkeypatch):
     fake = Incus()
-    monkeypatch.setattr(instances, "CGROUPS", tmp_path / "cgroups")
     for module in (system, instances):
         monkeypatch.setattr(module, "run", fake.run)
     monkeypatch.setattr(system, "run_bytes", fake.run_bytes)
@@ -596,6 +597,43 @@ def test_failed_hermes_update_restores_the_live_limit(incus, monkeypatch):
     assert int(limit.read_text()) == 4096 * 2**20
 
 
+def test_a_busy_instance_keeps_the_extra_memory_until_it_is_safe_to_restore(incus, monkeypatch, capsys):
+    instances.add(S, Registry(), "alice", "local", memory_mb=2048)
+    group = instances.CGROUPS / "lxc.payload.alice"
+    current, limit = group / "memory.current", group / "memory.max"
+    current.write_text(str(3 * 2**30))
+    monkeypatch.setattr(host, "installer", lambda: sys.exit(1))
+    with pytest.raises(SystemExit):
+        instances.install_hermes(S, "alice", "v3", enable=False)
+    assert int(limit.read_text()) == 6 * 2**30
+    assert "alice: cannot restore" in capsys.readouterr().err
+    # A higher floor on the next attempt must not lose the original 2 GiB limit.
+    with pytest.raises(SystemExit):
+        instances.install_hermes(dataclasses.replace(S, container_update_memory_mb=8192), "alice", "v3", enable=False)
+    assert int(limit.read_text()) == 8 * 2**30
+    current.write_text(str(2**30))
+    instances.restore_memory("alice")
+    assert int(limit.read_text()) == 2 * 2**30
+
+
+@pytest.mark.parametrize("change", ["restart", "resize", "same as boost"])
+def test_recovery_leaves_a_new_container_or_a_manual_resize_alone(incus, change):
+    reg = Registry()
+    instances.add(S, reg, "alice", "local")
+    group = instances.CGROUPS / "lxc.payload.alice"
+    instances._boost_memory("alice", 6144)   # killed before the cleanup
+    if change == "restart":
+        group.rename(group.with_suffix(".old"))
+        incus.memory("alice", 6144)
+    else:
+        instances.limits(reg, "alice", None, 8192 if change == "resize" else 6144, None)
+    limit = group / "memory.max"
+    before = limit.read_text()
+    instances.restore_memory("alice")
+    assert limit.read_text() == before
+    assert not (instances.MEMORY_PENDING / "alice").exists()
+
+
 def test_the_limits_of_a_running_instance_change_without_a_restart(incus):
     reg = Registry({"alice": Instance("alice", 9120, "local", state="active")})
     incus.containers["alice"] = {"state": "RUNNING", "devices": {"eth0": {}, "policy": {}, "webapp": {}},
@@ -648,7 +686,7 @@ def server_disk(monkeypatch, total, free=None):
                         pytest.fail(f"disk_usage({path})"))
 
 
-def test_the_list_shows_what_each_instance_uses(incus, monkeypatch, capsys, tmp_path):
+def test_the_list_shows_what_each_instance_uses(incus, monkeypatch, capsys):
     reg = registry()
     reg.instances["dave"] = Instance("dave", 9123, "lan", state="active", frontend="webui")
     incus.containers = {
@@ -684,8 +722,7 @@ def test_the_list_shows_what_each_instance_uses(incus, monkeypatch, capsys, tmp_
                                     "incus_state": {"memory": {"usage": 2**29, "total": 4 * 2**30}}}
     monkeypatch.setattr(instances, "time", types.SimpleNamespace(sleep=sleep, monotonic=lambda: clock[0]))
     # Of alice's 3 GiB, 2 GiB are file cache. dave has no cgroup there: Incus's usage.
-    monkeypatch.setattr(instances, "CGROUPS", tmp_path / "cgroup")
-    alice = tmp_path / "cgroup/lxc.payload.alice"
+    alice = instances.CGROUPS / "lxc.payload.alice"
     alice.mkdir(parents=True)
     (alice / "memory.current").write_text(f"{3 * 2**30}\n")
     (alice / "memory.stat").write_text(f"anon {2**30 - 4096}\nactive_file {2**30}\ninactive_file {2**30}\nshmem 4096\n")

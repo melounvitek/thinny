@@ -49,6 +49,7 @@ HIMALAYA_BIN = "/usr/local/bin/himalaya"
 WEBUI_GIT = f"https://github.com/{host.WEBUI_REPO}"
 FRONTEND_NAMES = {"webapp": "Webapp", "webui": "WebUI"}
 CGROUPS = Path("/sys/fs/cgroup")   # each container's as lxc.payload.<name>
+MEMORY_PENDING = Path("/run/thinny-memory")   # live limits last at most until reboot
 # The Claude subscription plugin's provider; it signs in through Claude Code.
 CLAUDE_PROVIDER = "claude-subscription-directsdk-experimental"
 PROVIDER_NAMES = {"openai-codex": "ChatGPT", CLAUDE_PROVIDER: "Claude"}
@@ -474,23 +475,68 @@ def hide_update_offer(name: str) -> None:
     write_user_file(name, str(home(name) / "hermes-agent/.install_method"), "unknown\n")
 
 
+def _configured_memory(name: str) -> str:
+    return run(["incus", "config", "get", name, "limits.memory", "--expanded"]).stdout.strip()
+
+
+def _boost_memory(name: str, mb: int) -> None:
+    """Raise only the live limit. Incus keeps the override or inherited limit, also across restarts."""
+    limit = CGROUPS / f"lxc.payload.{name}/memory.max"
+    pending = MEMORY_PENDING / name
+    try:
+        live = limit.read_text().strip()
+        floor = mb * 2**20
+        if live == "max" or int(live) >= floor:
+            return
+        inode, configured = limit.stat().st_ino, _configured_memory(name)
+        original, raised = live, [str(floor)]
+        if pending.exists():   # a higher floor before the previous boost could be undone
+            old_inode, normal, previous, old_config = json.loads(pending.read_text())
+            if inode == old_inode and configured == old_config and live in previous:
+                original = normal
+                raised.append(live)   # a hard stop can leave either temporary limit in effect
+        saved = [inode, original, raised, configured]
+        write_file(pending, json.dumps(saved), 0o600)   # before the change, in case thinny is killed
+        log(f"{name}: raising the memory limit to {mb} MiB while installing Hermes")
+        limit.write_text(str(floor))
+    except (OSError, ValueError) as e:
+        raise CommandError(f"{name}: cannot set the memory limit for installing Hermes: {e}") from e
+
+
+def restore_memory(name: str) -> None:
+    """Retry after an interruption, but never undo a restart or a resize (even one to the temporary limit)."""
+    pending = MEMORY_PENDING / name
+    group = CGROUPS / f"lxc.payload.{name}"
+    limit = group / "memory.max"
+    if not pending.exists():
+        return
+    try:
+        inode, original, raised, configured = json.loads(pending.read_text())
+        if (limit.exists() and limit.stat().st_ino == inode and limit.read_text().strip() in raised
+                and _configured_memory(name) == configured):
+            # Lowering memory.max below current use can kill processes. Try to release file cache first.
+            current = group / "memory.current"
+            excess = int(current.read_text()) - int(original)
+            if excess > 0:
+                with contextlib.suppress(OSError):   # may reclaim only part of the request
+                    (group / "memory.reclaim").write_text(str(excess))
+                if int(current.read_text()) > int(original):
+                    raise CommandError("the container still uses more than its normal limit")
+            limit.write_text(original)
+        pending.unlink()
+    except (OSError, CommandError, ValueError) as e:
+        log(f"{name}: cannot restore its memory limit: {e}; will retry at the next update")
+
+
 def install_hermes(s: Settings, name: str, commit: str, enable: bool) -> None:
     """Hermes at exactly `commit` with the official installer (a first install or an update),
     the Webapp, the Claude Code CLI, the language pack and the built-in plugins. `enable` turns the
     plugins on in the instance's own list."""
-    # Change only the live cgroup, not the Incus override or the profile the container inherits.
-    limit = CGROUPS / f"lxc.payload.{name}/memory.max"
-    original = limit.read_text().strip()
-    floor = s.container_update_memory_mb * 2**20
-    boost = original != "max" and int(original) < floor
-    if boost:
-        log(f"{name}: raising the memory limit to {s.container_update_memory_mb} MiB while installing Hermes")
-        limit.write_text(str(floor))
     try:
+        _boost_memory(name, s.container_update_memory_mb)
         _install_hermes(s, name, commit, enable)
     finally:
-        if boost and limit.read_text().strip() == str(floor):
-            limit.write_text(original)
+        restore_memory(name)
 
 
 def _install_hermes(s: Settings, name: str, commit: str, enable: bool) -> None:

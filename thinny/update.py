@@ -33,6 +33,9 @@ def run(s: Settings, reg: Registry, *, dry_run: bool = False, manual: bool = Fal
     log(f"=== thinny update{' --all' if manual else ' --scheduled'}{' --now' if now else ''}"
         f"{' --dry-run' if dry_run else ''}")
     try:
+        if not dry_run:
+            for name in reg.instances:
+                instances.restore_memory(name)   # even when no release is due
         unfinished = UNFINISHED.read_text().split() if UNFINISHED.exists() else []
         if unfinished and not dry_run:  # whatever its age, and without asking GitHub
             tag, commit, *current = unfinished
