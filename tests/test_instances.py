@@ -132,8 +132,13 @@ class Incus:
             if any(c.get("pool") == cmd[3] for c in self.containers.values()):
                 return "Error: The storage pool is currently in use", 1
             del self.pools[cmd[3]]
+        elif cmd[:3] == ["incus", "config", "get"] and cmd[4:] == ["limits.memory", "--expanded"]:
+            return self.containers[cmd[3]].get("config", {}).get("limits.memory", "4096MiB"), 0
         elif cmd[:3] == ["incus", "config", "set"]:
             self.containers[cmd[3]].setdefault("config", {}).update(p.split("=", 1) for p in cmd[4:])
+            for setting in cmd[4:]:
+                if setting.startswith("limits.memory="):
+                    self.memory(cmd[3], int(setting.split("=")[1].removesuffix("MiB")))
         elif cmd[:3] == ["incus", "config", "unset"]:
             if self.containers[cmd[3]].get("config", {}).pop(cmd[4], None) is None:
                 return f"Error: Can't unset key '{cmd[4]}', it's not currently set", 1
@@ -170,9 +175,11 @@ class Incus:
                 if d["type"] == "disk" and "source" in d and d.get("required") != "false" \
                         and not Path(d["source"]).exists():
                     return f'Error: Missing source path "{d["source"]}" for disk "{device}"', 1
-            self.containers[cmd[3]] = container | {"pool": cmd[cmd.index("--storage") + 1]}
+            self.containers[cmd[3]] = container | {"pool": cmd[cmd.index("--storage") + 1], "state": "STOPPED"}
         elif cmd[:2] == ["incus", "start"]:
             self.containers[cmd[2]]["state"] = "RUNNING"
+            configured = self.containers[cmd[2]].get("config", {}).get("limits.memory", "4096MiB")
+            self.memory(cmd[2], int(configured.removesuffix("MiB")))
         elif cmd[:2] == ["incus", "delete"]:
             del self.containers[cmd[-1]]
         elif cmd[:2] == ["incus", "stop"]:
@@ -184,6 +191,12 @@ class Incus:
                 return "Error: Instance is not running", 1
             return self.inside(self.containers[cmd[2]], cmd[cmd.index("--") + 1:], input)
         return "", 0
+
+    def memory(self, name, mb):
+        group = instances.CGROUPS / f"lxc.payload.{name}"
+        group.mkdir(parents=True, exist_ok=True)
+        (group / "memory.max").write_text(f"{mb * 2**20}\n")
+        (group / "memory.current").write_text("0\n")
 
     def inside(self, c, cmd, input=None):
         assert cmd[:2] == system.INTERNAL   # thinny's own, so not traced
@@ -551,6 +564,76 @@ def test_an_instance_can_get_its_own_limits_instead_of_the_sites(incus):
     assert not incus.ran("incus config set bob")
 
 
+@pytest.mark.parametrize("normal, during", [(None, 6144), (2048, 6144), (6144, 6144), (8192, 8192)])
+def test_hermes_install_and_webapp_build_have_room_without_changing_incus(incus, monkeypatch, normal, during):
+    limit = instances.CGROUPS / "lxc.payload.alice/memory.max"
+    seen = []
+    inside = incus.inside
+
+    def record(c, cmd, input):
+        if ("/tmp/hermes-install.sh" in cmd and "bash" in cmd) or "--build-only" in cmd:
+            seen.append(int(limit.read_text()) // 2**20)
+        return inside(c, cmd, input)
+
+    monkeypatch.setattr(incus, "inside", record)
+    instances.add(S, Registry(), "alice", "local", memory_mb=normal)
+    assert seen == [during, during]
+    assert int(limit.read_text()) == (normal or 4096) * 2**20
+    assert [c for c in incus.calls if "limits.memory=" in c] == (
+        [f"incus config set alice limits.memory={normal}MiB"] if normal else [])
+
+
+def test_failed_hermes_update_restores_the_live_limit(incus, monkeypatch):
+    instances.add(S, Registry(), "alice", "local")
+    limit = instances.CGROUPS / "lxc.payload.alice/memory.max"
+
+    def fail():
+        assert int(limit.read_text()) == 5120 * 2**20
+        raise CommandError("download failed")
+
+    monkeypatch.setattr(host, "installer", fail)
+    with pytest.raises(CommandError, match="download failed"):
+        instances.install_hermes(dataclasses.replace(S, container_update_memory_mb=5120), "alice", "v3", enable=False)
+    assert int(limit.read_text()) == 4096 * 2**20
+
+
+def test_a_busy_instance_keeps_the_extra_memory_until_it_is_safe_to_restore(incus, monkeypatch, capsys):
+    instances.add(S, Registry(), "alice", "local", memory_mb=2048)
+    group = instances.CGROUPS / "lxc.payload.alice"
+    current, limit = group / "memory.current", group / "memory.max"
+    current.write_text(str(3 * 2**30))
+    monkeypatch.setattr(host, "installer", lambda: sys.exit(1))
+    with pytest.raises(SystemExit):
+        instances.install_hermes(S, "alice", "v3", enable=False)
+    assert int(limit.read_text()) == 6 * 2**30
+    assert "alice: cannot restore" in capsys.readouterr().err
+    # A higher floor on the next attempt must not lose the original 2 GiB limit.
+    with pytest.raises(SystemExit):
+        instances.install_hermes(dataclasses.replace(S, container_update_memory_mb=8192), "alice", "v3", enable=False)
+    assert int(limit.read_text()) == 8 * 2**30
+    current.write_text(str(2**30))
+    instances.restore_memory("alice")
+    assert int(limit.read_text()) == 2 * 2**30
+
+
+@pytest.mark.parametrize("change", ["restart", "resize", "same as boost"])
+def test_recovery_leaves_a_new_container_or_a_manual_resize_alone(incus, change):
+    reg = Registry()
+    instances.add(S, reg, "alice", "local")
+    group = instances.CGROUPS / "lxc.payload.alice"
+    instances._boost_memory("alice", 6144)   # killed before the cleanup
+    if change == "restart":
+        group.rename(group.with_suffix(".old"))
+        incus.memory("alice", 6144)
+    else:
+        instances.limits(reg, "alice", None, 8192 if change == "resize" else 6144, None)
+    limit = group / "memory.max"
+    before = limit.read_text()
+    instances.restore_memory("alice")
+    assert limit.read_text() == before
+    assert not (instances.MEMORY_PENDING / "alice").exists()
+
+
 def test_the_limits_of_a_running_instance_change_without_a_restart(incus):
     reg = Registry({"alice": Instance("alice", 9120, "local", state="active")})
     incus.containers["alice"] = {"state": "RUNNING", "devices": {"eth0": {}, "policy": {}, "webapp": {}},
@@ -603,7 +686,7 @@ def server_disk(monkeypatch, total, free=None):
                         pytest.fail(f"disk_usage({path})"))
 
 
-def test_the_list_shows_what_each_instance_uses(incus, monkeypatch, capsys, tmp_path):
+def test_the_list_shows_what_each_instance_uses(incus, monkeypatch, capsys):
     reg = registry()
     reg.instances["dave"] = Instance("dave", 9123, "lan", state="active", frontend="webui")
     incus.containers = {
@@ -639,8 +722,7 @@ def test_the_list_shows_what_each_instance_uses(incus, monkeypatch, capsys, tmp_
                                     "incus_state": {"memory": {"usage": 2**29, "total": 4 * 2**30}}}
     monkeypatch.setattr(instances, "time", types.SimpleNamespace(sleep=sleep, monotonic=lambda: clock[0]))
     # Of alice's 3 GiB, 2 GiB are file cache. dave has no cgroup there: Incus's usage.
-    monkeypatch.setattr(instances, "CGROUPS", tmp_path / "cgroup")
-    alice = tmp_path / "cgroup/lxc.payload.alice"
+    alice = instances.CGROUPS / "lxc.payload.alice"
     alice.mkdir(parents=True)
     (alice / "memory.current").write_text(f"{3 * 2**30}\n")
     (alice / "memory.stat").write_text(f"anon {2**30 - 4096}\nactive_file {2**30}\ninactive_file {2**30}\nshmem 4096\n")

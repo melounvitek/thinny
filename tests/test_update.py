@@ -256,6 +256,21 @@ def test_nothing_to_update_before_the_first_instance(server):
     assert server.status()["detail"] == "no instance has Hermes yet"
 
 
+def test_even_an_up_to_date_run_recovers_memory_after_a_hard_stop_but_not_a_dry_run(server, monkeypatch):
+    server.release = "v2", "c2"
+    group = instances.CGROUPS / "lxc.payload.alice"
+    group.mkdir(parents=True)
+    limit = group / "memory.max"
+    limit.write_text(str(4 * 2**30))
+    (group / "memory.current").write_text("0")
+    monkeypatch.setattr(instances, "run", lambda cmd: subprocess.CompletedProcess(cmd, 0, "4096MiB"))
+    instances._boost_memory("alice", 6144)
+    assert update.run(S, registry(), dry_run=True) == 0
+    assert int(limit.read_text()) == 6 * 2**30
+    assert update.run(S, registry()) == 0
+    assert int(limit.read_text()) == 4 * 2**30
+
+
 def test_an_interrupted_update_is_finished_without_github(server, monkeypatch):
     server.broken.add("bob")
     assert update.run(S, registry()) == 1

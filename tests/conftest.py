@@ -4,6 +4,12 @@ from thinny import host, instances, settings
 
 
 @pytest.fixture(autouse=True)
+def no_live_limits(tmp_path, monkeypatch):
+    monkeypatch.setattr(instances, "CGROUPS", tmp_path / "cgroups")
+    monkeypatch.setattr(instances, "MEMORY_PENDING", tmp_path / "memory-pending")
+
+
+@pytest.fixture(autouse=True)
 def no_dashboard(tmp_path, monkeypatch):
     """Whether this machine runs thinny's dashboard stays out of the tests."""
     monkeypatch.setattr(host, "DASHBOARD_STATE", tmp_path / "dashboard")

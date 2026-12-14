@@ -36,7 +36,9 @@ def test_example_parses_once_filled_in():
     text = EXAMPLE.read_text().replace("<server LAN IP>", "10.0.0.5")
     s = parse(text)
     assert s.model_lock is False
-    assert s.container_memory_mb == parse(site()).container_memory_mb == 6144
+    defaults = parse(site())
+    assert s.container_memory_mb == defaults.container_memory_mb == 4096
+    assert s.container_update_memory_mb == defaults.container_update_memory_mb == 6144
     assert s.port_range == (9120, 9199)
     assert (s.dashboard_enabled, s.dashboard_access, s.dashboard_port, s.dashboard_subscription_usage) == \
         (False, "local", 9200, False)
@@ -106,6 +108,7 @@ def test_model_lock_is_off_by_default_and_then_needs_no_model():
     ({"dashboard__enabled": True, "dashboard__port": 8080, "access__tunnel_port": 8080}, "dashboard.port"),
     ({"dashboard__enabled": True, "webapp__port_range": [9000, 9199]}, "must leave out 8444, 9090, 9100"),
     ({"dashboard__enabled": True, "access__tunnel_port": 8444}, "must leave out 8444, 9090, 9100"),
+    ({"container__update_memory_mb": 0}, "container.update_memory_mb must be at least 1"),
     ({"dashboard__retention_days": 0}, "dashboard.retention_days must be at least 1"),
     ({"dashboard__subscription_usage": "yes"}, "dashboard_subscription_usage must be bool"),
 ])
@@ -115,8 +118,8 @@ def test_invalid_settings_are_refused(changes, message):
 
 
 def test_container_limits_and_webapp_look():
-    s = parse(site(container__cpu=4, container__memory_mb=8192, container__disk_gb=50))
-    assert (s.container_cpu, s.container_memory_mb, s.container_disk_gb) == (4, 8192, 50)
+    s = parse(site(container__cpu=4, container__memory_mb=8192, container__update_memory_mb=5120, container__disk_gb=50))
+    assert (s.container_cpu, s.container_memory_mb, s.container_update_memory_mb, s.container_disk_gb) == (4, 8192, 5120, 50)
     assert parse(site()).text_scale == 125
 
 
