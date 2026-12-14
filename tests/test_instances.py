@@ -134,6 +134,9 @@ class Incus:
             del self.pools[cmd[3]]
         elif cmd[:3] == ["incus", "config", "set"]:
             self.containers[cmd[3]].setdefault("config", {}).update(p.split("=", 1) for p in cmd[4:])
+            for setting in cmd[4:]:
+                if setting.startswith("limits.memory="):
+                    self.memory(cmd[3], int(setting.split("=")[1].removesuffix("MiB")))
         elif cmd[:3] == ["incus", "config", "unset"]:
             if self.containers[cmd[3]].get("config", {}).pop(cmd[4], None) is None:
                 return f"Error: Can't unset key '{cmd[4]}', it's not currently set", 1
@@ -170,9 +173,11 @@ class Incus:
                 if d["type"] == "disk" and "source" in d and d.get("required") != "false" \
                         and not Path(d["source"]).exists():
                     return f'Error: Missing source path "{d["source"]}" for disk "{device}"', 1
-            self.containers[cmd[3]] = container | {"pool": cmd[cmd.index("--storage") + 1]}
+            self.containers[cmd[3]] = container | {"pool": cmd[cmd.index("--storage") + 1], "state": "STOPPED"}
         elif cmd[:2] == ["incus", "start"]:
             self.containers[cmd[2]]["state"] = "RUNNING"
+            configured = self.containers[cmd[2]].get("config", {}).get("limits.memory", "4096MiB")
+            self.memory(cmd[2], int(configured.removesuffix("MiB")))
         elif cmd[:2] == ["incus", "delete"]:
             del self.containers[cmd[-1]]
         elif cmd[:2] == ["incus", "stop"]:
@@ -184,6 +189,12 @@ class Incus:
                 return "Error: Instance is not running", 1
             return self.inside(self.containers[cmd[2]], cmd[cmd.index("--") + 1:], input)
         return "", 0
+
+    def memory(self, name, mb):
+        group = instances.CGROUPS / f"lxc.payload.{name}"
+        group.mkdir(parents=True, exist_ok=True)
+        (group / "memory.max").write_text(f"{mb * 2**20}\n")
+        (group / "memory.current").write_text("0\n")
 
     def inside(self, c, cmd, input=None):
         assert cmd[:2] == system.INTERNAL   # thinny's own, so not traced
@@ -285,6 +296,7 @@ PINS = {"hermes-lang-cs": "1" * 40, "claude-subscription-directsdk": "2" * 40}  
 @pytest.fixture
 def incus(tmp_path, monkeypatch):
     fake = Incus()
+    monkeypatch.setattr(instances, "CGROUPS", tmp_path / "cgroups")
     for module in (system, instances):
         monkeypatch.setattr(module, "run", fake.run)
     monkeypatch.setattr(system, "run_bytes", fake.run_bytes)
@@ -549,6 +561,39 @@ def test_an_instance_can_get_its_own_limits_instead_of_the_sites(incus):
     instances.add(S, reg, "bob", "local")
     assert incus.ran("incus storage create thinny-bob btrfs size=30GiB")
     assert not incus.ran("incus config set bob")
+
+
+@pytest.mark.parametrize("normal, during", [(None, 6144), (2048, 6144), (6144, 6144), (8192, 8192)])
+def test_hermes_install_and_webapp_build_have_room_without_changing_incus(incus, monkeypatch, normal, during):
+    limit = instances.CGROUPS / "lxc.payload.alice/memory.max"
+    seen = []
+    inside = incus.inside
+
+    def record(c, cmd, input):
+        if ("/tmp/hermes-install.sh" in cmd and "bash" in cmd) or "--build-only" in cmd:
+            seen.append(int(limit.read_text()) // 2**20)
+        return inside(c, cmd, input)
+
+    monkeypatch.setattr(incus, "inside", record)
+    instances.add(S, Registry(), "alice", "local", memory_mb=normal)
+    assert seen == [during, during]
+    assert int(limit.read_text()) == (normal or 4096) * 2**20
+    assert [c for c in incus.calls if "limits.memory=" in c] == (
+        [f"incus config set alice limits.memory={normal}MiB"] if normal else [])
+
+
+def test_failed_hermes_update_restores_the_live_limit(incus, monkeypatch):
+    instances.add(S, Registry(), "alice", "local")
+    limit = instances.CGROUPS / "lxc.payload.alice/memory.max"
+
+    def fail():
+        assert int(limit.read_text()) == 5120 * 2**20
+        raise CommandError("download failed")
+
+    monkeypatch.setattr(host, "installer", fail)
+    with pytest.raises(CommandError, match="download failed"):
+        instances.install_hermes(dataclasses.replace(S, container_update_memory_mb=5120), "alice", "v3", enable=False)
+    assert int(limit.read_text()) == 4096 * 2**20
 
 
 def test_the_limits_of_a_running_instance_change_without_a_restart(incus):

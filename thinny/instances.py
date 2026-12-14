@@ -478,6 +478,22 @@ def install_hermes(s: Settings, name: str, commit: str, enable: bool) -> None:
     """Hermes at exactly `commit` with the official installer (a first install or an update),
     the Webapp, the Claude Code CLI, the language pack and the built-in plugins. `enable` turns the
     plugins on in the instance's own list."""
+    # Change only the live cgroup, not the Incus override or the profile the container inherits.
+    limit = CGROUPS / f"lxc.payload.{name}/memory.max"
+    original = limit.read_text().strip()
+    floor = s.container_update_memory_mb * 2**20
+    boost = original != "max" and int(original) < floor
+    if boost:
+        log(f"{name}: raising the memory limit to {s.container_update_memory_mb} MiB while installing Hermes")
+        limit.write_text(str(floor))
+    try:
+        _install_hermes(s, name, commit, enable)
+    finally:
+        if boost and limit.read_text().strip() == str(floor):
+            limit.write_text(original)
+
+
+def _install_hermes(s: Settings, name: str, commit: str, enable: bool) -> None:
     with step("  official installer"):
         write_user_file(name, "/tmp/hermes-install.sh", host.installer())
         as_user(name, ["bash", "/tmp/hermes-install.sh", "--channel", "stable", "--commit", commit,
