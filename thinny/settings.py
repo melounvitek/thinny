@@ -42,7 +42,8 @@ class Settings:
     update_time: str = "03:00"
     min_release_age_hours: float = 48
     container_cpu: int = 2
-    container_memory_mb: int = 6144
+    container_memory_mb: int = 4096
+    container_update_memory_mb: int = 6144
     container_disk_gb: int = 30
     port_range: tuple[int, int] = (9120, 9199)
     frontend: str = "webapp"
@@ -92,6 +93,7 @@ KEYS = {
     ("policy", "model_guard_message"): "model_guard_message",
     ("container", "cpu"): "container_cpu",
     ("container", "memory_mb"): "container_memory_mb",
+    ("container", "update_memory_mb"): "container_update_memory_mb",
     ("container", "disk_gb"): "container_disk_gb",
     ("webapp", "port_range"): "port_range",
     ("webapp", "frontend"): "frontend",
@@ -286,7 +288,7 @@ def _validate(s: Settings, source: str) -> None:
     if len(s.port_range) != 2 or not 1024 <= s.port_range[0] < s.port_range[1] <= 65535:
         fail("webapp.port_range must be [low, high] between 1024 and 65535")
     for name, value in (("cpu", s.container_cpu), ("memory_mb", s.container_memory_mb),
-                        ("disk_gb", s.container_disk_gb)):
+                        ("update_memory_mb", s.container_update_memory_mb), ("disk_gb", s.container_disk_gb)):
         if value < 1:
             fail(f"container.{name} must be at least 1")
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", s.network_interface):
