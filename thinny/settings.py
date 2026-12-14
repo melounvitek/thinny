@@ -42,7 +42,7 @@ class Settings:
     update_time: str = "03:00"
     min_release_age_hours: float = 48
     container_cpu: int = 2
-    container_memory_mb: int = 4096
+    container_memory_mb: int = 6144
     container_disk_gb: int = 30
     port_range: tuple[int, int] = (9120, 9199)
     frontend: str = "webapp"

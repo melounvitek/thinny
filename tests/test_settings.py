@@ -36,6 +36,7 @@ def test_example_parses_once_filled_in():
     text = EXAMPLE.read_text().replace("<server LAN IP>", "10.0.0.5")
     s = parse(text)
     assert s.model_lock is False
+    assert s.container_memory_mb == parse(site()).container_memory_mb == 6144
     assert s.port_range == (9120, 9199)
     assert (s.dashboard_enabled, s.dashboard_access, s.dashboard_port, s.dashboard_subscription_usage) == \
         (False, "local", 9200, False)
