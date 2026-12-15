@@ -1,0 +1,88 @@
+"""The files-v1 instance archive: a read-only Incus snapshot and its portable import index."""
+
+import hashlib
+import os
+import stat
+from pathlib import Path
+
+from . import render
+from .system import CommandError
+
+
+class Native(Exception):
+    """An unsupported tree, never a read error. Decide before starting borg."""
+
+
+def manifest(folder: Path) -> dict:
+    """Compare a snapshot and the stopped import, without reading regular file contents on backup nights.
+    Incus manages the volume directory itself and rewrites backup.yaml. Include templates and metadata too."""
+    digest = hashlib.sha256()
+    links = {}
+    entries = size = 0
+
+    def visit(path: bytes, relative: bytes, depth: int):
+        nonlocal entries, size
+        if depth >= 480 or len(relative) > 3500:   # borg recursion, PATH_MAX including staging prefixes
+            raise Native("deep or long paths")
+        st = os.lstat(path)
+        if st.st_ino in (2, 256):   # btrfs snapshot placeholder or nested subvolume
+            raise Native("nested subvolume")
+        if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+            raise Native("special files")   # in particular, borg silently skips sockets
+        if not 0 <= st.st_mtime < 2**33 or st.st_size >= 2**44:
+            raise Native("outside staging filesystem limits")
+        attrs = []
+        for key in sorted(os.listxattr(path, follow_symlinks=False)):
+            if not key.isascii() or not key.isprintable() or '=' in key:
+                raise Native("non-portable extended attribute name")
+            attrs.append((key, os.getxattr(path, key, follow_symlinks=False)))
+        if sum(32 + len(k) + len(v) for k, v in attrs) > 3000:
+            raise Native("large extended attributes")
+        link = None
+        length = 0
+        if stat.S_ISLNK(st.st_mode):
+            if st.st_nlink != 1:
+                raise Native("hardlinked symlink")
+            link = os.readlink(path)
+        elif stat.S_ISREG(st.st_mode):
+            if st.st_nlink > 1:
+                link = links.setdefault(st.st_ino, relative)
+            length = st.st_size
+            if link is None or link == relative:
+                size += length
+        entries += 1
+        digest.update(repr((relative, st.st_mode, st.st_uid, st.st_gid, st.st_mtime_ns, length, link, attrs)).encode())
+        if stat.S_ISDIR(st.st_mode):
+            for child in sorted(os.listdir(path)):
+                visit(path + b'/' + child, relative + b'/' + child, depth + 1)
+
+    base = os.fsencode(folder)
+    if not stat.S_ISDIR(os.lstat(base + b'/rootfs').st_mode):
+        raise CommandError("missing snapshot rootfs")
+    for child in sorted(os.listdir(base)):
+        if child != b'backup.yaml':
+            visit(base + b'/' + child, child, 1)
+    return {"entries": entries, "bytes": size, "sha256": digest.hexdigest()}
+
+
+def index(path: Path, name: str, uuid: str) -> str:
+    """Incus updates backup.yaml on the live volume *after* taking the snapshot. Its timestamps must keep
+    their original spelling and nanoseconds. Like --instance-only, omit snapshots of the instance and volume."""
+    import yaml
+
+    class Loader(yaml.SafeLoader):
+        pass
+
+    Loader.add_constructor('tag:yaml.org,2002:timestamp', Loader.construct_scalar)
+    config = yaml.load(path.read_bytes(), Loader)
+    container, pool = config['container'], config['pool']
+    local = container['config']
+    if (container['name'] != name or not uuid or local.get('volatile.uuid') != uuid or
+            container['profiles'] != [render.PROFILE] or pool['driver'] != 'btrfs'):
+        raise CommandError(f"{name}: unexpected Incus backup metadata")
+    if local.get('boot.autostart', '') not in ('', 'false'):
+        raise CommandError(f"{name}: boot.autostart overrides the restore profile")
+    config.pop('snapshots', None)
+    config.pop('volume_snapshots', None)
+    return yaml.safe_dump(dict(name=name, backend='btrfs', pool=pool['name'], optimized=False,
+                               optimized_header=False, type='container', config=config))
