@@ -431,21 +431,27 @@ def restore_marker() -> dict | None:
     try:
         marker = json.loads(RESTORE.read_text())
         name, phase, verified = marker["name"], marker["step"], marker["verified"]
-        stages = list(verified.values()) + ([marker["stage"]] if "stage" in marker else [])
+        # These names become targets of Incus moves and deletes, not just progress messages.
+        stages = list(verified.values())
+        if "stage" in marker:
+            stages.append(marker["stage"])
         if not all(re.fullmatch(r"thinny-restore-[0-9a-f]{32}", value) for value in stages):
             raise ValueError
         if name is None:
             if phase in ("files", "instances") and marker["run"] and isinstance(marker["members"], dict):
                 return marker
-        elif NAME_RE.fullmatch(name) and phase in ("stop", "delete", "replace", "finish") and marker["original"] \
-                and marker["archive"] and marker["disk_gb"] and "built_ins" in marker \
-                and (phase == "stop" or marker["fallback"]) and (phase != "finish" or name in verified):
-            return marker
+        elif NAME_RE.fullmatch(name) and phase in ("stop", "delete", "replace", "finish"):
+            required = {"archive", "disk_gb", "built_ins", "original"}
+            if phase != "stop":
+                required.add("fallback")
+            if required <= marker.keys() and marker["original"] and (phase != "finish" or name in verified):
+                return marker
     except FileNotFoundError:
         return None
     except (ValueError, KeyError, TypeError, AttributeError):
         pass
-    raise CommandError(f"unknown restore state in {RESTORE}: check it and Incus manually; do not start or delete containers")
+    raise CommandError(f"unknown restore state in {RESTORE}: check it and Incus manually; "
+                       "do not start or delete containers")
 
 
 def unfinished(name: str | None = "") -> dict | None:
@@ -484,9 +490,12 @@ def check_release(release: list[str]) -> None:
 
 def checkpoint(marker: dict) -> None:
     """Persist the decision before letting Incus act on it, even across a reboot."""
-    write_file(RESTORE, json.dumps(marker) + "\n", 0o600)
-    with RESTORE.open() as f:
+    tmp = RESTORE.with_name(f".{RESTORE.name}.tmp")
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(json.dumps(marker) + "\n")
+        f.flush()
         os.fsync(f.fileno())
+    os.replace(tmp, RESTORE)
     fd = os.open(RESTORE.parent, os.O_DIRECTORY)
     try:
         os.fsync(fd)

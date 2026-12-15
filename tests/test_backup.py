@@ -44,7 +44,7 @@ class Machine:
         self.down = False   # whether the backup machine answers
         self.server = None   # the fake Incus, for the commands thinny runs on the server
         self.du = {}   # container -> (size or None, errors)
-        self.projects = {}   # project -> profiles, containers
+        self.projects = {}   # on the server side of the pipeline: project -> profiles, containers
         self.applied = []   # thinny config apply's runs on the server
 
     def tool(self, name, script):
@@ -790,7 +790,22 @@ def test_a_failed_single_import_can_return_to_its_one_fallback(server, nas, incu
     assert [n for n in nas.archives if n.startswith("before-restore.")] == [fallback]
 
 
+def test_failed_sync_keeps_the_previous_restore_decision(server, monkeypatch):
+    backup.checkpoint({"step": "before"})
+
+    def no_room(fd):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "fsync", no_room)
+    with pytest.raises(OSError):
+        backup.checkpoint({"step": "after"})
+    assert json.loads(backup.RESTORE.read_text()) == {"step": "before"}
+
+
 @pytest.mark.parametrize("corrupt", ["", "{}", "null", '{"name":null,"run":"old","step":"instances"}',
+                                     '{"name":null,"verified":{},"step":"instances"}',
+                                     '{"name":null,"run":"a","verified":{},"members":{},"step":"instances",'
+                                     '"stage":"default"}',
                                      '{"name":"alice","step":"replace","archive":"a"}'])
 def test_unknown_restore_state_never_authorizes_replacement(server, nas, incus, corrupt):
     backup.RESTORE.write_text(corrupt)
