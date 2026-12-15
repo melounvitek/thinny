@@ -1,5 +1,6 @@
 import datetime as dt
 import fnmatch
+import hashlib
 import ipaddress
 import json
 import os
@@ -659,6 +660,79 @@ def test_a_restore_that_cannot_work_changes_nothing(server, nas, incus, monkeypa
     with pytest.raises(CommandError, match=error):
         backup.restore(S, server, name)
     assert not incus.ran("incus stop") and not backup.RESTORE.exists()
+
+
+@pytest.mark.parametrize('whole', [False, True])
+@pytest.mark.parametrize('format_, error', [('unknown', 'format'), ('files-v1', 'Debian')])
+def test_unsupported_archives_change_nothing(old_server, nas, incus, tmp_path, server, whole, format_, error):
+    archive = nas.archives[f'{old_server}.instance.bob']
+    archive['comment'] = json.dumps(json.loads(archive['comment']) | {'format': format_})
+    with pytest.raises(CommandError, match=error):
+        if whole:
+            backup.restore_all(S, new_server(incus, tmp_path))
+        else:
+            backup.restore(S, server, 'bob')
+    assert not incus.ran('incus stop') and not backup.RESTORE.exists()
+    if whole:
+        assert settings.CONFIG_TOML.read_text() == CONFIG
+
+
+def test_restore_budgets_the_uncompressed_tree_upload_and_pool_before_stopping(server, nas, incus, monkeypatch):
+    backup.create(S, server)
+    archive = nas.archives[f'{runs(nas)[0]}.instance.alice']
+    tree = {'entries': 5000, 'bytes': 4 * 2**30, 'sha256': 'a' * 64}
+    archive['comment'] = json.dumps(json.loads(archive['comment']) | {'format': 'files-v1', 'tree': tree,
+                                                                    'index': 'b' * 64})
+    monkeypatch.setattr(backup.backup_files, 'require_support', lambda: None)
+    server_disk(monkeypatch, 100 * 2**30, free=19 * 2**30)
+    with pytest.raises(CommandError, match='the server needs'):
+        backup.restore(S, server, 'alice')
+    assert not incus.ran('incus stop') and not backup.RESTORE.exists()
+
+
+@pytest.mark.parametrize('bad', ['extract', 'tar', 'import'])
+def test_an_incomplete_tree_stays_isolated_and_retry_starts_over(server, nas, incus, monkeypatch, tmp_path, bad):
+    server.save()
+    backup.create(S, server)
+    archive = nas.archives[f'{runs(nas)[0]}.instance.alice']
+    tree = {'entries': 2, 'bytes': 4, 'sha256': 'a' * 64}
+    archive['comment'] = json.dumps(json.loads(archive['comment']) | {'format': 'files-v1', 'tree': tree,
+                                                                    'index': hashlib.sha256(b'index').hexdigest()})
+    monkeypatch.setattr(backup.backup_files, 'require_support', lambda: None)
+    monkeypatch.setattr(backup.instances, 'SERVER_DISK', str(tmp_path))
+    monkeypatch.setattr(shutil, 'disk_usage', lambda path: types.SimpleNamespace(total=100 * 2**30, free=70 * 2**30))
+    extracted = []
+    original = nas.answer
+
+    def answer(cmd, env, cwd=None):
+        if cmd[:2] == ['borg', 'extract']:
+            assert not list(cwd.iterdir()) and cwd.parents[1].stat().st_mode & 0o777 == 0o700
+            extracted.append(cwd)
+            (cwd / 'thinny-index.yaml').write_bytes(b'index')
+            return '', '', 0
+        if cmd[0] == 'bash':
+            result = original(['bash', f'{runs(nas)[0]}.instance.alice', *cmd[-2:]], env)
+            if bad == 'tar':
+                return '', 'producer failed', 1   # even though Incus accepted it
+            return result
+        return original(cmd, env, cwd)
+
+    def manifest(folder):
+        if bad == ('extract' if folder in extracted else 'import'):
+            return tree | {'entries': 1}
+        return tree
+
+    monkeypatch.setattr(backup.backup_files, 'manifest', manifest)
+    nas.answer = answer
+    with pytest.raises(CommandError, match='incomplete|producer failed|do not match'):
+        backup.restore(S, server, 'alice')
+    assert 'alice' not in incus.containers and not json.loads(backup.RESTORE.read_text())['verified']
+    assert not extracted[0].parents[1].exists()
+    extracted[0].mkdir(parents=True)   # like a kill before finally
+    bad = None
+    backup.restore(S, Registry.load(), 'alice')
+    assert len(set(extracted)) == 2 and not any(p.parents[1].exists() for p in extracted)
+    assert not nas.projects and chats(incus, 'alice') == "alice's chats"
 
 
 def test_a_restore_cut_short_goes_on_where_it_stopped(server, nas, incus):

@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import getpass
+import hashlib
 import json
 import os
 import posixpath
@@ -28,7 +29,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import apply, export, host, instances, render, settings, trace, update
+from . import apply, backup_files, export, host, instances, render, settings, trace, update
 from .registry import NAME_RE, Instance, Registry
 from .settings import Settings, secret
 from .system import STATE_DIR, CommandError, log, printable, run, step, write_file
@@ -348,6 +349,30 @@ def list_backups(s: Settings) -> None:
         print(f"{name}  {name.split('.')[1]} as it was before a restore")
 
 
+def restore_info(s: Settings, archive_name: str, name: str) -> dict:
+    info = json.loads(borg(s, "info", "--json", f"::{archive_name}", timeout=600).stdout)["archives"][0]
+    details = json.loads(info["comment"])
+    size = info["stats"]["original_size"]
+    if "format" not in details:
+        check_room(name, size, "restore")
+    elif details["format"] == "files-v1":
+        backup_files.require_support()
+        tree = details["tree"]
+        if (tree["entries"] < 1 or tree["bytes"] < 0 or not re.fullmatch("[0-9a-f]{64}", tree["sha256"]) or
+                not re.fullmatch("[0-9a-f]{64}", details["index"])):
+            raise CommandError(f"{archive_name}: invalid files-v1 metadata")
+        # Don't count on compression, sparse extraction or tar freeing files as it goes. Budget directory
+        # blocks, xattrs and pax headers, and room for the instance's sparse pool file to grow on import.
+        tree_size = max(size, tree["bytes"]) + 16384 * tree["entries"] + 2**24
+        growth = min(details["disk_gb"] * 2**30, tree_size + 2**30)
+        check_room(name, 2 * tree_size + growth, "restore (including uncompressed staging of)")
+        if os.statvfs(instances.SERVER_DISK).f_favail < tree["entries"] + 100:
+            raise CommandError(f"{name}: not enough free inodes to stage the restore")
+    else:
+        raise CommandError(f"{archive_name}: unsupported backup format")
+    return details
+
+
 def restore(s: Settings, reg: Registry, name: str, source: str | None = None) -> None:
     """Put the instance back as it was in a backup (by default, the newest): stop it, back up its state now (the way
     back), replace its container with the backup's, then finish it like a moved instance, at this server's Hermes
@@ -359,9 +384,7 @@ def restore(s: Settings, reg: Registry, name: str, source: str | None = None) ->
         if source and marker["archive"] not in (source, f"{source}.instance.{name}"):
             if source != marker.get("fallback") or marker["step"] != "replace" or marker["verified"]:
                 raise CommandError(f"{name}: an unfinished restore from {marker['archive']}; cannot switch to {source}")
-            info = json.loads(borg(s, "info", "--json", f"::{source}", timeout=600).stdout)["archives"][0]
-            details = json.loads(info["comment"])
-            check_room(name, info["stats"]["original_size"], "restore")
+            details = restore_info(s, source, name)
             marker.update(archive=source, built_ins=details["built_ins"], disk_gb=details["disk_gb"])
             checkpoint(marker)
         log(f"{name}: going on with its restore from {marker['archive']}")
@@ -371,10 +394,8 @@ def restore(s: Settings, reg: Registry, name: str, source: str | None = None) ->
         if update.UNFINISHED.exists():
             raise CommandError("an update is unfinished: run thinny update --all first")
         source_name = pick(archives(s), name, source)
-        info = json.loads(borg(s, "info", "--json", f"::{source_name}", timeout=600).stdout)["archives"][0]
-        details = json.loads(info["comment"])
+        details = restore_info(s, source_name, name)
         check_release(details["release"])
-        check_room(name, info["stats"]["original_size"], "restore")
         original = container_config(name, instances.pool_of(name)).get("volatile.uuid")
         if not original:
             raise CommandError(f"{name}: cannot identify its container")
@@ -396,6 +417,7 @@ def restore(s: Settings, reg: Registry, name: str, source: str | None = None) ->
         if instances.container_state(name) is not None:
             if marker["fallback"] not in archives(s):
                 raise CommandError(f"{name}: missing fallback {marker['fallback']}; not deleting its container")
+            restore_info(s, marker["archive"], name)   # recheck space after fallback, including on resume
             check_original(marker)
             run(["incus", "delete", name])   # only the stopped original; its pool stays, for the backup's
         marker["step"] = "replace"
@@ -531,13 +553,48 @@ def discard_stage(stage: str, pool: str) -> None:
         run(["incus", "delete", stage])
 
 
+def scratch(stage: str) -> Path:
+    return Path(instances.SERVER_DISK) / stage
+
+
+def import_files(s: Settings, archive_name: str, stage: str, pool: str, details: dict) -> None:
+    # Never extract into the private outer directory: borg may change the mode and owner of its cwd.
+    root = scratch(stage)
+    root.mkdir(mode=0o700)
+    try:
+        container = root / "backup/container"
+        container.mkdir(parents=True)
+        borg(s, "extract", "--numeric-ids", "--sparse", "--noflags", f"::{archive_name}", cwd=container,
+             timeout=ARCHIVE_TIMEOUT)
+        index = container / "thinny-index.yaml"
+        if hashlib.sha256(index.read_bytes()).hexdigest() != details["index"]:
+            raise CommandError(f"{archive_name}: wrong Incus index")
+        index.rename(root / "backup/index.yaml")
+        if backup_files.manifest(container) != details["tree"]:
+            raise CommandError(f"{archive_name}: incomplete extraction")
+        # --remove-files only consumes disposable staging; every retry extracts from scratch.
+        result = run(["bash", "-o", "pipefail", "-c",
+                      'tar --format=pax --numeric-owner --sparse --xattrs --xattrs-include="*" --acls '
+                      '--remove-files -cf - backup/index.yaml backup/container | '
+                      'incus import - "$1" --project "$1" --storage "$2" --quiet', "bash", stage, pool],
+                     env={"PATH": borg_env(s)["PATH"], "HOME": "/root", "LANG": "C.UTF-8"}, cwd=root,
+                     timeout=ARCHIVE_TIMEOUT)
+        if result.stderr:
+            raise CommandError(f"{archive_name}: warning during import: {printable(result.stderr[-500:])}")
+    finally:
+        shutil.rmtree(root)
+
+
 def import_container(s: Settings, marker: dict, archive_name: str, name: str) -> None:
     """Import out of reach of both instance add and the normal autostart profile. Incus 6.0 import has no
     config override, and setting one after the pipeline leaves a window where a reboot starts the import."""
     pool = instances.pool_of(name)
     if name not in marker["verified"]:
         if stage := marker.get("stage"):
+            if scratch(stage).exists():
+                shutil.rmtree(scratch(stage))
             discard_stage(stage, pool)
+        details = restore_info(s, archive_name, name)
         stage = marker["stage"] = "thinny-restore-" + secrets.token_hex(16)
         checkpoint(marker)
         project = ["--project", stage]
@@ -545,14 +602,21 @@ def import_container(s: Settings, marker: dict, archive_name: str, name: str) ->
             run(["incus", "project", "create", stage])
             run(["incus", "profile", "create", render.PROFILE, *project])
             run(["incus", "profile", "set", render.PROFILE, "boot.autostart=false", *project])
-            run(["bash", "-o", "pipefail", "-c", 'borg extract --lock-wait "$1" --stdout "::$2" | '
-                 'incus import - "$3" --project "$3" --storage "$4" --quiet', "bash", LOCK_WAIT, archive_name,
-                 stage, pool], env=borg_env(s), timeout=ARCHIVE_TIMEOUT)
+            if "format" in details:
+                import_files(s, archive_name, stage, pool, details)
+            else:
+                run(["bash", "-o", "pipefail", "-c", 'borg extract --lock-wait "$1" --stdout "::$2" | '
+                     'incus import - "$3" --project "$3" --storage "$4" --quiet', "bash", LOCK_WAIT, archive_name,
+                     stage, pool], env=borg_env(s), timeout=ARCHIVE_TIMEOUT)
             run(["incus", "config", "set", stage, "boot.autostart=false", f"user.thinny.restore={stage}", *project])
             run(["incus", "move", stage, *project, "--target-project", "default"], timeout=ARCHIVE_TIMEOUT)
             run(["incus", "profile", "delete", render.PROFILE, *project])
             run(["incus", "project", "delete", stage])
             check_import(stage, stage, pool)
+            if "format" in details:
+                folder = Path(instances.SERVER_DISK) / "storage-pools" / pool / "containers" / stage
+                if backup_files.manifest(folder) != details["tree"]:
+                    raise CommandError(f"{name}: the imported files do not match the backup")
             marker["verified"][name] = marker.pop("stage")
             checkpoint(marker)
     publish(name, marker["verified"][name])
@@ -592,6 +656,9 @@ def restore_all(s: Settings, reg: Registry, source: str | None = None) -> None:
         with server_files(s, marker["run"]) as root:
             if fresh:
                 marker["members"] = check_run(root, marker["run"], names)   # before anything changes
+                for name, backed_up in marker["members"].items():
+                    if backed_up:
+                        restore_info(s, f"{marker['run']}.instance.{name}", name)
                 checkpoint(marker)
             restore_files(root)
         marker["step"] = "instances"
@@ -622,11 +689,10 @@ def restore_all(s: Settings, reg: Registry, source: str | None = None) -> None:
             continue
         source_name = f"{run_name}.instance.{inst.name}"
         if inst.name not in marker["verified"]:
-            info = json.loads(borg(s, "info", "--json", f"::{source_name}", timeout=600).stdout)["archives"][0]
             host.write_policy(s, inst.name)   # Incus refuses the container while its policy's folder is missing
             if instances.pool_of(inst.name) not in instances.pool_sizes():
-                instances.create_pool(inst.name, json.loads(info["comment"])["disk_gb"])
-            check_room(inst.name, info["stats"]["original_size"], "restore")
+                details = restore_info(s, source_name, inst.name)
+                instances.create_pool(inst.name, details["disk_gb"])
             import_container(s, marker, source_name, inst.name)
         if inst.moved and inst.state == "pending":
             instances.add(s, reg, inst.name, inst.access, inst.url if inst.access == "url" else "")

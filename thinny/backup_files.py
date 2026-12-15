@@ -2,11 +2,20 @@
 
 import hashlib
 import os
+import platform
 import stat
 from pathlib import Path
 
 from . import render
-from .system import CommandError
+from .system import CommandError, run
+
+
+def require_support() -> None:
+    os_info = platform.freedesktop_os_release()
+    if (os_info.get('ID') != 'debian' or os_info.get('VERSION_ID') != '13' or
+            not run(['borg', '--version']).stdout.startswith('borg 1.4.') or
+            'Server version: 6.0.' not in run(['incus', 'version']).stdout):
+        raise CommandError('files-v1 requires Debian 13, borg 1.4 and Incus 6.0')
 
 
 class Native(Exception):
