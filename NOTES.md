@@ -737,6 +737,19 @@ guests' Incus 6.0.4 and borg 1.4.0), one the old server with alice (Webapp) and 
   from the new address.
 - The monthly cleanup line, run as `you`, took 24 s and freed 3 of 16 GB.
 
+Interrupted imports **[tested]** in disposable Debian 13 QEMU/KVM guests, Incus 6.0.4, borg 1.4.0, synthetic
+BusyBox containers on separate loop btrfs pools, native `--optimized-storage` exports:
+
+- Cutting the stream at 32 KiB failed `btrfs receive` (short read). A producer writing the whole stream and
+  then failing gave pipeline statuses 2 and 0. This does **not** show Incus accepting incomplete native data.
+  Restarting Incus started a control import on a profile with autostart on, but not the one in a project with
+  its own profile set to false, even with `volatile.last_state.power: RUNNING`.
+- With thinny's profile, a local borg repository and a synthetic start instead of Hermes setup: a late error
+  after `borg extract` left a stopped import across a daemon restart. Repeating the single restore brought
+  back the file and kept one fallback. Exiting `restore --all` immediately after Incus accepted a running
+  instance's backup, then rebooting, left it stopped in its own project. A retry imported it again, retained
+  a new file in the already verified instance and left the disabled one stopped. No staging project remained.
+
 ## 2. Rejected options (and why)
 
 - Docker: docker group = root.

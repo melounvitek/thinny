@@ -483,6 +483,12 @@ def test_an_instance_named_server_is_kept_apart_from_the_servers_own_backups(ser
     assert capsys.readouterr().out == f"{run}  alice, carol, server\n"
 
 
+def test_a_local_autostart_override_would_defeat_the_restore_profile(server, nas, incus):
+    incus.containers["alice"]["config"]["boot.autostart"] = "true"
+    assert backup.create(S, server) == 1
+    assert "boot.autostart" in backup.STATUS_FILE.read_text() and not incus.ran("incus export alice")
+
+
 def test_an_instance_without_its_container_fails_the_backup(server, nas, incus):
     del incus.containers["carol"]   # disabled, so it keeps its data in it
     assert backup.create(S, server) == 1
@@ -743,6 +749,30 @@ def test_single_resume_will_not_touch_a_namesake(server, nas, incus, monkeypatch
         backup.restore(S, Registry.load(), "alice")
     assert incus.containers["alice"] is other and other["state"] == "STOPPED"
     assert not incus.ran("incus delete") and not incus.ran("incus stop") and backup.RESTORE.exists()
+
+
+@pytest.mark.parametrize("lost", ["fallback", "identity"])
+def test_resume_only_deletes_the_original_with_its_fallback_still_available(server, nas, incus, monkeypatch, lost):
+    backup.create(S, server)
+    original = backup.checkpoint
+
+    def interrupt(marker):
+        original(marker)
+        if marker["step"] == "delete":
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as m:
+        m.setattr(backup, "checkpoint", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            backup.restore(S, server, "alice")
+    fallback = backup.restore_marker()["fallback"]
+    if lost == "fallback":
+        del nas.archives[fallback]
+    else:   # a copy of the old container in the very same pool, even with its old UUID
+        incus.containers["alice"] = json.loads(nas.archives[fallback]["data"])
+    with pytest.raises(CommandError, match="alice"):
+        backup.restore(S, server, "alice")
+    assert not incus.ran("incus delete") and backup.RESTORE.exists()
 
 
 def test_a_failed_single_import_can_return_to_its_one_fallback(server, nas, incus):

@@ -253,6 +253,9 @@ def archive(s: Settings, inst: Instance, name: str, timestamp: str, disk: int) -
     a quarter of the time of a tarball of its files, and uncompressed, so that borg stores only what changed. Its
     comment has what a restore needs: the Hermes release its server was at (or going to), its built-ins and disk
     size."""
+    if run(["incus", "config", "get", inst.name, "boot.autostart"]).stdout.strip() not in ("", "false"):
+        raise CommandError(f"{inst.name}: a local boot.autostart overrides the restore profile; "
+                           f"run incus config unset {inst.name} boot.autostart")
     folder = Path(instances.SERVER_DISK) / "storage-pools" / instances.pool_of(inst.name) / "containers" / inst.name
     check_room(inst.name, container_size(folder), "back up")
     tag, commit = (update.UNFINISHED.read_text().split()[:2] if update.UNFINISHED.exists() else
@@ -385,10 +388,14 @@ def restore(s: Settings, reg: Registry, name: str, source: str | None = None) ->
         fallback = f"before-restore.{name}.{now.isoformat()}"
         archive(s, inst, fallback, now.astimezone(dt.UTC).replace(tzinfo=None).isoformat(),
                 instances.pool_sizes()[instances.pool_of(name)])
+        # An archive can carry the original UUID. Mark only the original, after taking its backup.
+        run(["incus", "config", "set", name, f"user.thinny.restore={fallback}"])
         marker |= {"fallback": fallback, "step": "delete"}
         checkpoint(marker)
     if marker["step"] == "delete":
         if instances.container_state(name) is not None:
+            if marker["fallback"] not in archives(s):
+                raise CommandError(f"{name}: missing fallback {marker['fallback']}; not deleting its container")
             check_original(marker)
             run(["incus", "delete", name])   # only the stopped original; its pool stays, for the backup's
         marker["step"] = "replace"
@@ -413,7 +420,9 @@ def restore(s: Settings, reg: Registry, name: str, source: str | None = None) ->
 
 def check_original(marker: dict) -> None:
     name = marker["name"]
-    if container_config(name, instances.pool_of(name)).get("volatile.uuid") != marker["original"]:
+    config = container_config(name, instances.pool_of(name))
+    if config.get("volatile.uuid") != marker["original"] or (
+            marker["step"] == "delete" and config.get("user.thinny.restore") != marker["fallback"]):
         raise CommandError(f"{name}: no longer the original container; check Incus and {RESTORE}")
 
 
@@ -537,8 +546,15 @@ def import_container(s: Settings, marker: dict, archive_name: str, name: str) ->
             check_import(stage, stage, pool)
             marker["verified"][name] = marker.pop("stage")
             checkpoint(marker)
-    stage = marker["verified"][name]
+    publish(name, marker["verified"][name])
+
+
+def publish(name: str, stage: str) -> None:
+    """The verification checkpoint precedes the rename. On either side of it, require that exact import."""
+    pool = instances.pool_of(name)
     if instances.container_state(name) is None:
+        if instances.container_state(stage) is None:
+            raise CommandError(f"{name}: the verified container is missing; check Incus and {RESTORE}")
         check_import(stage, stage, pool)
         run(["incus", "move", stage, name])
     check_import(name, stage, pool)
@@ -586,9 +602,7 @@ def restore_all(s: Settings, reg: Registry, source: str | None = None) -> None:
     names = archives(s)
     for name, backed_up in members.items():   # apply itself works on existing containers
         if stage := marker["verified"].get(name):
-            if instances.container_state(name) is None and instances.container_state(stage) is None:
-                raise CommandError(f"{name}: the verified container is missing; check Incus and {RESTORE}")
-            import_container(s, marker, f"{run_name}.instance.{name}", name)
+            publish(name, stage)
         elif instances.container_state(name) is not None or reg.get(name).state == "active":
             raise CommandError(f"{name}: no verified import; check Incus and {RESTORE}")
         elif backed_up and f"{run_name}.instance.{name}" not in names:

@@ -896,10 +896,10 @@ thinny backup restore alice --from 2026-11-18T03:00:12   # a run from thinny bac
   give it its normal name. This checks command success and identity, not the contents of the backup.
   A retry discards an unfinished attempt and keeps verified imports. If Incus is still working, wait
   for the operation to finish first (`incus operation list --all-projects`).
-- This assumes thinny's own profiles and containers. Don't set `boot.autostart=true` on a container:
-  backups would carry that override into the temporary project. An unknown container or an old or
-  damaged restore record needs manual inspection, not a forced retry. Finish any restore with the
-  previous version before upgrading; its imports aren't protected by the temporary project.
+- This assumes thinny's own profiles and containers. Backups refuse a local `boot.autostart=true`:
+  an older archive with that manual override can start even in the temporary project. An unknown
+  container or an old or damaged restore record needs manual inspection, not a forced retry. Finish
+  any restore before upgrading; earlier versions' imports aren't protected by the temporary project.
 
 ### Limits
 
