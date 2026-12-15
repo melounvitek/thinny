@@ -59,6 +59,13 @@ def test_an_unsupported_tree_needs_a_native_export(tmp_path, kind):
         files.manifest(tmp_path)
 
 
+def test_unsupported_path_encodings_fall_back_before_tar_has_to_translate_them(tmp_path):
+    root = tree(tmp_path)
+    (root / os.fsdecode(b'bad\xff')).touch()
+    with pytest.raises(files.Native):
+        files.manifest(tmp_path)
+
+
 def test_read_errors_are_not_a_fallback(tmp_path, monkeypatch):
     tree(tmp_path)
     def failure(*args, **kw):

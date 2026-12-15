@@ -16,7 +16,6 @@ import contextlib
 import datetime as dt
 import getpass
 import hashlib
-import importlib.util
 import json
 import os
 import posixpath
@@ -226,8 +225,6 @@ def create(s: Settings, reg: Registry, scheduled: bool = False) -> int:
         cleanup_snapshot()
         if s.backup_incremental:
             backup_files.require_support()
-            if not importlib.util.find_spec("yaml"):
-                raise CommandError("incremental backups require python3-yaml")
         states, sizes = instances.container_states(), instances.pool_sizes()
         if missing := [inst.name for inst in reg.instances.values()
                        if inst.state in ("active", "disabled") and inst.name not in states]:
@@ -293,9 +290,12 @@ def archive_files(s: Settings, name: str, archive_name: str, timestamp: str, fol
         snapshot = folder.parents[1] / "containers-snapshots" / name / SNAPSHOT
         if run(["btrfs", "property", "get", "-ts", str(snapshot), "ro"]).stdout.strip() != "ro=true":
             raise CommandError(f"{name}: snapshot isn't read-only")
+        action = "reading the Incus index"
         try:
             index = backup_files.index(folder / "backup.yaml", name, uuid)
+            action = "checking the snapshot"
             tree = backup_files.manifest(snapshot)
+            action = "running borg create"
             details = details | {"format": "files-v1", "tree": tree, "index": hashlib.sha256(index.encode()).hexdigest()}
             borg(s, "create", "--timestamp", timestamp, "--comment", comment(details), "--numeric-ids",
                  "--files-cache", "ctime,size,inode", "--stdin-name", "thinny-index.yaml", f"::{archive_name}",
@@ -304,7 +304,7 @@ def archive_files(s: Settings, name: str, archive_name: str, timestamp: str, fol
             raise
         except Exception as e:
             # File names and YAML excerpts must not end up in the world-readable backup status.
-            raise CommandError(f"{name}: incremental backup failed ({type(e).__name__})") from e
+            raise CommandError(f"{name}: incremental backup failed while {action} ({type(e).__name__})") from e
     finally:
         cleanup_snapshot()
 
@@ -438,7 +438,7 @@ def restore_info(s: Settings, archive_name: str, name: str) -> dict:
         # blocks, xattrs and pax headers, and room for the instance's sparse pool file to grow on import.
         tree_size = max(size, tree["bytes"]) + 16384 * tree["entries"] + 2**24
         growth = min(details["disk_gb"] * 2**30, tree_size + 2**30)
-        check_room(name, 2 * tree_size + growth, "restore (including uncompressed staging of)")
+        check_room(name, 2 * tree_size + growth, "restore and stage the uncompressed files of")
         if os.statvfs(instances.SERVER_DISK).f_favail < tree["entries"] + 100:
             raise CommandError(f"{name}: not enough free inodes to stage the restore")
     else:

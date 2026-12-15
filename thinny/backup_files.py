@@ -1,6 +1,7 @@
 """The files-v1 instance archive: a read-only Incus snapshot and its portable import index."""
 
 import hashlib
+import importlib.util
 import os
 import platform
 import stat
@@ -16,6 +17,8 @@ def require_support() -> None:
             not run(['borg', '--version']).stdout.startswith('borg 1.4.') or
             'Server version: 6.0.' not in run(['incus', 'version']).stdout):
         raise CommandError('files-v1 requires Debian 13, borg 1.4 and Incus 6.0')
+    if not importlib.util.find_spec('yaml'):
+        raise CommandError('incremental backups require python3-yaml')
 
 
 class Native(Exception):
@@ -34,7 +37,7 @@ def manifest(folder: Path) -> dict:
         if depth >= 480 or len(relative) > 3500:   # borg recursion, PATH_MAX including staging prefixes
             raise Native("deep or long paths")
         st = os.lstat(path)
-        if st.st_ino in (2, 256):   # btrfs snapshot placeholder or nested subvolume
+        if stat.S_ISDIR(st.st_mode) and st.st_ino in (2, 256):   # btrfs snapshot placeholder or nested subvolume
             raise Native("nested subvolume")
         if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
             raise Native("special files")   # in particular, borg silently skips sockets
@@ -59,6 +62,12 @@ def manifest(folder: Path) -> dict:
             length = st.st_size
             if link is None or link == relative:
                 size += length
+        try:
+            relative.decode()
+            if link:
+                link.decode()
+        except UnicodeDecodeError:
+            raise Native("non-UTF-8 paths") from None
         entries += 1
         digest.update(repr((relative, st.st_mode, st.st_uid, st.st_gid, st.st_mtime_ns, length, link, attrs)).encode())
         if stat.S_ISDIR(st.st_mode):

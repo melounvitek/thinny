@@ -492,6 +492,12 @@ def incremental(server, nas, incus, monkeypatch, tmp_path):
     return settings.parse(CONFIG + 'incremental = true\n')
 
 
+def test_opt_in_refuses_an_unsupported_host_before_creating_a_snapshot(server, nas, monkeypatch):
+    monkeypatch.setattr(backup.backup_files.platform, 'freedesktop_os_release', lambda: {'ID': 'unsupported'})
+    assert backup.create(settings.parse(CONFIG + 'incremental = true\n'), server) == 1
+    assert 'Debian' in backup.STATUS_FILE.read_text() and not nas.ran('incus snapshot')
+
+
 def test_eligible_instances_keep_their_own_cache_and_unsupported_ones_export(incremental, server, nas, incus):
     for _ in range(2):
         assert backup.create(incremental, server, scheduled=True) == 0
@@ -566,7 +572,7 @@ def test_a_clock_collision_does_not_replace_or_delete_a_good_run(server, nas):
 
 
 def test_a_run_cut_short_is_deleted_by_the_next_and_old_backups_go(server, nas):
-    nas.archives['2026-11-01T03:00:00.instance.alice.checkpoint.1'] = {}
+    nas.archives['2026-11-03T03:00:00.instance.alice.checkpoint.1'] = {}
     nas.archives["2026-11-01T03:00:00.instance.alice"] = {"data": b"{}"}   # its server's archive never came
     nas.archives["before-restore.alice.2026-11-02T10:00:00"] = {"data": b"{}"}
     assert backup.create(S, server) == 0
@@ -778,7 +784,8 @@ def test_a_restore_that_cannot_work_changes_nothing(server, nas, incus, monkeypa
 
 @pytest.mark.parametrize('whole', [False, True])
 @pytest.mark.parametrize('format_, error', [('unknown', 'format'), ('files-v1', 'Debian')])
-def test_unsupported_archives_change_nothing(old_server, nas, incus, tmp_path, server, whole, format_, error):
+def test_unsupported_archives_change_nothing(old_server, nas, incus, tmp_path, server, whole, format_, error, monkeypatch):
+    monkeypatch.setattr(backup.backup_files.platform, 'freedesktop_os_release', lambda: {'ID': 'unsupported'})
     archive = nas.archives[f'{old_server}.instance.bob']
     archive['comment'] = json.dumps(json.loads(archive['comment']) | {'format': format_})
     with pytest.raises(CommandError, match=error):
