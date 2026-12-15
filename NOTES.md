@@ -750,6 +750,30 @@ BusyBox containers on separate loop btrfs pools, native `--optimized-storage` ex
   instance's backup, then rebooting, left it stopped in its own project. A retry imported it again, retained
   a new file in the already verified instance and left the disabled one stopped. No staging project remained.
 
+Incremental backups **[tested]** in disposable Debian 13 QEMU/KVM guests (Incus 6.0.4, borg 1.4.0),
+synthetic BusyBox containers on separate loop btrfs pools, encrypted repository on a separate disk via
+localhost SSH restricted to `borg serve --append-only`. thinny backup and restore functions with a synthetic
+start instead of Hermes setup and no host config apply. Not a real server or network benchmark.
+
+- The snapshot's `backup.yaml` could still say Stopped and `volatile.apply_template: create` for a running
+  container. Use the updated one from the live volume immediately after snapshot creation; send its portable
+  index to borg on stdin. The original timestamp spelling matters. No change to native archive comments.
+- With a 64 MiB payload and 1,024 small files, a same-size edit with restored mtime came back, along with
+  numeric ownership, ACL, xattr, capability, hardlink and sparse allocation. A disabled instance with a FIFO
+  used native fallback. Incus reported both lifecycle events. The next run cleaned a simulated interrupted
+  snapshot and a real borg checkpoint. Prune kept the first and last runs. After storage-side check and
+  compaction and removing the source VM disk, fresh guests verified borg data and restored the mixed and
+  original native runs respectively, with different idmaps, the trace and the disabled instance still stopped.
+- An intentionally incomplete tar accepted by Incus but with producer exit 2, and an interruption just after
+  a successful import during whole recovery, both left a stopped instance across an Incus daemon restart.
+  Retrying succeeded. Restoring the native pre-restore safety copy brought back the more recent data.
+- Separate backup timing passes (seconds, one sample each, warm guest caches, 3 vCPUs, 3.5 GiB RAM,
+  native first/repeat vs mixed first/repeat/edit, including cleanup and borg unchanged-file reporting):
+  1 GiB random + 1,024 small files: 27.19/16.68 vs 24.15/9.36/9.76; 384 MiB + 48,000 small files:
+  20.91/14.66 vs 31.13/19.30/21.28. Borg reported 1,029 and 48,005 unchanged respectively, one less
+  after the edit. The latter case **slowed down**. Those runs measured backup only: the larger guest
+  timed out later during fault testing, and the many-file test assumed prune wouldn't keep the oldest run.
+
 ## 2. Rejected options (and why)
 
 - Docker: docker group = root.

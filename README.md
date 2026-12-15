@@ -836,17 +836,46 @@ thinny backup list     # the backups: each run, with its instances
   from an instant snapshot, then the server's settings, tokens, instances and access traces, and the
   certificate authority office PCs trust. Exports stay out.
 - It keeps 7 daily, 4 weekly and 6 monthly backups of each instance and of the server. A run that
-  failed or stopped halfway leaves nothing: the next run deletes what it left. A removed instance's
+  stopped before its server archive was published isn't offered for restore. The next successful run
+  deletes incomplete runs and checkpoints. A removed instance's
   backups go as the server's of the same runs are pruned.
 - **If the backup fails, the update waits** for one that works (`thinny update --all` does not). An
   active or disabled instance without its container fails it too. `thinny status` and `doctor` fail
   then, and when no backup worked for 36 hours. [`extras/nightly-watch`](extras/nightly-watch/) can
   watch it too (`thinny-backup`).
-- Each instance takes a few minutes, even with little changed (about 2.5 for 3 GB on a test server):
+- By default each instance takes a few minutes, even with little changed (about 2.5 for 3 GB on a test server):
   Incus exports it whole, to the server's disk, before borg reads it. When one does not fit there above
   the disk's last tenth, the backup fails. Only what changed goes over the network.
 - The [access trace](#access-trace) notes each backup as `incus export <name>`, so its users can see
   their data is backed up.
+
+### Incremental backups (experimental)
+
+For **large instances with few changes**, on **Debian 13 with Incus 6.0 and borg 1.4**: install
+`python3-yaml` on the thinny server, set `incremental = true` under `[backup]` and run `thinny backup`.
+Use the same stack for recovery. Try a restore on a spare server before relying on it.
+
+- Instead of reading a whole export, borg reads the files of an Incus read-only snapshot. It uses
+  inode, size and change time (not just modification time) to reuse unchanged files. It still visits
+  every path; many small files, a first run or rebuilding `/root/.cache/borg` can be slower. Each
+  archive stands alone after pruning. Allow for both formats in storage until older backups age out.
+- The trace shows `incus snapshot create <name> thinny-backup`. Reserve that snapshot name. A run
+  interrupted by a reboot can leave the snapshot consuming space as writes continue; run `thinny backup`
+  again to clean it up. Don't change snapshots during a backup. This isn't an application-level freeze.
+- For a tree with sockets or other special files, nested subvolumes, deep, long or non-UTF-8 paths, or
+  metadata outside staging limits, thinny first removes the snapshot and logs why it uses the usual
+  export **for that instance** (a slightly later instant, also traced). A read error, borg warning or
+  unsupported software version fails the run instead. Neither format guarantees inode flags such as
+  immutable, append-only, nodump or no-CoW; don't rely on them after restore.
+- Restores of `files-v1` need extra free space and inodes under `/var/lib/incus`. Budget two uncompressed
+  copies (private extraction and Incus upload), file and directory overhead and pool growth, above the
+  last 10% of the disk. Counting sparse files at full size can refuse a restore that would fit. The
+  estimate doesn't guarantee space, especially with concurrent writes or shared extents. A retry removes
+  the unfinished extraction first. The safety copy before a single restore is still a native export.
+- To go back to native backups, set `incremental = false`. No repository conversion is needed. **Don't
+  downgrade thinny** while you need file backups: older versions can't identify them and could delete
+  the instance before failing to import. Keep this version or newer for recovery. A whole-server restore
+  brings back the old server's setting too.
 
 ### Restore an instance
 
@@ -893,7 +922,9 @@ thinny backup restore alice --from 2026-11-18T03:00:12   # a run from thinny bac
   changes wait for the restore. `thinny config edit` can still save corrections without applying them.
 - Each import gets a temporary Incus project with autostart off. Only after Borg **and** Incus succeed
   and the stopped container moves back to the default project does thinny record it as verified and
-  give it its normal name. This checks command success and identity, not the contents of the backup.
+  give it its normal name. For `files-v1`, tar must succeed too. thinny compares the extracted and
+  imported trees with the backup's metadata (paths, types, sizes, links, ownership, permissions, mtimes
+  and extended attributes). This isn't a second hash of file contents; borg checks its chunks.
   A retry discards an unfinished attempt and keeps verified imports. If Incus is still working, wait
   for the operation to finish first (`incus operation list --all-projects`).
 - This assumes thinny's own profiles and containers. Backups refuse a local `boot.autostart=true`:
