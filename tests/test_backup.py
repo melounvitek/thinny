@@ -44,6 +44,7 @@ class Machine:
         self.down = False   # whether the backup machine answers
         self.server = None   # the fake Incus, for the commands thinny runs on the server
         self.du = {}   # container -> (size or None, errors)
+        self.projects = {}   # project -> profiles, containers
         self.applied = []   # thinny config apply's runs on the server
 
     def tool(self, name, script):
@@ -78,9 +79,50 @@ class Machine:
         elif cmd[0] == "bash":   # borg extract --stdout ::ARCHIVE | incus import - NAME --storage POOL
             if self.down:
                 return "", "Connection closed by remote host\n", 2
-            res = self.server.run(["incus", "import", "-", cmd[-2], "--storage", cmd[-1], "--quiet"], check=False,
-                                  input=self.archives[cmd[-3]]["data"].decode())
+            archive, name, pool = cmd[-3:]
+            project = self.projects[name]
+            assert project["profiles"][render.PROFILE] == "boot.autostart=false"
+            res = self.server.run(["incus", "import", "-", name, "--storage", pool, "--quiet"], check=False,
+                                  input=self.archives[archive]["data"].decode())
+            if not res.returncode:
+                project["containers"][name] = self.server.containers.pop(name)
             return res.stdout, res.stderr, res.returncode
+        elif cmd[:3] == ["incus", "project", "create"]:
+            self.projects[cmd[3]] = {"profiles": {}, "containers": {}}
+        elif cmd[:3] == ["incus", "project", "list"]:
+            return "\n".join(self.projects), "", 0
+        elif cmd[:3] == ["incus", "project", "delete"]:
+            assert not self.projects[cmd[3]]["containers"]
+            del self.projects[cmd[3]]
+        elif "--project" in cmd:
+            project = self.projects[cmd[cmd.index("--project") + 1]]
+            profiles, containers = project["profiles"], project["containers"]
+            if cmd[1:3] == ["profile", "create"]:
+                profiles[cmd[3]] = ""
+            elif cmd[1:3] == ["profile", "set"]:
+                profiles[cmd[3]] = cmd[4]
+            elif cmd[1:3] == ["profile", "delete"]:
+                del profiles[cmd[3]]
+            elif cmd[1:3] == ["profile", "list"]:
+                return "\n".join(profiles), "", 0
+            elif cmd[1] == "list":
+                return "\n".join(containers), "", 0
+            elif cmd[1] == "delete":
+                del containers[cmd[2]]
+            elif cmd[1:3] == ["config", "set"]:
+                containers[cmd[3]].setdefault("config", {}).update(p.split("=", 1) for p in cmd[4:6])
+            elif cmd[1] == "move":
+                assert cmd[-2:] == ["--target-project", "default"]
+                assert cmd[2] not in self.server.containers
+                self.server.containers[cmd[2]] = containers.pop(cmd[2])
+            else:
+                raise AssertionError(cmd)
+        elif cmd[:2] == ["incus", "move"]:
+            assert cmd[3] not in self.server.containers
+            self.server.containers[cmd[3]] = self.server.containers.pop(cmd[2])
+        elif cmd[:2] == ["incus", "query"]:
+            c = self.server.containers[cmd[2].split("/")[-1]]
+            return json.dumps({"config": c.get("config", {}), "devices": {"root": {"pool": c.get("pool")}}}), "", 0
         elif cmd[:5] == ["ip", "-o", "addr", "show", "to"]:   # this server's addresses, as IPs
             lines = {"192.168.1.20": "2: eth0    inet 192.168.1.20/24 brd 192.168.1.255 scope global eth0\n",
                      "fd00::5": "2: eth0    inet6 fd00::5/64 scope global\n"}
@@ -549,7 +591,8 @@ def test_an_instance_comes_back_as_it_was_and_its_state_just_before_is_kept(serv
         "alice's chats, some deleted by mistake"
     assert json.loads(nas.archives[fallback]["data"])["state"] == "STOPPED"
     assert incus.index("incus stop alice") < incus.index("incus delete --force alice") < \
-        incus.index("incus import - alice --storage thinny-alice")
+        incus.index("incus import - ")
+    assert incus.ran("--storage thinny-alice") and not nas.projects
     assert "thinny-alice" in incus.pools
     # finished as a moved instance is, at this server's release, with its users' settings
     alice = server.get("alice")
@@ -633,6 +676,48 @@ def test_a_restore_cut_short_goes_on_where_it_stopped(server, nas, incus):
     backup.restore(S, server, "alice")
     assert chats(incus, "alice") == "alice's chats" and server.get("alice").state == "active"
     assert len([name for name in nas.archives if name.startswith("before-restore.")]) == 1   # it was gone by then
+
+
+@pytest.mark.parametrize("single", [True, False])
+@pytest.mark.parametrize("cut", ["producer", "move", "rename"])
+def test_only_a_verified_import_gets_the_instances_name(old_server, server, nas, incus, tmp_path, single, cut):
+    if not single:
+        new_server(incus, tmp_path)
+
+    def restore():
+        if single:
+            backup.restore(S, Registry.load(), "alice")
+        else:
+            backup.restore_all(S, Registry.load())
+
+    original = nas.answer
+
+    def interrupt(cmd, env, cwd=None):
+        if cut == "rename" and cmd[:2] == ["incus", "move"] and "--project" not in cmd:
+            raise KeyboardInterrupt
+        result = original(cmd, env, cwd)
+        if cut == "producer" and cmd[0] == "bash":   # Incus succeeded but borg failed
+            return "", "lost connection", 2
+        if cut == "move" and cmd[:2] == ["incus", "move"]:
+            raise KeyboardInterrupt
+        return result
+
+    nas.answer = interrupt
+    with pytest.raises((KeyboardInterrupt, CommandError)):
+        restore()
+    assert "alice" not in incus.containers
+    if cut == "producer":
+        [project] = nas.projects.values()
+        assert len(project["containers"]) == 1
+    else:
+        [stage] = [c for n, c in incus.containers.items() if n.startswith("thinny-restore-")]
+        assert stage["state"] == "STOPPED" and stage["config"]["boot.autostart"] == "false"
+    nas.answer = original
+    incus.calls.clear()
+    restore()
+    assert incus.ran("--storage thinny-alice") == (cut != "rename")
+    assert chats(incus, "alice") == "alice's chats"
+    assert not nas.projects and set(incus.containers) == {"alice", "bob", "carol"}
 
 
 def new_server(incus, tmp_path):
@@ -734,7 +819,7 @@ def test_a_restore_of_everything_cut_short_goes_on_where_it_stopped(old_server, 
     nas.archives[f"{old_server}.instance.bob"]["data"] = json.dumps(incus_container("bob")).encode()
     incus.calls.clear()
     backup.restore_all(S, Registry.load())
-    assert not incus.ran("incus import - alice") and incus.ran("incus import - bob")
+    assert not incus.ran("--storage thinny-alice") and incus.ran("--storage thinny-bob")
     assert Registry.load().get("bob").state == "active" and not backup.RESTORE.exists()
 
 

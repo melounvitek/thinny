@@ -16,6 +16,7 @@ import contextlib
 import datetime as dt
 import getpass
 import json
+import os
 import posixpath
 import re
 import secrets
@@ -27,7 +28,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import apply, export, host, instances, settings, trace, update
+from . import apply, export, host, instances, render, settings, trace, update
 from .registry import Instance, Registry
 from .settings import Settings, secret
 from .system import STATE_DIR, CommandError, log, printable, run, step, write_file
@@ -366,7 +367,7 @@ def restore(s: Settings, reg: Registry, name: str, source: str | None = None) ->
         check_release(details["release"])
         check_room(name, info["stats"]["original_size"], "restore")
         marker = {"name": name, "archive": source_name, "built_ins": details["built_ins"],
-                  "disk_gb": details["disk_gb"], "step": "stop"}
+                  "disk_gb": details["disk_gb"], "step": "stop", "verified": {}}
         write_file(RESTORE, json.dumps(marker) + "\n", 0o600)
     if marker["step"] == "stop":
         instances.stop(name)
@@ -377,11 +378,11 @@ def restore(s: Settings, reg: Registry, name: str, source: str | None = None) ->
         marker |= {"fallback": fallback, "step": "replace"}
         write_file(RESTORE, json.dumps(marker) + "\n", 0o600)
     if marker["step"] == "replace":
-        if instances.container_state(name) is not None:
+        if name not in marker["verified"] and instances.container_state(name) is not None:
             run(["incus", "delete", "--force", name])   # its pool stays, for the backup's
         if instances.pool_sizes()[instances.pool_of(name)] < marker["disk_gb"] * 2**30:   # a purged name's new disk
             instances.set_limits(name, None, None, marker["disk_gb"])
-        import_container(s, marker["archive"], name)
+        import_container(s, marker, marker["archive"], name)
         inst.state, inst.moved, inst.built_ins = "pending", True, marker["built_ins"]
         reg.save()
         marker["step"] = "finish"
@@ -427,12 +428,69 @@ def check_release(release: list[str]) -> None:
                            "Hermes databases cannot be downgraded")
 
 
-def import_container(s: Settings, archive_name: str, name: str) -> None:
-    """The archive's container, as the instance's, into its pool."""
-    with step(f"{name}: importing its container"):
-        run(["bash", "-o", "pipefail", "-c", 'borg extract --lock-wait "$1" --stdout "::$2" | '
-             'incus import - "$3" --storage "$4" --quiet', "bash", LOCK_WAIT, archive_name, name,
-             instances.pool_of(name)], env=borg_env(s), timeout=ARCHIVE_TIMEOUT)
+def checkpoint(marker: dict) -> None:
+    """Persist the decision before letting Incus act on it, even across a reboot."""
+    write_file(RESTORE, json.dumps(marker) + "\n", 0o600)
+    with RESTORE.open() as f:
+        os.fsync(f.fileno())
+    fd = os.open(RESTORE.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def check_import(name: str, stage: str, pool: str) -> None:
+    data = json.loads(run(["incus", "query", f"/1.0/instances/{name}"]).stdout)
+    if data["config"].get("user.thinny.restore") != stage or data["devices"].get("root", {}).get("pool") != pool:
+        raise CommandError(f"{name}: not the container from this restore; check Incus and {RESTORE}")
+
+
+def discard_stage(stage: str, pool: str) -> None:
+    """Only this attempt's private project and stopped scratch container. Never reuse their names: a client
+    killed during upload doesn't necessarily stop Incus working on its behalf."""
+    project = ["--project", stage]
+    listing = ["--format", "csv", "--columns", "n"]
+    if stage in run(["incus", "project", "list", *listing]).stdout.splitlines():
+        if stage in run(["incus", "list", *listing, *project]).stdout.splitlines():
+            run(["incus", "delete", stage, *project])
+        if render.PROFILE in run(["incus", "profile", "list", *listing, *project]).stdout.splitlines():
+            run(["incus", "profile", "delete", render.PROFILE, *project])
+        run(["incus", "project", "delete", stage])
+    if instances.container_state(stage) is not None:
+        check_import(stage, stage, pool)
+        run(["incus", "delete", stage])
+
+
+def import_container(s: Settings, marker: dict, archive_name: str, name: str) -> None:
+    """Import out of reach of both instance add and the normal autostart profile. Incus 6.0 import has no
+    config override, and setting one after the pipeline leaves a window where a reboot starts the import."""
+    pool = instances.pool_of(name)
+    if name not in marker["verified"]:
+        if stage := marker.get("stage"):
+            discard_stage(stage, pool)
+        stage = marker["stage"] = "thinny-restore-" + secrets.token_hex(16)
+        checkpoint(marker)
+        project = ["--project", stage]
+        with step(f"{name}: importing its container"):
+            run(["incus", "project", "create", stage])
+            run(["incus", "profile", "create", render.PROFILE, *project])
+            run(["incus", "profile", "set", render.PROFILE, "boot.autostart=false", *project])
+            run(["bash", "-o", "pipefail", "-c", 'borg extract --lock-wait "$1" --stdout "::$2" | '
+                 'incus import - "$3" --project "$3" --storage "$4" --quiet', "bash", LOCK_WAIT, archive_name,
+                 stage, pool], env=borg_env(s), timeout=ARCHIVE_TIMEOUT)
+            run(["incus", "config", "set", stage, "boot.autostart=false", f"user.thinny.restore={stage}", *project])
+            run(["incus", "move", stage, *project, "--target-project", "default"], timeout=ARCHIVE_TIMEOUT)
+            run(["incus", "profile", "delete", render.PROFILE, *project])
+            run(["incus", "project", "delete", stage])
+            check_import(stage, stage, pool)
+            marker["verified"][name] = marker.pop("stage")
+            checkpoint(marker)
+    stage = marker["verified"][name]
+    if instances.container_state(name) is None:
+        check_import(stage, stage, pool)
+        run(["incus", "move", stage, name])
+    check_import(name, stage, pool)
 
 
 def restore_all(s: Settings, reg: Registry, source: str | None = None) -> None:
@@ -451,7 +509,7 @@ def restore_all(s: Settings, reg: Registry, source: str | None = None) -> None:
         run_name = source or (complete[-1] if complete else "")
         if run_name not in complete:
             raise CommandError(f"no complete backup {source} (see thinny backup list)" if source else "no backup yet")
-        marker = {"name": None, "run": run_name, "step": "files"}
+        marker = {"name": None, "run": run_name, "step": "files", "verified": {}}
     if marker["step"] == "files":
         with server_files(s, marker["run"]) as root:
             if fresh:
@@ -479,7 +537,7 @@ def restore_all(s: Settings, reg: Registry, source: str | None = None) -> None:
             if instances.pool_of(inst.name) not in instances.pool_sizes():
                 instances.create_pool(inst.name, json.loads(info["comment"])["disk_gb"])
             check_room(inst.name, info["stats"]["original_size"], "restore")
-            import_container(s, source_name, inst.name)
+            import_container(s, marker, source_name, inst.name)
         if inst.moved and inst.state == "pending" and instances.container_state(inst.name) is not None:
             instances.add(s, reg, inst.name, inst.access, inst.url if inst.access == "url" else "")
     with server_files(s, run_name) as root:
