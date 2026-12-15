@@ -371,6 +371,7 @@ def server(nas, incus, tmp_path, monkeypatch):
     for module in (backup, update, export):
         monkeypatch.setattr(module, "STATE_DIR", state, raising=False)
     monkeypatch.setattr(backup, "STATUS_FILE", state / "backup-status.json")
+    monkeypatch.setattr(backup, "SNAPSHOT_MARKER", state / "backup-snapshot.json")
     monkeypatch.setattr(update, "UNFINISHED", state / "update-unfinished")
     monkeypatch.setattr(update, "UNFINISHED_WEBUI", state / "update-unfinished-webui")
     monkeypatch.setattr(export, "EXPORTS", state / "exports")
@@ -502,8 +503,8 @@ def test_eligible_instances_keep_their_own_cache_and_unsupported_ones_export(inc
     for _ in range(2):
         assert backup.create(incremental, server, scheduled=True) == 0
         assert not nas.snapshots
-    alice, carol, again, disabled = nas.cached
-    assert alice == again and carol == disabled and alice[1] != carol[1]
+    alice, carol, alice2, carol2 = nas.cached
+    assert alice == alice2 and carol == carol2 and alice[1] != carol[1]
     assert incus.ran('incus export bob') and not incus.ran('incus export alice')
 
 
@@ -512,6 +513,20 @@ def test_a_warning_is_not_a_fallback_or_a_private_filename_in_status(incremental
     assert backup.create(incremental, server, scheduled=True) == 1
     assert not nas.snapshots and not nas.archives and not incus.ran('incus export')
     assert 'private filename' not in backup.STATUS_FILE.read_text()
+    assert 'exit 1' in backup.STATUS_FILE.read_text()
+
+
+def test_a_snapshot_created_before_an_error_is_cleaned_immediately(incremental, server, nas):
+    original = nas.answer
+
+    def late_error(cmd, env, cwd=None):
+        result = original(cmd, env, cwd)
+        if cmd[:3] == ["incus", "snapshot", "create"]:
+            return "", "lost connection", 1
+        return result
+    nas.answer = late_error
+    assert backup.create(incremental, server) == 1
+    assert not nas.snapshots and not nas.archives
 
 
 def test_a_snapshot_without_a_matching_checkpoint_is_never_deleted(incremental, server, nas):
@@ -588,6 +603,13 @@ def test_a_run_cut_short_is_deleted_by_the_next_and_old_backups_go(server, nas):
     assert nas.calls.index(f"borg prune --lock-wait 600 {keep} --glob-archives ????-??-??T??:??:??.server") < \
         nas.calls.index(f"borg prune --lock-wait 600 {keep} --glob-archives *.instance.alice")
     assert nas.ran("borg compact")
+
+
+def test_an_instance_named_checkpoint_is_not_an_interrupted_archive(server, nas):
+    nas.archives["2026-11-01T03:00:00.instance.checkpoint"] = {}
+    nas.archives["2026-11-01T03:00:00.server"] = {}
+    backup.tidy(S)
+    assert "2026-11-01T03:00:00.instance.checkpoint" in nas.archives
 
 
 def test_an_instance_named_server_is_kept_apart_from_the_servers_own_backups(server, nas, incus, capsys):

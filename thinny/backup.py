@@ -40,6 +40,8 @@ PASSPHRASE = "THINNY_BACKUP_PASSPHRASE"
 LOCK_WAIT = "600"   # seconds a borg command waits for another's lock, such as the monthly cleanup's
 NO_BORG = 3   # the exit code of a remote step that lacks a command there
 STATUS_FILE = STATE_DIR / "backup-status.json"   # the last run's; any account may read it (extras/nightly-watch)
+SNAPSHOT = "thinny-backup"   # the stable absolute path is part of borg's files cache key
+SNAPSHOT_MARKER = STATE_DIR / "backup-snapshot.json"
 RESTORE = STATE_DIR / "restore.json"   # an unfinished restore: what it restores, from which archive, how far it got
 KEEP = ["--keep-daily", "7", "--keep-weekly", "4", "--keep-monthly", "6"]
 ARCHIVE_TIMEOUT = 6 * 3600   # a large container's
@@ -259,15 +261,12 @@ def create(s: Settings, reg: Registry, scheduled: bool = False) -> int:
     return 1 if result == "FAILED" else 0
 
 
-SNAPSHOT = "thinny-backup"   # the stable absolute path is part of borg's files cache key
-
-
 def has_snapshot(name: str) -> bool:
     return SNAPSHOT in run(["incus", "snapshot", "list", name, "--format", "csv", "--columns", "n"]).stdout.splitlines()
 
 
 def cleanup_snapshot() -> None:
-    marker = STATE_DIR / "backup-snapshot.json"
+    marker = SNAPSHOT_MARKER
     if marker.exists():
         pending = json.loads(marker.read_text())
         name = pending["name"]
@@ -284,9 +283,9 @@ def archive_files(s: Settings, name: str, archive_name: str, timestamp: str, fol
     uuid = container_config(name, pool)["volatile.uuid"]
     if has_snapshot(name):
         raise CommandError(f"{name}: reserved snapshot {SNAPSHOT} already exists")
-    checkpoint({"name": name, "uuid": uuid}, STATE_DIR / "backup-snapshot.json")
-    run(["incus", "snapshot", "create", name, SNAPSHOT, "--no-expiry"])
+    checkpoint({"name": name, "uuid": uuid}, SNAPSHOT_MARKER)
     try:
+        run(["incus", "snapshot", "create", name, SNAPSHOT, "--no-expiry"])
         snapshot = folder.parents[1] / "containers-snapshots" / name / SNAPSHOT
         if run(["btrfs", "property", "get", "-ts", str(snapshot), "ro"]).stdout.strip() != "ro=true":
             raise CommandError(f"{name}: snapshot isn't read-only")
@@ -297,14 +296,16 @@ def archive_files(s: Settings, name: str, archive_name: str, timestamp: str, fol
             tree = backup_files.manifest(snapshot)
             action = "running borg create"
             details = details | {"format": "files-v1", "tree": tree, "index": hashlib.sha256(index.encode()).hexdigest()}
-            borg(s, "create", "--timestamp", timestamp, "--comment", comment(details), "--numeric-ids",
-                 "--files-cache", "ctime,size,inode", "--stdin-name", "thinny-index.yaml", f"::{archive_name}",
-                 ".", "-", cwd=snapshot, input=index, cache=pool, timeout=ARCHIVE_TIMEOUT)
+            result = borg(s, "create", "--timestamp", timestamp, "--comment", comment(details), "--numeric-ids",
+                          "--files-cache", "ctime,size,inode", "--stdin-name", "thinny-index.yaml", f"::{archive_name}",
+                          ".", "-", cwd=snapshot, input=index, cache=pool, timeout=ARCHIVE_TIMEOUT, check=False)
         except backup_files.Native:
             raise
         except Exception as e:
             # File names and YAML excerpts must not end up in the world-readable backup status.
             raise CommandError(f"{name}: incremental backup failed while {action} ({type(e).__name__})") from e
+        if result.returncode:
+            raise CommandError(f"{name}: borg create of snapshot -> exit {result.returncode}")
     finally:
         cleanup_snapshot()
 
@@ -314,7 +315,8 @@ def comment(details: dict) -> str:
 
 
 def archive(s: Settings, inst: Instance, name: str, timestamp: str, disk: int) -> None:
-    """Always take the pre-restore safety copy in Incus's native format."""
+    """Record the release, built-ins and disk size in either archive's comment. The default and pre-restore
+    safety copy are optimized btrfs streams (faster than Incus's portable tar), uncompressed for borg dedup."""
     if run(["incus", "config", "get", inst.name, "boot.autostart"]).stdout.strip() not in ("", "false"):
         raise CommandError(f"{inst.name}: a local boot.autostart overrides the restore profile; "
                            f"run incus config unset {inst.name} boot.autostart")

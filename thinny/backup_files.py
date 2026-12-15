@@ -13,15 +13,15 @@ from .system import CommandError, run
 
 def require_support() -> None:
     os_info = platform.freedesktop_os_release()
-    if (os_info.get('ID') != 'debian' or os_info.get('VERSION_ID') != '13' or
-            not run(['borg', '--version']).stdout.startswith('borg 1.4.') or
-            'Server version: 6.0.' not in run(['incus', 'version']).stdout):
-        raise CommandError('files-v1 requires Debian 13, borg 1.4 and Incus 6.0')
-    if not importlib.util.find_spec('yaml'):
-        raise CommandError('incremental backups require python3-yaml')
+    if (os_info.get("ID") != "debian" or os_info.get("VERSION_ID") != "13" or
+            not run(["borg", "--version"]).stdout.startswith("borg 1.4.") or
+            "Server version: 6.0." not in run(["incus", "version"]).stdout):
+        raise CommandError("files-v1 requires Debian 13, borg 1.4 and Incus 6.0")
+    if not importlib.util.find_spec("yaml"):
+        raise CommandError("incremental backups require python3-yaml")
 
 
-class Native(Exception):
+class Native(CommandError):
     """An unsupported tree, never a read error. Decide before starting borg."""
 
 
@@ -37,7 +37,9 @@ def manifest(folder: Path) -> dict:
         if depth >= 480 or len(relative) > 3500:   # borg recursion, PATH_MAX including staging prefixes
             raise Native("deep or long paths")
         st = os.lstat(path)
-        if stat.S_ISDIR(st.st_mode) and st.st_ino in (2, 256):   # btrfs snapshot placeholder or nested subvolume
+        # A nested btrfs subvolume has its own device, or leaves an empty placeholder in the snapshot.
+        # Inode 256 alone can be an ordinary directory when checking extraction on ext4.
+        if st.st_dev != device or (stat.S_ISDIR(st.st_mode) and st.st_ino == 2):
             raise Native("nested subvolume")
         if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
             raise Native("special files")   # in particular, borg silently skips sockets
@@ -45,7 +47,7 @@ def manifest(folder: Path) -> dict:
             raise Native("outside staging filesystem limits")
         attrs = []
         for key in sorted(os.listxattr(path, follow_symlinks=False)):
-            if not key.isascii() or not key.isprintable() or '=' in key:
+            if not key.isascii() or not key.isprintable() or "=" in key:
                 raise Native("non-portable extended attribute name")
             attrs.append((key, os.getxattr(path, key, follow_symlinks=False)))
         if sum(32 + len(k) + len(v) for k, v in attrs) > 3000:
@@ -72,14 +74,15 @@ def manifest(folder: Path) -> dict:
         digest.update(repr((relative, st.st_mode, st.st_uid, st.st_gid, st.st_mtime_ns, length, link, attrs)).encode())
         if stat.S_ISDIR(st.st_mode):
             for child in sorted(os.listdir(path)):
-                visit(path + b'/' + child, relative + b'/' + child, depth + 1)
+                visit(path + b"/" + child, relative + b"/" + child, depth + 1)
 
     base = os.fsencode(folder)
-    if not stat.S_ISDIR(os.lstat(base + b'/rootfs').st_mode):
+    device = os.lstat(base).st_dev
+    if not stat.S_ISDIR(os.lstat(base + b"/rootfs").st_mode):
         raise CommandError("missing snapshot rootfs")
     for child in sorted(os.listdir(base)):
-        if child != b'backup.yaml':
-            visit(base + b'/' + child, child, 1)
+        if child != b"backup.yaml":
+            visit(base + b"/" + child, child, 1)
     return {"entries": entries, "bytes": size, "sha256": digest.hexdigest()}
 
 
@@ -91,16 +94,16 @@ def index(path: Path, name: str, uuid: str) -> str:
     class Loader(yaml.SafeLoader):
         pass
 
-    Loader.add_constructor('tag:yaml.org,2002:timestamp', Loader.construct_scalar)
+    Loader.add_constructor("tag:yaml.org,2002:timestamp", Loader.construct_scalar)
     config = yaml.load(path.read_bytes(), Loader)
-    container, pool = config['container'], config['pool']
-    local = container['config']
-    if (container['name'] != name or not uuid or local.get('volatile.uuid') != uuid or
-            container['profiles'] != [render.PROFILE] or pool['driver'] != 'btrfs'):
+    container, pool = config["container"], config["pool"]
+    local = container["config"]
+    if (container["name"] != name or not uuid or local.get("volatile.uuid") != uuid or
+            container["profiles"] != [render.PROFILE] or pool["driver"] != "btrfs"):
         raise CommandError(f"{name}: unexpected Incus backup metadata")
-    if local.get('boot.autostart', '') not in ('', 'false'):
+    if local.get("boot.autostart", "") not in ("", "false"):
         raise CommandError(f"{name}: boot.autostart overrides the restore profile")
-    config.pop('snapshots', None)
-    config.pop('volume_snapshots', None)
-    return yaml.safe_dump(dict(name=name, backend='btrfs', pool=pool['name'], optimized=False,
-                               optimized_header=False, type='container', config=config))
+    config.pop("snapshots", None)
+    config.pop("volume_snapshots", None)
+    return yaml.safe_dump(dict(name=name, backend="btrfs", pool=pool["name"], optimized=False,
+                               optimized_header=False, type="container", config=config))

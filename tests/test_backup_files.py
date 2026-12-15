@@ -1,6 +1,7 @@
 import os
 import shutil
 import socket
+import types
 
 import pytest
 
@@ -64,6 +65,28 @@ def test_unsupported_path_encodings_fall_back_before_tar_has_to_translate_them(t
     (root / os.fsdecode(b'bad\xff')).touch()
     with pytest.raises(files.Native):
         files.manifest(tmp_path)
+
+
+@pytest.mark.parametrize("inode, other_device, supported", [(256, False, True), (256, True, False), (2, False, False)])
+def test_a_subvolume_is_not_just_inode_256_on_the_staging_disk(tmp_path, monkeypatch, inode, other_device, supported):
+    root = tree(tmp_path)
+    expected = files.manifest(tmp_path)
+    original = os.lstat
+
+    def lstat(path, **kw):
+        st = original(path, **kw)
+        if path == os.fsencode(root):
+            return types.SimpleNamespace(st_ino=inode, st_dev=st.st_dev + other_device, st_mode=st.st_mode,
+                                         st_uid=st.st_uid, st_gid=st.st_gid, st_size=st.st_size,
+                                         st_mtime=st.st_mtime, st_mtime_ns=st.st_mtime_ns)
+        return st
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    if supported:
+        assert files.manifest(tmp_path) == expected
+    else:
+        with pytest.raises(files.Native):
+            files.manifest(tmp_path)
 
 
 def test_read_errors_are_not_a_fallback(tmp_path, monkeypatch):

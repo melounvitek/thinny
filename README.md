@@ -856,7 +856,7 @@ For **large instances with few changes**, on **Debian 13 with Incus 6.0 and borg
 Use the same stack for recovery. Try a restore on a spare server before relying on it.
 
 - Instead of reading a whole export, borg reads the files of an Incus read-only snapshot. It uses
-  inode, size and change time (not just modification time) to reuse unchanged files. It still visits
+  inode, size and change time (rather than modification time) to reuse unchanged files. It still visits
   every path; many small files, a first run or rebuilding `/root/.cache/borg` can be slower. Each
   archive stands alone after pruning. Allow for both formats in storage until older backups age out.
 - The trace shows `incus snapshot create <name> thinny-backup`. Reserve that snapshot name. A run
