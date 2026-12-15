@@ -292,7 +292,7 @@ def archive_files(s: Settings, name: str, archive_name: str, timestamp: str, fol
         try:
             index = backup_files.index(folder / "backup.yaml", name, uuid)
             action = "checking the snapshot"
-            tree = backup_files.manifest(snapshot)
+            tree = backup_files.manifest(snapshot, instance=name)
             action = "running borg create"
             details = details | {"format": "files-v1", "tree": tree, "index": hashlib.sha256(index.encode()).hexdigest()}
             result = borg(s, "create", "--timestamp", timestamp, "--comment", comment(details), "--numeric-ids",

@@ -862,7 +862,10 @@ Use the same stack for recovery. Try a restore on a spare server before relying 
 - The trace shows `incus snapshot create <name> thinny-backup`. Reserve that snapshot name. A run
   interrupted by a reboot can leave the snapshot consuming space as writes continue; run `thinny backup`
   again to clean it up. Don't change snapshots during a backup. This isn't an application-level freeze.
-- For a tree with sockets or other special files, nested subvolumes, deep, long or non-UTF-8 paths, or
+- File backups leave out only the gateway's transient Unix sockets at `~/.hermes/gateway.sock` and
+  `~/.hermes/state/gateway.loop-tick.<pid>.sock` in the instance account's home. The running gateway
+  recreates them on startup. Files, directories and symlinks with those names are still backed up.
+- For a tree with any other socket or special file, nested subvolumes, deep, long or non-UTF-8 paths, or
   metadata outside staging limits, thinny first removes the snapshot and logs why it uses the usual
   export **for that instance** (a slightly later instant, also traced). A read error, borg warning or
   unsupported software version fails the run instead. Neither format guarantees inode flags such as
