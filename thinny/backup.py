@@ -16,6 +16,7 @@ import contextlib
 import datetime as dt
 import getpass
 import hashlib
+import importlib.util
 import json
 import os
 import posixpath
@@ -70,8 +71,11 @@ def borg_env(s: Settings, passphrase: str | None = None) -> dict[str, str]:
             "BORG_PASSPHRASE": secret(PASSPHRASE) if passphrase is None else passphrase}
 
 
-def borg(s: Settings, *args: str, passphrase: str | None = None, **kw) -> subprocess.CompletedProcess:
-    return run(["borg", args[0], "--lock-wait", LOCK_WAIT, *args[1:]], env=borg_env(s, passphrase), **kw)
+def borg(s: Settings, *args: str, passphrase: str | None = None, cache: str = "", **kw) -> subprocess.CompletedProcess:
+    env = borg_env(s, passphrase)
+    if cache:
+        env["BORG_FILES_CACHE_SUFFIX"] = cache
+    return run(["borg", args[0], "--lock-wait", LOCK_WAIT, *args[1:]], env=env, **kw)
 
 
 def init(s: Settings) -> None:
@@ -219,6 +223,11 @@ def create(s: Settings, reg: Registry, scheduled: bool = False) -> int:
     log(f"=== thinny backup {run_name}")
     try:
         unfinished()   # a container may be missing, or the one from before the restore
+        cleanup_snapshot()
+        if s.backup_incremental:
+            backup_files.require_support()
+            if not importlib.util.find_spec("yaml"):
+                raise CommandError("incremental backups require python3-yaml")
         states, sizes = instances.container_states(), instances.pool_sizes()
         if missing := [inst.name for inst in reg.instances.values()
                        if inst.state in ("active", "disabled") and inst.name not in states]:
@@ -249,22 +258,74 @@ def create(s: Settings, reg: Registry, scheduled: bool = False) -> int:
     return 1 if result == "FAILED" else 0
 
 
+SNAPSHOT = "thinny-backup"   # the stable absolute path is part of borg's files cache key
+
+
+def has_snapshot(name: str) -> bool:
+    return SNAPSHOT in run(["incus", "snapshot", "list", name, "--format", "csv", "--columns", "n"]).stdout.splitlines()
+
+
+def cleanup_snapshot() -> None:
+    marker = STATE_DIR / "backup-snapshot.json"
+    if marker.exists():
+        pending = json.loads(marker.read_text())
+        name = pending["name"]
+        if not NAME_RE.fullmatch(name) or not pending["uuid"] or \
+                container_config(name, instances.pool_of(name)).get("volatile.uuid") != pending["uuid"]:
+            raise CommandError(f"cannot identify the instance of the interrupted snapshot; check {marker}")
+        if has_snapshot(name):
+            run(["incus", "snapshot", "delete", name, SNAPSHOT])
+        marker.unlink()
+
+
+def archive_files(s: Settings, name: str, archive_name: str, timestamp: str, folder: Path, details: dict) -> None:
+    pool = instances.pool_of(name)
+    uuid = container_config(name, pool)["volatile.uuid"]
+    if has_snapshot(name):
+        raise CommandError(f"{name}: reserved snapshot {SNAPSHOT} already exists")
+    checkpoint({"name": name, "uuid": uuid}, STATE_DIR / "backup-snapshot.json")
+    run(["incus", "snapshot", "create", name, SNAPSHOT, "--no-expiry"])
+    try:
+        snapshot = folder.parents[1] / "containers-snapshots" / name / SNAPSHOT
+        if run(["btrfs", "property", "get", "-ts", str(snapshot), "ro"]).stdout.strip() != "ro=true":
+            raise CommandError(f"{name}: snapshot isn't read-only")
+        try:
+            index = backup_files.index(folder / "backup.yaml", name, uuid)
+            tree = backup_files.manifest(snapshot)
+            details = details | {"format": "files-v1", "tree": tree, "index": hashlib.sha256(index.encode()).hexdigest()}
+            borg(s, "create", "--timestamp", timestamp, "--comment", comment(details), "--numeric-ids",
+                 "--files-cache", "ctime,size,inode", "--stdin-name", "thinny-index.yaml", f"::{archive_name}",
+                 ".", "-", cwd=snapshot, input=index, cache=pool, timeout=ARCHIVE_TIMEOUT)
+        except backup_files.Native:
+            raise
+        except Exception as e:
+            # File names and YAML excerpts must not end up in the world-readable backup status.
+            raise CommandError(f"{name}: incremental backup failed ({type(e).__name__})") from e
+    finally:
+        cleanup_snapshot()
+
+
+def comment(details: dict) -> str:
+    return json.dumps(details).replace("{", "{{").replace("}", "}}")   # borg fills in its {placeholders} there
+
+
 def archive(s: Settings, inst: Instance, name: str, timestamp: str, disk: int) -> None:
-    """The instance's container as Incus exports it: as a btrfs stream, which the instances' pools are and which takes
-    a quarter of the time of a tarball of its files, and uncompressed, so that borg stores only what changed. Its
-    comment has what a restore needs: the Hermes release its server was at (or going to), its built-ins and disk
-    size."""
+    """Always take the pre-restore safety copy in Incus's native format."""
     if run(["incus", "config", "get", inst.name, "boot.autostart"]).stdout.strip() not in ("", "false"):
         raise CommandError(f"{inst.name}: a local boot.autostart overrides the restore profile; "
                            f"run incus config unset {inst.name} boot.autostart")
     folder = Path(instances.SERVER_DISK) / "storage-pools" / instances.pool_of(inst.name) / "containers" / inst.name
-    check_room(inst.name, container_size(folder), "back up")
     tag, commit = (update.UNFINISHED.read_text().split()[:2] if update.UNFINISHED.exists() else
                    host.release() or ("", ""))
-    comment = json.dumps({"release": [tag, commit], "built_ins": inst.built_ins, "disk_gb": disk // 2**30})
-    comment = comment.replace("{", "{{").replace("}", "}}")   # borg fills in its {placeholders} there
+    details = {"release": [tag, commit], "built_ins": inst.built_ins, "disk_gb": disk // 2**30}
     with step(f"{inst.name}: backup"):
-        borg(s, "create", "--timestamp", timestamp, "--comment", comment, "--content-from-command",
+        if s.backup_incremental and not name.startswith("before-restore."):
+            try:
+                return archive_files(s, inst.name, name, timestamp, folder, details)
+            except backup_files.Native as reason:
+                log(f"{inst.name}: native export ({reason})")
+        check_room(inst.name, container_size(folder), "back up")
+        borg(s, "create", "--timestamp", timestamp, "--comment", comment(details), "--content-from-command",
              "--stdin-name", f"{inst.name}.tar", f"::{name}", "--",
              "incus", "export", inst.name, "-", "--instance-only", "--optimized-storage", "--compression", "none",
              "--quiet",
@@ -379,6 +440,7 @@ def restore(s: Settings, reg: Registry, name: str, source: str | None = None) ->
     release. RESTORE records each step, so a run again goes on where one stopped."""
     target(s)
     marker = unfinished(name)
+    cleanup_snapshot()
     inst = reg.get(name)
     if marker:
         if source and marker["archive"] not in (source, f"{source}.instance.{name}"):
@@ -510,15 +572,16 @@ def check_release(release: list[str]) -> None:
                            "Hermes databases cannot be downgraded")
 
 
-def checkpoint(marker: dict) -> None:
+def checkpoint(marker: dict, path: Path | None = None) -> None:
     """Persist the decision before letting Incus act on it, even across a reboot."""
-    tmp = RESTORE.with_name(f".{RESTORE.name}.tmp")
+    path = path or RESTORE
+    tmp = path.with_name(f".{path.name}.tmp")
     with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
         f.write(json.dumps(marker) + "\n")
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, RESTORE)
-    fd = os.open(RESTORE.parent, os.O_DIRECTORY)
+    os.replace(tmp, path)
+    fd = os.open(path.parent, os.O_DIRECTORY)
     try:
         os.fsync(fd)
     finally:

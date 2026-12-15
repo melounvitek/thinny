@@ -437,6 +437,85 @@ def test_a_backup_takes_every_container_running_and_then_the_servers_settings(se
     assert checks.backup_status(dt.datetime.fromisoformat(run).astimezone(dt.UTC))[0] == "OK"
 
 
+@pytest.fixture
+def incremental(server, nas, incus, monkeypatch, tmp_path):
+    monkeypatch.setattr(backup.backup_files, 'require_support', lambda: None)
+    monkeypatch.setattr(backup.backup_files, 'index', lambda *args: 'index')
+    monkeypatch.setattr(backup.instances, 'SERVER_DISK', str(tmp_path))
+    monkeypatch.setattr(shutil, 'disk_usage', lambda path: types.SimpleNamespace(total=100 * 2**30, free=70 * 2**30))
+    nas.snapshots = set()
+    nas.cached = []
+    nas.warning = False
+    original = nas.answer
+
+    def answer(cmd, env, cwd=None):
+        if cmd[:2] == ['incus', 'snapshot']:
+            op, name = cmd[2:4]
+            if op == 'list':
+                return '\n'.join(snap for who, snap in nas.snapshots if who == name), '', 0
+            snap = cmd[4]
+            path = tmp_path / f'storage-pools/thinny-{name}/containers-snapshots' / name / snap
+            if op == 'delete':
+                nas.snapshots.remove((name, snap))
+                if path.exists():
+                    shutil.rmtree(path)
+            else:
+                assert op == 'create' and (name, snap) not in nas.snapshots
+                nas.snapshots.add((name, snap))
+                (path / 'rootfs').mkdir(parents=True)
+                if name == 'bob':
+                    os.mkfifo(path / 'rootfs/private')
+            return '', '', 0
+        if cmd[0] == 'btrfs':
+            return 'ro=true\n', '', 0
+        if cmd[:2] == ['borg', 'create'] and '--numeric-ids' in cmd:
+            nas.cached.append((cwd, env['BORG_FILES_CACHE_SUFFIX']))
+            assert (cwd.parent.name, cwd.name) in nas.snapshots
+            assert cmd[cmd.index('--files-cache') + 1] == 'ctime,size,inode'
+            comment = json.loads(cmd[cmd.index('--comment') + 1].format())
+            assert comment['format'] == 'files-v1' and comment['tree']['entries'] == 1
+            name = next(a[2:] for a in cmd if a.startswith('::'))
+            nas.archives[name] = {'comment': json.dumps(comment)}
+            if nas.warning:
+                return '', 'private filename', 1
+            return '', '', 0
+        if cmd[0] == 'du':
+            assert not nas.snapshots and (nas.down or cmd[-1].endswith('/bob'))
+        return original(cmd, env, cwd)
+    nas.answer = answer
+    return settings.parse(CONFIG + 'incremental = true\n')
+
+
+def test_eligible_instances_keep_their_own_cache_and_unsupported_ones_export(incremental, server, nas, incus):
+    for _ in range(2):
+        assert backup.create(incremental, server, scheduled=True) == 0
+        assert not nas.snapshots
+    alice, carol, again, disabled = nas.cached
+    assert alice == again and carol == disabled and alice[1] != carol[1]
+    assert incus.ran('incus export bob') and not incus.ran('incus export alice')
+
+
+def test_a_warning_is_not_a_fallback_or_a_private_filename_in_status(incremental, server, nas, incus):
+    nas.warning = True
+    assert backup.create(incremental, server, scheduled=True) == 1
+    assert not nas.snapshots and not nas.archives and not incus.ran('incus export')
+    assert 'private filename' not in backup.STATUS_FILE.read_text()
+
+
+def test_a_snapshot_without_a_matching_checkpoint_is_never_deleted(incremental, server, nas):
+    nas.snapshots.add(('alice', 'thinny-backup'))
+    assert backup.create(incremental, server) == 1
+    assert nas.snapshots == {('alice', 'thinny-backup')}
+
+
+def test_a_killed_backup_cleans_its_snapshot_next_run_even_if_opted_out(incremental, server, nas):
+    nas.snapshots.add(('alice', 'thinny-backup'))
+    (backup.STATE_DIR / 'backup-snapshot.json').write_text(json.dumps({'name': 'alice', 'uuid': 'original-alice'}))
+    nas.down = True
+    assert backup.create(S, server) == 1
+    assert not nas.snapshots and not (backup.STATE_DIR / 'backup-snapshot.json').exists()
+
+
 def test_a_failed_backup_keeps_no_part_of_it_and_holds_the_nightly_update(server, nas, incus):
     assert backup.create(S, server) == 0
     [good] = runs(nas)

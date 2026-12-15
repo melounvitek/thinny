@@ -68,3 +68,4 @@ subscription_usage = false      # true: also each instance's share of its 5-hour
 [backup]                        # nightly backups of every instance and of the server, before the update (README, Backups)
 target = ""                     # the backup machine and folder, e.g. "you@nas:thinny-backups"; "" = off.
                                 # Then run: thinny backup init
+incremental = false             # experimental, Debian 13 only; read Backups in the README before enabling

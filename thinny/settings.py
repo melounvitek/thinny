@@ -68,6 +68,7 @@ class Settings:
     dashboard_retention_days: int = 30
     dashboard_subscription_usage: bool = False
     backup_target: str = ""
+    backup_incremental: bool = False
     groups: dict[str, dict] = field(default_factory=dict)   # name -> the Hermes settings its members' policies pin
     overrides: dict[str, dict] = field(default_factory=dict)   # instance name -> settings over its group's
     hermes: dict = field(default_factory=dict)   # one instance's effective settings (instances.settings_for)
@@ -118,6 +119,7 @@ KEYS = {
     ("dashboard", "retention_days"): "dashboard_retention_days",
     ("dashboard", "subscription_usage"): "dashboard_subscription_usage",
     ("backup", "target"): "backup_target",
+    ("backup", "incremental"): "backup_incremental",
 }
 
 
