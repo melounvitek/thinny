@@ -255,6 +255,12 @@ Debian 13, kernel 6.12, Incus 6.0.4 (`incus-base`), Hermes v0.23.0 -> v0.23.1. A
   `InactiveEnterTimestamp`, which a failed run sets too **[tested, systemd 259 on this workstation]**. It keeps
   them in memory, so they are gone after a reboot, and while a run goes on the end is the run's before
   **[static]**.
+- Reboot before the nightly run (2026-12-15): a run from 03:30 to 05:35 outgrew the 05:30 reboot window.
+  A fixed earlier time leaves the run room to grow. `now` at the end of a late upgrade could still cut it
+  short. Leave time to boot: `thinny-update.timer` has `Persistent=false` so missed runs don't start during
+  the day. On Debian 13, systemd 257's `parse_shutdown_time_spec` keeps the current DST flag for `mktime`
+  and adds 24 h for a time already past **[static]**. In Central Europe, 03:00 scheduled before the spring
+  change can become 04:00; 01:45 comes before the change.
 - `systemctl show --timestamp=unix` (systemd 251 and later) gives seconds since 1970 for the `...Timestamp`
   properties and `TimersCalendar`'s `next_elapse`, but `NextElapseUSecRealtime` only from 259 on: Debian 13's 257
   and Ubuntu 24.04's 255 give it as a date (`Sun 2026-11-22 06:33:15 UTC`) **[tested, VMs]**. A timer never started

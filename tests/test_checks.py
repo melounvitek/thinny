@@ -192,12 +192,22 @@ def test_a_webui_instance_must_ask_for_a_password_and_run_the_webui_release(monk
                                                                   "thinny instance frontend alice webui"}
 
 
-@pytest.mark.parametrize("reboot, warned", [("02:00", True), ("03:00", True), ("04:30", False), ("now", False)])
-def test_automatic_reboot_must_come_after_the_update(reboot, warned):
+REBOOT_FIX = ("in /etc/apt/apt.conf.d/ set Unattended-Upgrade::Automatic-Reboot-Time at least 15 min before {} "
+              "or well after the nightly run ends (see README, Prerequisites)")
+
+
+@pytest.mark.parametrize("reboot, update_time, warned", [
+    ("01:45", "03:30", False), ("03:15", "03:30", False), ("03:16", "03:30", True), ("03:30", "03:30", True),
+    ("23:55", "00:05", True), ("23:50", "00:05", False), ("04:30", "03:00", False),
+    ("now", "03:00", False), ("+60", "03:00", False),
+])
+def test_a_reboot_before_the_nightly_run_needs_time_to_finish(reboot, update_time, warned):
     dump = ('APT::Periodic::Unattended-Upgrade "1";\nUnattended-Upgrade::Automatic-Reboot "true";\n'
             f'Unattended-Upgrade::Automatic-Reboot-Time "{reboot}";\n')
-    levels = [level for level, _, _ in checks.unattended_upgrades(dump, "03:00")]
-    assert levels == ["OK", "WARN" if warned else "OK"]
+    _, result = checks.unattended_upgrades(dump, update_time)
+    assert result == (("WARN", f"automatic reboots at {reboot} could make thinny miss the nightly run at {update_time}",
+                       REBOOT_FIX.format(update_time)) if warned
+                      else ("OK", "automatic reboots on", ""))
 
 
 @pytest.mark.parametrize("setting", ['Unattended-Upgrade::Automatic-Reboot "false";\n', ""])
@@ -205,8 +215,9 @@ def test_automatic_reboots_off_warn(setting):
     dump = 'APT::Periodic::Unattended-Upgrade "1";\n' + setting
     assert list(checks.unattended_upgrades(dump, "03:00"))[1] == (
         "WARN", "automatic reboots are off: a new kernel protects the containers only after you reboot",
-        'set Unattended-Upgrade::Automatic-Reboot "true" and Unattended-Upgrade::Automatic-Reboot-Time later than '
-        "03:00 in /etc/apt/apt.conf.d/ (see README, Prerequisites)")
+        'in /etc/apt/apt.conf.d/ set Unattended-Upgrade::Automatic-Reboot "true" and '
+        "Unattended-Upgrade::Automatic-Reboot-Time at least 15 min before 03:00 or well after the nightly run ends "
+        "(see README, Prerequisites)")
 
 
 @pytest.mark.parametrize("value", ["true", "1", "Yes", "on", "with", "ENABLE"])   # as apt reads booleans
@@ -311,7 +322,7 @@ def ran(start, end):
     ("03:00", ran(at(3, day=21), at(4, 40, day=21)), ""),
     ("03:00", ran(at(3, day=21), at(5, 20, day=21)), "03:00 to 05:20"),
     ("03:00", ran(at(23, day=20), at(5, 20, day=21)), "23:00 to 05:20"),   # its timer moved to 23:00 by hand
-    ("23:00", ran(at(23, day=20), at(5, 20, day=21)), "23:00 to 05:20"),   # rather than: not after 23:00
+    ("05:10", ran(at(23, day=20), at(5, 20, day=21)), "23:00 to 05:20"),   # overlap takes priority over a short gap
     ("03:00", ran(at(5, 30, day=21), at(6, day=21)), ""),    # started by hand after the reboot time
     ("03:00", ran(at(3, day=22), at(5, 20, day=21)), ""),    # running since 03:00: when the run before started is gone
     ("03:00", ran("", ""), ""),                              # none since the server started
@@ -323,8 +334,7 @@ def test_doctor_warns_when_the_last_nightly_run_went_past_the_automatic_reboots(
     s = dataclasses.replace(S, update_time=update_time)
     [result] = [r for r in checks.prerequisites(s, Registry()) if r[1].startswith("automatic reboots")]
     assert result == (("WARN", f"automatic reboots at 05:00 would cut the nightly run short: the last one ran from "
-                               f"{warned}", "set Unattended-Upgrade::Automatic-Reboot-Time well after 05:20 in "
-                       "/etc/apt/apt.conf.d/ (see README, Prerequisites)") if warned
+                               f"{warned}", REBOOT_FIX.format(update_time)) if warned
                       else ("OK", "automatic reboots on", ""))
 
 

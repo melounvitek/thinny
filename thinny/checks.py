@@ -194,26 +194,30 @@ def prerequisites(s: Settings, reg: Registry):
 
 
 def unattended_upgrades(apt_dump: str, update_time: str, last_run: tuple[dt.datetime, dt.datetime] | None = None):
-    """Unattended upgrades on, and automatic reboots on, after thinny's nightly run: after `update_time`, and not
-    during its `last_run` (start, end)."""
+    """Automatic reboots should leave time for the server to come back up and stay out of the last nightly run."""
+    def minutes(clock: str) -> int:
+        hour, minute = map(int, clock.split(":"))
+        return hour * 60 + minute
+
     upgrades, reboot = apt_upgrades(apt_dump)
+    fixed = re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", reboot)
     start, end = last_run or (None, None)
+    timing = (f"Unattended-Upgrade::Automatic-Reboot-Time at least 15 min before {update_time} or well after "
+              "the nightly run ends (see README, Prerequisites)")
     yield (ok("unattended upgrades on") if upgrades
            else warn("unattended upgrades are off: security updates wait for you",
                      "apt install unattended-upgrades && dpkg-reconfigure -plow unattended-upgrades"))
     if not reboot:
         yield warn("automatic reboots are off: a new kernel protects the containers only after you reboot",
-                   'set Unattended-Upgrade::Automatic-Reboot "true" and Unattended-Upgrade::Automatic-Reboot-Time '
-                   f"later than {update_time} in /etc/apt/apt.conf.d/ (see README, Prerequisites)")
+                   f'in /etc/apt/apt.conf.d/ set Unattended-Upgrade::Automatic-Reboot "true" and {timing}')
     # On the day the run started or ended: it lasts 12 h at most (TimeoutStartSec).
-    elif re.fullmatch(r"\d\d:\d\d", reboot) and last_run and any(
+    elif fixed and last_run and any(
             start <= dt.datetime.combine(day, dt.time.fromisoformat(reboot)) < end for day in (start.date(), end.date())):
         yield warn(f"automatic reboots at {reboot} would cut the nightly run short: the last one ran from "
-                   f"{start:%H:%M} to {end:%H:%M}", f"set Unattended-Upgrade::Automatic-Reboot-Time well after "
-                   f"{end:%H:%M} in /etc/apt/apt.conf.d/ (see README, Prerequisites)")
-    elif re.fullmatch(r"\d\d:\d\d", reboot) and reboot <= update_time:
-        yield warn(f"automatic reboots at {reboot}, not after the nightly run at {update_time}",
-                   f"set Unattended-Upgrade::Automatic-Reboot-Time later than {update_time} in /etc/apt/apt.conf.d/")
+                   f"{start:%H:%M} to {end:%H:%M}", f"in /etc/apt/apt.conf.d/ set {timing}")
+    elif fixed and (minutes(update_time) - minutes(reboot)) % (24 * 60) < 15:
+        yield warn(f"automatic reboots at {reboot} could make thinny miss the nightly run at {update_time}",
+                   f"in /etc/apt/apt.conf.d/ set {timing}")
     elif upgrades:   # unattended-upgrades reboots at the end of its run
         yield ok("automatic reboots on")
 
