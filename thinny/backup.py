@@ -266,16 +266,15 @@ def has_snapshot(name: str) -> bool:
 
 
 def cleanup_snapshot() -> None:
-    marker = SNAPSHOT_MARKER
-    if marker.exists():
-        pending = json.loads(marker.read_text())
+    if SNAPSHOT_MARKER.exists():
+        pending = json.loads(SNAPSHOT_MARKER.read_text())
         name = pending["name"]
         if not NAME_RE.fullmatch(name) or not pending["uuid"] or \
                 container_config(name, instances.pool_of(name)).get("volatile.uuid") != pending["uuid"]:
-            raise CommandError(f"cannot identify the instance of the interrupted snapshot; check {marker}")
+            raise CommandError(f"cannot identify the instance of the interrupted snapshot; check {SNAPSHOT_MARKER}")
         if has_snapshot(name):
             run(["incus", "snapshot", "delete", name, SNAPSHOT])
-        marker.unlink()
+        SNAPSHOT_MARKER.unlink()
 
 
 def archive_files(s: Settings, name: str, archive_name: str, timestamp: str, folder: Path, details: dict) -> None:

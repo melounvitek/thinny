@@ -758,7 +758,7 @@ start instead of Hermes setup and no host config apply. Not a real server or net
 - The snapshot's `backup.yaml` could still say Stopped and `volatile.apply_template: create` for a running
   container. Use the updated one from the live volume immediately after snapshot creation; send its portable
   index to borg on stdin. The original timestamp spelling matters. No change to native archive comments.
-- With a 64 MiB payload and 1,024 small files, a same-size edit with restored mtime came back, along with
+- With 64 MiB and then 1 GiB payloads plus 1,024 small files, a same-size edit with restored mtime came back, with
   numeric ownership, ACL, xattr, capability, hardlink and sparse allocation. A disabled instance with a FIFO
   used native fallback. Incus reported both lifecycle events. The next run cleaned a simulated interrupted
   snapshot and a real borg checkpoint. Prune kept the first and last runs. After storage-side check and
@@ -773,6 +773,10 @@ start instead of Hermes setup and no host config apply. Not a real server or net
   20.91/14.66 vs 31.13/19.30/21.28. Borg reported 1,029 and 48,005 unchanged respectively, one less
   after the edit. The latter case **slowed down**. Those runs measured backup only: the larger guest
   timed out later during fault testing, and the many-file test assumed prune wouldn't keep the oldest run.
+- Repeating the 1 GiB case on filesystem-backed VM scratch instead of tmpfs completed fault testing and
+  both fresh restores. Native 29.53/18.36 vs mixed 26.05/13.26/12.30 seconds. Mixed restore **resume**
+  after the injected interruption took 26.39 s, legacy whole restore 27.84 s (not directly comparable).
+  These are synthetic data and one run per case, not a prediction for a particular instance.
 
 ## 2. Rejected options (and why)
 
@@ -812,8 +816,8 @@ start instead of Hermes setup and no host config apply. Not a real server or net
   its own, but without compression (about 6 GB instead of 3 GB for an idle instance), and a full
   thin pool can damage every one of them. A `df` wrapper in the containers: only `df` would see it.
 - Backups with restic over SFTP: append-only needs rclone or rest-server on the backup machine; borg's own `serve
-  --append-only` in authorized_keys does it. Backing up the containers' files rather than Incus's exports: faster
-  nightly, but a restore would have to rebuild the container, its idmap and devices. `incus copy --refresh` to a
+  --append-only` in authorized_keys does it. Backing up just the root filesystem would require rebuilding
+  the container, its idmap and devices. The opt-in file backup keeps the Incus index too. `incus copy --refresh` to a
   standby server: a second Incus and its API port, not SSH. Plain archives over scp, like `move`: the whole of each
   container every night, unencrypted.
 - Mail: a mail server on the host (inbound port 25, and mail from a VPS address lands in spam), Migadu
