@@ -60,6 +60,68 @@ def test_an_unsupported_tree_needs_a_native_export(tmp_path, kind):
         files.manifest(tmp_path)
 
 
+def test_only_the_snapshot_may_have_the_gateways_transient_sockets(tmp_path, monkeypatch):
+    home = tree(tmp_path) / "home/alice/.hermes"
+    (home / "state").mkdir(parents=True)
+    monkeypatch.chdir(home)   # AF_UNIX limits the length of the path passed to bind
+    sockets = [home / "gateway.sock", home / "state/gateway.loop-tick.7238.sock"]
+    for path in sockets:
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.bind(str(path.relative_to(home)))
+    snapshot = files.manifest(tmp_path, instance="alice")
+    with pytest.raises(files.Native, match="special files"):
+        files.manifest(tmp_path)   # unexpected on extraction or import
+    with pytest.raises(files.Native):
+        files.manifest(tmp_path, instance="bob")
+
+    for path in sockets:   # borg skips sockets but restores their parent directories' timestamps
+        stamp = path.parent.stat().st_mtime_ns
+        path.unlink()
+        os.utime(path.parent, ns=(stamp, stamp))
+    assert files.manifest(tmp_path) == snapshot
+
+
+@pytest.mark.parametrize("relative", [
+    "home/bob/.hermes/gateway.sock", "root/.hermes/gateway.sock", "home/alice/tmp/.hermes/gateway.sock",
+    "home/alice/.hermes/gateway.sock\n", "home/alice/.hermes/gatewayXsock", "home/alice/.hermes/private.sock",
+    "home/alice/.hermes/state/gateway.sock", "home/alice/.hermes/gateway.loop-tick.123.sock",
+    *(f"home/alice/.hermes/state/gateway.loop-tick.{pid}.sock" for pid in ("", "0", "01", "-2", "1a", "１")),
+])
+def test_other_sockets_still_need_native_export(tmp_path, monkeypatch, relative):
+    path = tree(tmp_path) / relative
+    path.parent.mkdir(parents=True)
+    monkeypatch.chdir(path.parent)
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.bind(path.name)
+        with pytest.raises(files.Native, match="special files"):
+            files.manifest(tmp_path, instance="alice")
+
+
+@pytest.mark.parametrize("relative", ["gateway.sock", "state/gateway.loop-tick.1.sock"])
+def test_the_same_names_are_data_unless_they_are_sockets(tmp_path, relative):
+    path = tree(tmp_path) / "home/alice/.hermes" / relative
+    path.parent.mkdir(parents=True)
+    before = files.manifest(tmp_path)
+    for kind in ("file", "symlink", "directory"):
+        if kind == "file":
+            path.write_bytes(b"data")
+        elif kind == "symlink":
+            path.symlink_to("elsewhere")
+        else:
+            path.mkdir()
+            (path / "child").write_bytes(b"nested data")
+        recorded = files.manifest(tmp_path, instance="alice")
+        assert recorded == files.manifest(tmp_path)
+        assert recorded["entries"] == before["entries"] + (2 if kind == "directory" else 1)
+        if kind == "directory":
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    os.mkfifo(path)
+    with pytest.raises(files.Native):
+        files.manifest(tmp_path, instance="alice")
+
+
 def test_unsupported_path_encodings_fall_back_before_tar_has_to_translate_them(tmp_path):
     root = tree(tmp_path)
     (root / os.fsdecode(b'bad\xff')).touch()
