@@ -391,7 +391,8 @@ def server(nas, incus, tmp_path, monkeypatch):
                                                         ("dave", "removed")])})
     for name, running in (("alice", True), ("bob", True), ("carol", False)):
         incus.containers[name] = {"state": "RUNNING" if running else "STOPPED", "devices": {}, "account": True,
-                                  "hermes": True, "unit": True,
+                                  "hermes": True, "unit": True, "pool": f"thinny-{name}",
+                                  "config": {"volatile.uuid": f"original-{name}"},
                                   "files": {"/home/x/.hermes/state.db": f"{name}'s chats"}}
         incus.pools[f"thinny-{name}"] = {"size": 30 * 2**30, "used": 0}
     return reg
@@ -590,7 +591,7 @@ def test_an_instance_comes_back_as_it_was_and_its_state_just_before_is_kept(serv
     assert json.loads(nas.archives[fallback]["data"])["files"]["/home/x/.hermes/state.db"] == \
         "alice's chats, some deleted by mistake"
     assert json.loads(nas.archives[fallback]["data"])["state"] == "STOPPED"
-    assert incus.index("incus stop alice") < incus.index("incus delete --force alice") < \
+    assert incus.index("incus stop alice") < incus.index("incus delete alice") < \
         incus.index("incus import - ")
     assert incus.ran("--storage thinny-alice") and not nas.projects
     assert "thinny-alice" in incus.pools
@@ -720,6 +721,54 @@ def test_only_a_verified_import_gets_the_instances_name(old_server, server, nas,
     assert not nas.projects and set(incus.containers) == {"alice", "bob", "carol"}
 
 
+@pytest.mark.parametrize("cut", ["stop", "delete", "replace", "finish"])
+def test_single_resume_will_not_touch_a_namesake(server, nas, incus, monkeypatch, cut):
+    server.save()
+    backup.create(S, server)
+    original = backup.checkpoint
+
+    def interrupt(marker):
+        original(marker)
+        if marker["step"] == cut:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(backup, "checkpoint", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        backup.restore(S, server, "alice")
+    monkeypatch.setattr(backup, "checkpoint", original)
+    other = incus.containers["alice"] = incus_container("elsewhere") | {
+        "pool": "thinny-alice", "config": {"volatile.uuid": "other"}, "state": "STOPPED"}
+    incus.calls.clear()
+    with pytest.raises(CommandError, match="alice"):
+        backup.restore(S, Registry.load(), "alice")
+    assert incus.containers["alice"] is other and other["state"] == "STOPPED"
+    assert not incus.ran("incus delete") and not incus.ran("incus stop") and backup.RESTORE.exists()
+
+
+def test_a_failed_single_import_can_return_to_its_one_fallback(server, nas, incus):
+    server.save()
+    backup.create(S, server)
+    incus.containers["alice"]["files"]["/home/x/.hermes/state.db"] = "more recent"
+    nas.archives[f"{runs(nas)[0]}.instance.alice"]["data"] = b"damaged"
+    with pytest.raises(CommandError, match="incus import"):
+        backup.restore(S, server, "alice")
+    [fallback] = [n for n in nas.archives if n.startswith("before-restore.")]
+    with pytest.raises(CommandError, match="unfinished"):
+        backup.restore(S, Registry.load(), "alice", "other")
+    backup.restore(S, Registry.load(), "alice", fallback)
+    assert chats(incus, "alice") == "more recent" and not nas.projects
+    assert [n for n in nas.archives if n.startswith("before-restore.")] == [fallback]
+
+
+@pytest.mark.parametrize("corrupt", ["", "{}", "null", '{"name":null,"run":"old","step":"instances"}',
+                                     '{"name":"alice","step":"replace","archive":"a"}'])
+def test_unknown_restore_state_never_authorizes_replacement(server, nas, incus, corrupt):
+    backup.RESTORE.write_text(corrupt)
+    with pytest.raises(CommandError, match="restore.json"):
+        backup.restore(S, server, "alice")
+    assert not incus.ran("incus delete") and backup.create(S, server) == 1
+
+
 def new_server(incus, tmp_path):
     """This server, wiped as a new one is after install.sh, init and backup init: its own config.toml, key to the
     backups and passphrase, no instances."""
@@ -821,6 +870,43 @@ def test_a_restore_of_everything_cut_short_goes_on_where_it_stopped(old_server, 
     backup.restore_all(S, Registry.load())
     assert not incus.ran("--storage thinny-alice") and incus.ran("--storage thinny-bob")
     assert Registry.load().get("bob").state == "active" and not backup.RESTORE.exists()
+
+
+@pytest.mark.parametrize("problem", ["unrelated", "swapped", "missing", "archive", "registry", "source"])
+def test_restore_all_checks_its_progress_before_apply_or_start(old_server, nas, incus, tmp_path, problem):
+    archive = f"{old_server}.instance.bob"
+    nas.archives[archive]["data"] = b"cut off"
+    with pytest.raises(CommandError, match="incus import"):
+        backup.restore_all(S, new_server(incus, tmp_path))
+    nas.archives[archive]["data"] = json.dumps(incus_container("bob")).encode()
+    if problem == "unrelated":
+        incus.containers["bob"] = incus_container("someone") | {"state": "STOPPED"}
+    if problem == "swapped":
+        incus.containers["alice"]["config"].pop("user.thinny.restore")
+    if problem == "missing":
+        del incus.containers["alice"]
+    if problem == "archive":
+        del nas.archives[archive]
+    if problem == "registry":
+        (tmp_path / "state/instances.json").unlink()
+    incus.calls.clear()
+    with pytest.raises(CommandError):
+        backup.restore_all(S, Registry.load(), "other" if problem == "source" else None)
+    assert len(nas.applied) == 1 and backup.RESTORE.exists()
+    assert not incus.ran("incus start") and not incus.ran("incus delete")
+
+
+def test_pending_with_and_without_an_archive_and_disabled_are_not_started(server, nas, incus, tmp_path):
+    server.get("alice").state = server.get("bob").state = "pending"
+    del incus.containers["bob"]
+    server.save()
+    assert backup.create(S, server) == 0
+    backup.restore_all(S, new_server(incus, tmp_path))
+    assert set(incus.containers) == {"alice", "carol"}
+    assert all(c["state"] == "STOPPED" and c["config"]["boot.autostart"] == "false"
+               for c in incus.containers.values())
+    backup.instances.add(S, Registry.load(), "alice", "local")
+    assert "boot.autostart" not in incus.containers["alice"]["config"]
 
 
 def incus_container(name):

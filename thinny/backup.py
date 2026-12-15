@@ -29,7 +29,7 @@ import tempfile
 from pathlib import Path
 
 from . import apply, export, host, instances, render, settings, trace, update
-from .registry import Instance, Registry
+from .registry import NAME_RE, Instance, Registry
 from .settings import Settings, secret
 from .system import STATE_DIR, CommandError, log, printable, run, step, write_file
 
@@ -355,6 +355,14 @@ def restore(s: Settings, reg: Registry, name: str, source: str | None = None) ->
     marker = unfinished(name)
     inst = reg.get(name)
     if marker:
+        if source and marker["archive"] not in (source, f"{source}.instance.{name}"):
+            if source != marker.get("fallback") or marker["step"] != "replace" or marker["verified"]:
+                raise CommandError(f"{name}: an unfinished restore from {marker['archive']}; cannot switch to {source}")
+            info = json.loads(borg(s, "info", "--json", f"::{source}", timeout=600).stdout)["archives"][0]
+            details = json.loads(info["comment"])
+            check_room(name, info["stats"]["original_size"], "restore")
+            marker.update(archive=source, built_ins=details["built_ins"], disk_gb=details["disk_gb"])
+            checkpoint(marker)
         log(f"{name}: going on with its restore from {marker['archive']}")
     else:
         if inst.state != "active":
@@ -366,27 +374,38 @@ def restore(s: Settings, reg: Registry, name: str, source: str | None = None) ->
         details = json.loads(info["comment"])
         check_release(details["release"])
         check_room(name, info["stats"]["original_size"], "restore")
-        marker = {"name": name, "archive": source_name, "built_ins": details["built_ins"],
+        original = container_config(name, instances.pool_of(name)).get("volatile.uuid")
+        if not original:
+            raise CommandError(f"{name}: cannot identify its container")
+        marker = {"name": name, "archive": source_name, "built_ins": details["built_ins"], "original": original,
                   "disk_gb": details["disk_gb"], "step": "stop", "verified": {}}
-        write_file(RESTORE, json.dumps(marker) + "\n", 0o600)
+        checkpoint(marker)
     if marker["step"] == "stop":
+        check_original(marker)
         instances.stop(name)
         now = dt.datetime.now().replace(microsecond=0)
         fallback = f"before-restore.{name}.{now.isoformat()}"
         archive(s, inst, fallback, now.astimezone(dt.UTC).replace(tzinfo=None).isoformat(),
                 instances.pool_sizes()[instances.pool_of(name)])
-        marker |= {"fallback": fallback, "step": "replace"}
-        write_file(RESTORE, json.dumps(marker) + "\n", 0o600)
+        marker |= {"fallback": fallback, "step": "delete"}
+        checkpoint(marker)
+    if marker["step"] == "delete":
+        if instances.container_state(name) is not None:
+            check_original(marker)
+            run(["incus", "delete", name])   # only the stopped original; its pool stays, for the backup's
+        marker["step"] = "replace"
+        checkpoint(marker)
     if marker["step"] == "replace":
-        if name not in marker["verified"] and instances.container_state(name) is not None:
-            run(["incus", "delete", "--force", name])   # its pool stays, for the backup's
+        if not marker["verified"] and instances.container_state(name) is not None:
+            raise CommandError(f"{name}: an unexpected container is in the way of the restore")
         if instances.pool_sizes()[instances.pool_of(name)] < marker["disk_gb"] * 2**30:   # a purged name's new disk
             instances.set_limits(name, None, None, marker["disk_gb"])
         import_container(s, marker, marker["archive"], name)
         inst.state, inst.moved, inst.built_ins = "pending", True, marker["built_ins"]
         reg.save()
         marker["step"] = "finish"
-        write_file(RESTORE, json.dumps(marker) + "\n", 0o600)
+        checkpoint(marker)
+    check_import(name, marker["verified"][name], instances.pool_of(name))
     if inst.state != "active":   # else instance add finished it
         instances.add(s, reg, name, inst.access, inst.url if inst.access == "url" else "")
     RESTORE.unlink()
@@ -394,9 +413,37 @@ def restore(s: Settings, reg: Registry, name: str, source: str | None = None) ->
           f"{marker['fallback']}: thinny backup restore {name} --from {marker['fallback']}")
 
 
+def check_original(marker: dict) -> None:
+    name = marker["name"]
+    if container_config(name, instances.pool_of(name)).get("volatile.uuid") != marker["original"]:
+        raise CommandError(f"{name}: no longer the original container; check Incus and {RESTORE}")
+
+
+def restore_marker() -> dict | None:
+    """Older restores have no proof of which container can be deleted or started. Don't guess."""
+    try:
+        marker = json.loads(RESTORE.read_text())
+        name, phase, verified = marker["name"], marker["step"], marker["verified"]
+        stages = list(verified.values()) + ([marker["stage"]] if "stage" in marker else [])
+        if not all(re.fullmatch(r"thinny-restore-[0-9a-f]{32}", value) for value in stages):
+            raise ValueError
+        if name is None:
+            if phase in ("files", "instances") and marker["run"] and isinstance(marker["members"], dict):
+                return marker
+        elif NAME_RE.fullmatch(name) and phase in ("stop", "delete", "replace", "finish") and marker["original"] \
+                and marker["archive"] and marker["disk_gb"] and "built_ins" in marker \
+                and (phase == "stop" or marker["fallback"]) and (phase != "finish" or name in verified):
+            return marker
+    except FileNotFoundError:
+        return None
+    except (ValueError, KeyError, TypeError, AttributeError):
+        pass
+    raise CommandError(f"unknown restore state in {RESTORE}: check it and Incus manually; do not start or delete containers")
+
+
 def unfinished(name: str | None) -> dict | None:
     """The unfinished restore of `name` (None: of everything) to go on with, or none; refuses another one's."""
-    marker = json.loads(RESTORE.read_text()) if RESTORE.exists() else None
+    marker = restore_marker()
     if marker and marker["name"] != name:
         raise CommandError(f"the restore of {marker['name'] or 'everything'} is unfinished: run thinny backup restore "
                            f"{marker['name'] or '--all'} again")
@@ -440,9 +487,15 @@ def checkpoint(marker: dict) -> None:
         os.close(fd)
 
 
-def check_import(name: str, stage: str, pool: str) -> None:
+def container_config(name: str, pool: str) -> dict:
     data = json.loads(run(["incus", "query", f"/1.0/instances/{name}"]).stdout)
-    if data["config"].get("user.thinny.restore") != stage or data["devices"].get("root", {}).get("pool") != pool:
+    if data["devices"].get("root", {}).get("pool") != pool:
+        raise CommandError(f"{name}: not in its expected pool {pool}")
+    return data["config"]
+
+
+def check_import(name: str, stage: str, pool: str) -> None:
+    if container_config(name, pool).get("user.thinny.restore") != stage:
         raise CommandError(f"{name}: not the container from this restore; check Incus and {RESTORE}")
 
 
@@ -500,6 +553,8 @@ def restore_all(s: Settings, reg: Registry, source: str | None = None) -> None:
     on."""
     target(s)
     marker = unfinished(None)
+    if marker and source and source != marker["run"]:
+        raise CommandError(f"an unfinished restore from {marker['run']}; cannot switch to {source}")
     fresh = marker is None
     if fresh:
         if reg.instances:
@@ -513,11 +568,11 @@ def restore_all(s: Settings, reg: Registry, source: str | None = None) -> None:
     if marker["step"] == "files":
         with server_files(s, marker["run"]) as root:
             if fresh:
-                check_run(root, marker["run"], names)   # before anything changes
-                write_file(RESTORE, json.dumps(marker) + "\n", 0o600)
+                marker["members"] = check_run(root, marker["run"], names)   # before anything changes
+                checkpoint(marker)
             restore_files(root)
         marker["step"] = "instances"
-        write_file(RESTORE, json.dumps(marker) + "\n", 0o600)
+        checkpoint(marker)
     run_name = marker["run"]
     s, reg = settings.load(settings.CONFIG_TOML), Registry.load()   # the old server's
     fix = "in the restored config.toml): correct it with thinny config edit, then run thinny backup restore --all again"
@@ -527,18 +582,32 @@ def restore_all(s: Settings, reg: Registry, source: str | None = None) -> None:
     if any(inst.access == "lan" for inst in reg.current()) and \
             not run(["ip", "-o", "addr", "show", "to", s.lan_address], check=False, timeout=10).stdout.strip():
         raise CommandError(f"this server does not have the address {s.lan_address} (access.lan_address {fix}")
-    apply.apply(s)   # firewall, profile and units as the restored config.toml says, before any container starts
+    members = marker["members"]
+    if set(members) != {i.name for i in reg.instances.values() if i.state != "removed"}:
+        raise CommandError(f"the registry no longer matches {RESTORE}; check both manually")
     names = archives(s)
+    for name, backed_up in members.items():   # apply itself works on existing containers
+        if stage := marker["verified"].get(name):
+            if instances.container_state(name) is None and instances.container_state(stage) is None:
+                raise CommandError(f"{name}: the verified container is missing; check Incus and {RESTORE}")
+            import_container(s, marker, f"{run_name}.instance.{name}", name)
+        elif instances.container_state(name) is not None or reg.get(name).state == "active":
+            raise CommandError(f"{name}: no verified import; check Incus and {RESTORE}")
+        elif backed_up and f"{run_name}.instance.{name}" not in names:
+            raise CommandError(f"{run_name} now lacks {name}'s backup")
+    apply.apply(s)   # firewall, profile and units as the restored config.toml says, before any container starts
     for inst in sorted(reg.instances.values(), key=lambda inst: inst.port):
+        if not members.get(inst.name):
+            continue
         source_name = f"{run_name}.instance.{inst.name}"
-        if source_name in names and instances.container_state(inst.name) is None:
+        if inst.name not in marker["verified"]:
             info = json.loads(borg(s, "info", "--json", f"::{source_name}", timeout=600).stdout)["archives"][0]
             host.write_policy(s, inst.name)   # Incus refuses the container while its policy's folder is missing
             if instances.pool_of(inst.name) not in instances.pool_sizes():
                 instances.create_pool(inst.name, json.loads(info["comment"])["disk_gb"])
             check_room(inst.name, info["stats"]["original_size"], "restore")
             import_container(s, marker, source_name, inst.name)
-        if inst.moved and inst.state == "pending" and instances.container_state(inst.name) is not None:
+        if inst.moved and inst.state == "pending":
             instances.add(s, reg, inst.name, inst.access, inst.url if inst.access == "url" else "")
     with server_files(s, run_name) as root:
         restore_ca(s, reg, root)
@@ -547,14 +616,18 @@ def restore_all(s: Settings, reg: Registry, source: str | None = None) -> None:
           "~/.ssh/authorized_keys.")
 
 
-def check_run(root: Path, run_name: str, names: list[str]) -> None:
+def check_run(root: Path, run_name: str, names: list[str]) -> dict[str, bool]:
     """Refuse a run that lacks an active or disabled instance's backup, or whose instances' names this server uses
     for its own containers, pools or accounts."""
+    members = {}
     for inst in Registry.load(root / str(STATE_DIR / "instances.json").lstrip("/")).instances.values():
-        if inst.state in ("active", "disabled") and f"{run_name}.instance.{inst.name}" not in names:
+        backed_up = f"{run_name}.instance.{inst.name}" in names
+        if inst.state in ("active", "disabled") and not backed_up:
             raise CommandError(f"{run_name} lacks {inst.name}'s backup: restore --all --from another run")
         if inst.state != "removed":
             instances.check_free_name(inst.name)
+            members[inst.name] = backed_up
+    return members
 
 
 @contextlib.contextmanager

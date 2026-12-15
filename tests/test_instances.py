@@ -134,6 +134,8 @@ class Incus:
             del self.pools[cmd[3]]
         elif cmd[:3] == ["incus", "config", "get"] and cmd[4:] == ["limits.memory", "--expanded"]:
             return self.containers[cmd[3]].get("config", {}).get("limits.memory", "4096MiB"), 0
+        elif cmd[:3] == ["incus", "config", "get"] and cmd[4:] == ["boot.autostart"]:
+            return self.containers[cmd[3]].get("config", {}).get(cmd[4], ""), 0
         elif cmd[:3] == ["incus", "config", "set"]:
             self.containers[cmd[3]].setdefault("config", {}).update(p.split("=", 1) for p in cmd[4:])
             for setting in cmd[4:]:
