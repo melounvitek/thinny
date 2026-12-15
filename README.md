@@ -863,7 +863,8 @@ thinny backup restore alice --from 2026-11-18T03:00:12   # a run from thinny bac
   renewed since may need `thinny instance login alice` again.
 - It refuses a backup from a newer Hermes release than the server's, and runs only when no update is
   unfinished. If it stops halfway, run it again: it goes on where it stopped. Until then, every backup
-  fails, and the nightly update waits.
+  fails, and the nightly update waits. If the import keeps failing, before it is verified you can also
+  pass `--from before-restore.alice.<time>` with **this restore's** fallback (see `thinny backup list`).
 
 ### Rebuild on a new server
 
@@ -884,6 +885,21 @@ thinny backup restore alice --from 2026-11-18T03:00:12   # a run from thinny bac
   delete the old server's line in `~/.ssh/authorized_keys` (ending in `thinny-backup@<old hostname>`).
 - Not in the backups: the dashboard's history and your tunnel's settings. Mailboxes and Telegram bots
   live outside the server and work on.
+
+### Interrupted restores
+
+- For either restore, `thinny doctor` and `thinny status` tell you which command to repeat. Don't
+  run `incus start`, remove `/var/lib/thinny/restore.json` or change the containers by hand. Instance
+  changes wait for the restore. `thinny config edit` can still save corrections without applying them.
+- Each import gets a temporary Incus project with autostart off. Only after Borg **and** Incus succeed
+  and the stopped container moves back to the default project does thinny record it as verified and
+  give it its normal name. This checks command success and identity, not the contents of the backup.
+  A retry discards an unfinished attempt and keeps verified imports. If Incus is still working, wait
+  for the operation to finish first (`incus operation list --all-projects`).
+- This assumes thinny's own profiles and containers. Don't set `boot.autostart=true` on a container:
+  backups would carry that override into the temporary project. An unknown container or an old or
+  damaged restore record needs manual inspection, not a forced retry. Finish any restore with the
+  previous version before upgrading; its imports aren't protected by the temporary project.
 
 ### Limits
 

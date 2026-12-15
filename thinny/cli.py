@@ -265,6 +265,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if command == "uninstall":
             with lock(update.SELF_UPDATE_LOCK), lock():
+                backup.unfinished()
                 uninstall.run()
             return 0
         if command == "config edit":
@@ -274,8 +275,14 @@ def main(argv: list[str] | None = None) -> int:
                     raise CommandError("'none' means no group; choose another name")
             with lock():  # before editing: a running update says so now, not after the edit
                 if edit_config(a.group, a.instance, a.secrets) and not a.secrets:
-                    apply.apply(load())
+                    if backup.RESTORE.exists():
+                        print("Saved without applying during a restore. After the restore, run thinny config apply.")
+                    else:
+                        apply.apply(load())
             return 0
+        if command in ("doctor", "status", "update", "instance telegram"):
+            # Before suggesting incus start, updating thinny itself or waiting for a new bot.
+            backup.unfinished()
         s = load()
         if command == "doctor":
             return checks.run(s, Registry.load())
@@ -306,6 +313,8 @@ def main(argv: list[str] | None = None) -> int:
             if new:
                 os.execv(host.THINNY, [host.THINNY, *argv])   # on with the new code
         with lock():
+            if command not in ("backup", "backup restore"):   # both check the marker themselves
+                backup.unfinished()
             reg = Registry.load()
             if command == "setup":
                 apply.setup(s)

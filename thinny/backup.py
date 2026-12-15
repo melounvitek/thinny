@@ -217,9 +217,7 @@ def create(s: Settings, reg: Registry, scheduled: bool = False) -> int:
     timestamp = started.astimezone(dt.UTC).replace(tzinfo=None).isoformat()   # borg takes UTC: buckets per run
     log(f"=== thinny backup {run_name}")
     try:
-        if RESTORE.exists():   # a container may be missing, or the one from before the restore
-            name = json.loads(RESTORE.read_text())["name"]
-            raise CommandError(f"a restore is unfinished: run thinny backup restore {name or '--all'} again")
+        unfinished()   # a container may be missing, or the one from before the restore
         states, sizes = instances.container_states(), instances.pool_sizes()
         if missing := [inst.name for inst in reg.instances.values()
                        if inst.state in ("active", "disabled") and inst.name not in states]:
@@ -441,8 +439,8 @@ def restore_marker() -> dict | None:
     raise CommandError(f"unknown restore state in {RESTORE}: check it and Incus manually; do not start or delete containers")
 
 
-def unfinished(name: str | None) -> dict | None:
-    """The unfinished restore of `name` (None: of everything) to go on with, or none; refuses another one's."""
+def unfinished(name: str | None = "") -> dict | None:
+    """Refuse any unfinished restore except the one we're resuming (None: everything, empty: not resuming)."""
     marker = restore_marker()
     if marker and marker["name"] != name:
         raise CommandError(f"the restore of {marker['name'] or 'everything'} is unfinished: run thinny backup restore "

@@ -35,6 +35,26 @@ def server(tmp_path, monkeypatch):
     return site, calls
 
 
+def test_an_interrupted_restore_takes_precedence_over_changes_and_doctor_fixes(server, tmp_path, monkeypatch, capsys):
+    site, calls = server
+    monkeypatch.setattr(cli.backup, "RESTORE", tmp_path / "restore.json")
+    cli.backup.RESTORE.write_text('{"name":null,"run":"today","step":"instances","members":{"alice":true},'
+                                  '"verified":{}}')
+    monkeypatch.setattr(cli.checks, "run", lambda *a: pytest.fail("would recommend incus start"))
+    monkeypatch.setattr(cli.checks, "status", lambda *a: pytest.fail("would recommend incus start"))
+    monkeypatch.setattr(instances, "add", lambda *a, **kw: pytest.fail("would start a pending instance"))
+    for cmd in ("update --all", "config apply", "instance add alice --access local --frontend webapp", "doctor", "status"):
+        assert cli.main(cmd.split()) == 1
+        assert "thinny backup restore --all" in capsys.readouterr().err
+    editor(monkeypatch, VALID.replace("m1", "m2"))
+    assert cli.main(["config", "edit"]) == 0
+    assert "m2" in site.read_text() and not calls   # allow corrections, defer apply to the restore
+    monkeypatch.setattr(cli.backup, "restore_all", lambda *a: calls.append("resume"))
+    assert cli.main(["backup", "restore", "--all"]) == 0 and calls == ["resume"]
+    cli.backup.RESTORE.write_text("{}")
+    assert cli.main(["doctor"]) == 1 and "restore.json" in capsys.readouterr().err
+
+
 def editor(monkeypatch, *texts, code=0):
     """$VISUAL saves `texts` in turn; returns the commands it was started with."""
     texts, started = list(texts), []
