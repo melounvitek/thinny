@@ -169,8 +169,12 @@ class Machine:
                         if not any(path == e or path.startswith(e + "/") for e in excluded):
                             files[path.lstrip("/")] = Path(path).read_bytes()
             self.archives[args[at][2:]] = {"time": option("--timestamp"), "comment": "", "files": files}
+        elif command == "rename":
+            assert args[-1] not in self.archives
+            self.archives[args[-1]] = self.archives.pop(args[-2][2:])
         elif command == "list":
-            return json.dumps({"archives": [{"name": name} for name in self.archives]}), "", 0
+            return json.dumps({"archives": [{"name": n} for n in self.archives
+                                            if '.checkpoint' not in n or '--consider-checkpoints' in args]}), "", 0
         elif command == "extract":   # ::NAME, its files under cwd
             for path, data in self.archives[args[-1][2:]]["files"].items():
                 (Path(cwd) / path).parent.mkdir(parents=True, exist_ok=True)
@@ -179,6 +183,8 @@ class Machine:
             found = self.archives[args[-1][2:]]
             return json.dumps({"archives": [{"comment": found["comment"],
                                              "stats": {"original_size": len(found["data"])}}]}), "", 0
+        elif command == "delete" and args[-1].startswith('::'):
+            del self.archives[args[-1][2:]]
         elif command == "delete":
             for name in fnmatch.filter(list(self.archives), option("--glob-archives")):
                 del self.archives[name]
@@ -531,7 +537,36 @@ def test_a_failed_backup_keeps_no_part_of_it_and_holds_the_nightly_update(server
         in render.UPDATE_SERVICE
 
 
+def test_a_server_warning_and_lost_connection_cannot_publish_a_run(server, nas):
+    original = nas.answer
+
+    def disconnect(cmd, env, cwd=None):
+        result = original(cmd, env, cwd)
+        if cmd[:2] == ['borg', 'create'] and '--content-from-command' not in cmd:
+            nas.down = True
+            return '', 'warning', 1
+        return result
+    nas.answer = disconnect
+    assert backup.create(S, server, scheduled=True) == 1
+    assert not backup.runs(list(nas.archives))[0]
+    with pytest.raises(CommandError):
+        backup.pick(list(nas.archives), 'alice', '2026-11-19T03:00:00')
+    nas.down = False
+    nas.answer = original
+    assert backup.create(S, server) == 0
+    assert not any('2026-11-19T03:00:00' in n for n in nas.archives)
+
+
+def test_a_clock_collision_does_not_replace_or_delete_a_good_run(server, nas):
+    assert backup.create(S, server) == 0
+    first = nas.archives.copy()
+    Clock.days = 0
+    assert backup.create(S, server) == 1
+    assert nas.archives == first
+
+
 def test_a_run_cut_short_is_deleted_by_the_next_and_old_backups_go(server, nas):
+    nas.archives['2026-11-01T03:00:00.instance.alice.checkpoint.1'] = {}
     nas.archives["2026-11-01T03:00:00.instance.alice"] = {"data": b"{}"}   # its server's archive never came
     nas.archives["before-restore.alice.2026-11-02T10:00:00"] = {"data": b"{}"}
     assert backup.create(S, server) == 0

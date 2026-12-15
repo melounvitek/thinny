@@ -234,6 +234,8 @@ def create(s: Settings, reg: Registry, scheduled: bool = False) -> int:
             raise CommandError(f"no container for {', '.join(missing)} (see thinny doctor)")
         # Also disabled ones, which keep their data, and pending ones with a container.
         containers = sorted((inst for inst in reg.instances.values() if inst.name in states), key=lambda i: i.port)
+        if any(a.startswith(f"{run_name}.") for a in archives(s)):
+            raise CommandError(f"backup {run_name} already exists; check the clock")
         try:
             for inst in containers:
                 archive(s, inst, f"{run_name}.instance.{inst.name}", timestamp, sizes[instances.pool_of(inst.name)])
@@ -241,8 +243,10 @@ def create(s: Settings, reg: Registry, scheduled: bool = False) -> int:
             # Not the new server's own key there, nor exports, which are their users'.
             excluded = [KEY, f"{KEY}.pub", KNOWN_HOSTS, export.EXPORTS]
             borg(s, "create", "--timestamp", timestamp, *[f"--exclude=pp:{path}" for path in excluded],
-                 f"::{run_name}.server", str(settings.CONFIG_TOML.parent), str(STATE_DIR),
+                 f"::pending.{run_name}.server", str(settings.CONFIG_TOML.parent), str(STATE_DIR),
                  *([str(ca)] if ca.exists() else []), timeout=3600)
+            # Even a warning can leave an archive, and a disconnected client cannot delete it.
+            borg(s, "rename", f"::pending.{run_name}.server", f"{run_name}.server", timeout=600)
         except BaseException:
             borg(s, "delete", "--glob-archives", f"{run_name}.*", check=False, timeout=3600)
             raise
@@ -319,7 +323,7 @@ def archive(s: Settings, inst: Instance, name: str, timestamp: str, disk: int) -
                    host.release() or ("", ""))
     details = {"release": [tag, commit], "built_ins": inst.built_ins, "disk_gb": disk // 2**30}
     with step(f"{inst.name}: backup"):
-        if s.backup_incremental and not name.startswith("before-restore."):
+        if s.backup_incremental and not name.startswith("pending.before-restore."):
             try:
                 return archive_files(s, inst.name, name, timestamp, folder, details)
             except backup_files.Native as reason:
@@ -367,7 +371,15 @@ def tidy(s: Settings) -> None:
     """Delete what failed runs left, then old backups: KEEP of each instance's and the server's, and the state
     before a restore for 30 days. Their space comes free at the backup machine's monthly cleanup (at once where
     nothing restricts thinny's key)."""
-    complete, members = runs(archives(s))
+    listed = json.loads(borg(s, "list", "--consider-checkpoints", "--json", timeout=600).stdout)
+    names = []
+    for item in listed["archives"]:
+        name = item["name"]
+        if name.startswith("pending.") or re.fullmatch(r"[^.]+\.(?:instance\.[^.]+|server)\.checkpoint(?:\.\d+)?", name):
+            borg(s, "delete", f"::{name}", timeout=3600)
+        else:
+            names.append(name)
+    complete, members = runs(names)
     for unfinished in sorted(set(members) - set(complete)):
         borg(s, "delete", "--glob-archives", f"{unfinished}.instance.*", timeout=3600)
     # The server's first: cut short after them, what is left of a run is incomplete, and the next run deletes it.
@@ -469,8 +481,9 @@ def restore(s: Settings, reg: Registry, name: str, source: str | None = None) ->
         instances.stop(name)
         now = dt.datetime.now().replace(microsecond=0)
         fallback = f"before-restore.{name}.{now.isoformat()}"
-        archive(s, inst, fallback, now.astimezone(dt.UTC).replace(tzinfo=None).isoformat(),
+        archive(s, inst, f"pending.{fallback}", now.astimezone(dt.UTC).replace(tzinfo=None).isoformat(),
                 instances.pool_sizes()[instances.pool_of(name)])
+        borg(s, "rename", f"::pending.{fallback}", fallback, timeout=600)
         # An archive can carry the original UUID. Mark only the original, after taking its backup.
         run(["incus", "config", "set", name, f"user.thinny.restore={fallback}"])
         marker |= {"fallback": fallback, "step": "delete"}
@@ -555,9 +568,10 @@ def pick(names: list[str], name: str, source: str | None) -> str:
         if not found:
             raise CommandError(f"no backup of {name} (see thinny backup list)")
         return f"{found[-1]}.instance.{name}"
-    for candidate in (f"{source}.instance.{name}", source if source.startswith(f"before-restore.{name}.") else ""):
-        if candidate in names:
-            return candidate
+    if f"{source}.server" in names and f"{source}.instance.{name}" in names:
+        return f"{source}.instance.{name}"
+    if source.startswith(f"before-restore.{name}.") and source in names:
+        return source
     raise CommandError(f"no backup {source} of {name} (see thinny backup list)")
 
 
