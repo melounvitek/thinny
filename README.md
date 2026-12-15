@@ -145,12 +145,9 @@ with a line in `/var/log/thinny.log` and the journal. That can take about a minu
 thinny's table only: Incus's and Tailscale's tables stay gone, so the steps above still apply.
 
 **Unattended upgrades, with automatic reboots.** The containers share the server's kernel, so a
-fixed kernel protects them only once the server reboots into it. Schedule the reboot well after
-thinny's whole nightly run at `hermes.update_time` (03:00): the [backup](#backups), when on, takes a
-few minutes per instance, and then the Hermes update can take an hour with many instances.
-`thinny status` and `thinny doctor` show when each comes, and `thinny doctor` warns when upgrades or
-automatic reboots are off, when reboots come before the nightly run or the last one went on past
-their time, and while a reboot is pending:
+fixed kernel protects them only once the server reboots into it. Let unattended-upgrades reboot
+**only when needed**, at a fixed time **before** `hermes.update_time` (03:00 by default). That way
+the reboot won't cut the [backup](#backups) or the subsequent Hermes update short as they grow:
 
 ```sh
 apt install unattended-upgrades
@@ -160,8 +157,36 @@ dpkg-reconfigure -plow unattended-upgrades
 ```
 # /etc/apt/apt.conf.d/52unattended-upgrades-local
 Unattended-Upgrade::Automatic-Reboot "true";
-Unattended-Upgrade::Automatic-Reboot-Time "05:00";
+Unattended-Upgrade::Automatic-Reboot-Time "01:45";
 ```
+
+- **Fixed time (recommended):** if upgrades finish too late, the reboot normally waits until the
+  next night. Leave at least 15 minutes, preferably 30 or more, for shutdown and startup. Allow for
+  clock changes too: on Debian 13 a reboot set for 03:00 can come at 04:00 when clocks go forward.
+- **Immediately after upgrades:** set `Automatic-Reboot-Time` to `"now"` (the default if unset).
+  This gets the new kernel running sooner, but a slow upgrade can reboot during thinny's run, and
+  apt catching up after downtime can reboot during the day.
+
+Both options are automatic. If `Automatic-Reboot-WithUsers` is off, a logged-in user can prevent
+an automatic reboot. For upgrades and a reboot the same night, schedule the OS upgrades early enough.
+For example, with `systemctl edit apt-daily-upgrade.timer` (the empty `OnCalendar=` clears the old schedule):
+
+```ini
+[Timer]
+OnCalendar=
+OnCalendar=*-*-* 00:15:00
+RandomizedDelaySec=30m
+```
+
+`thinny status` and `thinny doctor` show both schedules. Check `shutdown --show` too: changing the
+settings doesn't move a reboot already scheduled. `thinny doctor` warns if upgrades or automatic
+reboots are off, a reboot is pending, or a fixed reboot time falls within the last run or less than
+15 minutes before the configured start.
+
+The timers are independent: thinny doesn't wait for late upgrades. If the server is down at
+`hermes.update_time`, thinny waits until the next night rather than catching up during the day.
+To run it sooner at a quiet time, use `systemctl start thinny-update.service`: with backups on,
+the update still runs only if the backup succeeds.
 
 ## Install
 
@@ -881,7 +906,7 @@ Both show when thinny's nightly run, the OS upgrades and their automatic reboots
 apt have them, also after changes by hand:
 
 ```
-OK   nightly: backup and update at 03:00 (next 2026-11-22 03:00); OS upgrades at 06:00 (+ up to 1h), reboots when needed at 05:00
+OK   nightly: backup and update at 03:00 (next 2026-11-22 03:00); OS upgrades at 00:15 (+ up to 30min), reboots when needed at 01:45
 ```
 
 Both exit with status 1 when a check fails (not on warnings), so monitoring can use them. Both only
