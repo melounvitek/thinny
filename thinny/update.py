@@ -1,11 +1,13 @@
 """thinny update: thinny itself from its clone. With --all (nightly with --scheduled), then every instance's
-Hermes, one container at a time, to exactly the same release, then the same for WebUI."""
+Hermes to exactly the same release, then the same for WebUI."""
 
 from __future__ import annotations
 
 import datetime as dt
 import json
 import os
+import threading
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 from . import host, instances, render, system
@@ -23,6 +25,7 @@ UNFINISHED = STATE_DIR / "update-unfinished"
 # "<tag> <commit>" while a WebUI update runs: a later run finishes it, not one to an older release that is due.
 UNFINISHED_WEBUI = STATE_DIR / "update-unfinished-webui"
 REBOOT_REQUIRED = Path("/run/reboot-required")
+MEMINFO = Path("/proc/meminfo")
 # Hermes's own pruning keeps every kind of session 90 days; scheduled jobs pile up gigabytes by then.
 CRON_SESSION_DAYS = 30
 
@@ -59,7 +62,7 @@ def run(s: Settings, reg: Registry, *, dry_run: bool = False, manual: bool = Fal
             if result == "due":
                 commit = host.commit_of(tag)
                 write_file(UNFINISHED, f"{tag} {commit}\n", 0o600)
-                rollout(s, reg, tag, commit)
+                rollout(s, reg, tag, commit, parallel=s.parallel_updates and not manual)
                 result, detail = "ok", f"updated to {tag}"
             elif result in ("up-to-date", "waiting") and \
                     any(inst.built_ins != render.BUILT_INS for inst in reg.current() if inst.state == "active"):
@@ -68,7 +71,7 @@ def run(s: Settings, reg: Registry, *, dry_run: bool = False, manual: bool = Fal
                 else:  # at the release all instances run
                     tag, commit = host.release()
                     write_file(UNFINISHED, f"{tag} {commit}\n", 0o600)
-                    rollout(s, reg, tag, commit)
+                    rollout(s, reg, tag, commit, parallel=s.parallel_updates and not manual)
                     result, detail = "ok", f"new built-ins at {tag}"
         webui_result, webui_detail = update_webui(s, reg, dry_run=dry_run, manual=manual, now=now)
         if webui_result:
@@ -165,12 +168,106 @@ def checkpoint(tag: str, commit: str, names: list[str]) -> None:
     write_file(UNFINISHED, " ".join([tag, commit, "@pool", *names]) + "\n", 0o600)
 
 
-def rollout(s: Settings, reg: Registry, tag: str, commit: str, current: list[str] | None = None) -> None:
+def room_for_pair(s: Settings, running: str, candidate: str) -> bool:
+    """Budget both live limits including overrides and possible boosts, with 2 GiB left for the host."""
+    try:
+        needed = 2 * 2**30
+        for name in (running, candidate):
+            group = instances.CGROUPS / f"lxc.payload.{name}"
+            limit = max(int((group / "memory.max").read_text()), s.container_update_memory_mb * 2**20)
+            needed += max(0, limit - int((group / "memory.current").read_text()))
+        for line in MEMINFO.read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024 >= needed
+    except (OSError, ValueError, IndexError):  # also an unlimited container (memory.max is 'max')
+        pass
+    return False
+
+
+def parallel_rollout(s: Settings, reg: Registry, tag: str, commit: str, active: list[Instance]) -> None:
+    """Only the coordinator admits work and checkpoints it. Never queue beyond the free slots."""
+    instances.restart_all(s, [], reg)  # inherited obligations before the canary, never sweep a busy peer
+    stop = threading.Event()
+    failures = []
+    outstanding = []
+    running = {}
+    canary = True
+    serial = any(instances.MEMORY_PENDING.glob("*"))
+
+    def update_one(inst: Instance) -> bool:
+        try:
+            install(s, inst, tag, commit)
+            log(f"restarting {inst.name} (port {inst.port})")
+            refreshed = instances._gateway_up(s, inst)
+            if not refreshed:
+                stop.set()
+            return refreshed
+        except BaseException:
+            stop.set()
+            raise
+
+    todo = (inst for inst in active if inst.built_ins != render.BUILT_INS
+            or instances.installed_commit(inst.name) != commit)
+    with ThreadPoolExecutor(2) as workers:
+        candidate = None
+        while True:
+            while not stop.is_set() and len(running) < (1 if canary or serial else 2):
+                candidate = candidate or next(todo, None)
+                if candidate is None or stop.is_set():
+                    break
+                if running and not room_for_pair(s, outstanding[0], candidate.name):
+                    log("not enough memory confirmed for two updates; continuing one at a time")
+                    serial = True
+                    break
+                if stop.is_set():
+                    break
+                outstanding.append(candidate.name)
+                checkpoint(tag, commit, outstanding)
+                running[workers.submit(update_one, candidate)] = candidate
+                candidate = None
+            if not running:
+                break
+            done, _ = wait(running, return_when=FIRST_COMPLETED)
+            for future in done:
+                inst = running.pop(future)
+                try:
+                    refreshed = future.result()
+                except Exception as e:
+                    failures.append(f"{inst.name}: {e}")
+                    log(f"{inst.name}: update failed: {e}")
+                    continue
+                inst.built_ins = render.BUILT_INS
+                reg.save()
+                outstanding.remove(inst.name)
+                checkpoint(tag, commit, outstanding)
+                log(f"  ok {inst.name}")
+                if not refreshed:
+                    failures.append(f"{inst.name}: prompt refresh failed")
+                if (instances.MEMORY_PENDING / inst.name).exists():
+                    serial = True
+                canary = False
+    if failures:
+        raise CommandError("; ".join(failures))
+
+
+def rollout(s: Settings, reg: Registry, tag: str, commit: str, current: list[str] | None = None,
+            *, parallel: bool = False) -> None:
     """Repair interrupted installations first, even if the checkout already moved. Only publish the
     release once every active instance is healthy and all owed restarts have finished."""
     active = {i.name: i for i in reg.current() if i.state == "active"}
-    pool = current and current[0] == "@pool"
-    repairs = [name for name in current or [] if name in active]
+    if parallel:
+        parallel_rollout(s, reg, tag, commit, list(active.values()))
+    else:
+        serial_rollout(s, reg, tag, commit, active, current or [])
+    instances.restart_all(s, [], reg)
+    host.write_release(tag, commit)
+    UNFINISHED.unlink(missing_ok=True)
+
+
+def serial_rollout(s: Settings, reg: Registry, tag: str, commit: str, active: dict[str, Instance],
+                   current: list[str]) -> None:
+    pool = current[:1] == ["@pool"]
+    repairs = [name for name in current if name in active]
     for name in [*repairs, *(n for n in active if n not in repairs)]:
         inst = active[name]
         if name not in repairs and inst.built_ins == render.BUILT_INS and instances.installed_commit(name) == commit:
@@ -192,9 +289,6 @@ def rollout(s: Settings, reg: Registry, tag: str, commit: str, current: list[str
         if pool:
             repairs.remove(name)
             checkpoint(tag, commit, repairs)
-    instances.restart_all(s, [], reg)
-    host.write_release(tag, commit)
-    UNFINISHED.unlink(missing_ok=True)
 
 
 def update_webui(s: Settings, reg: Registry, *, dry_run: bool, manual: bool, now: bool) -> tuple[str, str]:

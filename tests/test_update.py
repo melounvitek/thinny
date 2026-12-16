@@ -3,6 +3,7 @@ import datetime as dt
 import json
 import re
 import subprocess
+import threading
 
 import pytest
 
@@ -52,6 +53,7 @@ class Server:
         if inst.name in self.broken:
             raise CommandError(f"{inst.name}: gateway not active, Webapp HTTP 000")
         self.calls.append(f"restart {inst.name}")
+        return True
 
     def as_user(self, name, cmd, **kw):
         if cmd[0] == "hermes":
@@ -248,6 +250,135 @@ def test_every_instance_moves_to_the_exact_release_one_at_a_time(server):
                             "packages bob", "account bob", "install bob c2", "restart bob"]
     assert server.release == ("v2", "c2")
     assert not (server.tmp / "update-unfinished").exists()
+
+
+@pytest.fixture
+def fleet(server, monkeypatch):
+    monkeypatch.setattr(update, "MEMINFO", server.tmp / "meminfo")
+    update.MEMINFO.write_text(f"MemAvailable:  {16 * 2**20} kB\n")
+    reg = registry()
+    reg.get("carol").state = "active"
+    reg.instances["dave"] = Instance("dave", 9123, "lan", state="active")
+    for name in reg.instances:
+        server.commits[name] = "c1"
+        group = instances.CGROUPS / f"lxc.payload.{name}"
+        group.mkdir(parents=True)
+        (group / "memory.max").write_text(str(4 * 2**30))
+        (group / "memory.current").write_text(str(2**30))
+    return dataclasses.replace(S, parallel_updates=True), reg
+
+
+def test_a_free_slot_refills_while_the_other_gateway_drains(server, fleet, monkeypatch):
+    s, reg = fleet
+    reg.get("bob").frontend = "webui"
+    canary, draining, refilled = threading.Event(), threading.Event(), threading.Event()
+    coordinator = threading.current_thread()
+    saved = []
+
+    def save(self):
+        assert threading.current_thread() is coordinator
+        saved.append(update.pool_repairs())
+
+    def packages(name, resume):
+        assert name in update.pool_repairs()
+        assert name == "alice" or canary.is_set()
+        assert not instances.RESTART_PENDING.exists()
+        if name == "dave":
+            assert update.pool_repairs() == ["bob", "dave"]
+            assert reg.get("carol").built_ins == render.BUILT_INS
+            refilled.set()
+
+    def restart(s, inst):
+        if inst.name == "alice":
+            assert update.pool_repairs() == ["alice"]
+            canary.set()
+        elif inst.name == "bob" and not draining.is_set():
+            draining.set()
+            assert refilled.wait(5)
+        elif inst.name == "carol":
+            assert draining.wait(5)
+        return server.restart(s, inst)
+
+    monkeypatch.setattr(Registry, "save", save)
+    monkeypatch.setattr(instances, "ensure_packages", packages)
+    monkeypatch.setattr(instances, "_gateway_up", restart)
+    assert update.run(s, reg) == 0
+    assert refilled.is_set() and len(saved) == 4
+    assert server.calls[-2:] == ["webui bob d2", "restart bob"]
+    assert not update.UNFINISHED.exists()
+
+
+@pytest.mark.parametrize("failures", [{"alice"}, {"bob"}, {"bob", "carol"}])
+def test_failure_stops_admissions_but_does_not_cancel_a_peer(server, fleet, monkeypatch, failures):
+    s, reg = fleet
+    pair = threading.Barrier(2, timeout=5)
+    server.stops_after_checkout = failures
+    failed = threading.Event()
+
+    def log(message):
+        system.log(message)
+        if "update failed" in message:
+            failed.set()
+
+    monkeypatch.setattr(update, "log", log)
+
+    def install(s, name, commit, enable):
+        if name in ("bob", "carol"):
+            pair.wait()
+        if name == "carol" and name not in failures:
+            assert failed.wait(5)
+        server.install_hermes(s, name, commit, enable)
+
+    monkeypatch.setattr(instances, "install_hermes", install)
+    assert update.run(s, reg) == 1
+    assert set(update.pool_repairs()) == failures
+    assert all(name in server.status()["detail"] for name in failures)
+    assert server.release == ("v1", "c1") and server.commits["dave"] == "c1"
+    if "alice" in failures:
+        assert server.commits["bob"] == "c1"
+    elif "carol" not in failures:
+        assert "restart carol" in server.calls and reg.get("carol").built_ins == render.BUILT_INS
+
+
+def test_prompt_refresh_failure_keeps_a_healthy_canary_but_stops_admission(server, fleet, monkeypatch):
+    s, reg = fleet
+    monkeypatch.setattr(instances, "_gateway_up", lambda s, inst: False)
+    assert update.run(s, reg) == 1
+    assert update.UNFINISHED.read_text().split() == ["v2", "c2", "@pool"]
+    assert "alice" in server.status()["detail"] and "prompt" in server.status()["detail"]
+    assert server.commits["bob"] == "c1"
+    monkeypatch.setattr(instances, "_gateway_up", server.restart)
+    server.calls.clear()
+    assert update.run(s, reg) == 0
+    assert "packages alice" not in server.calls
+
+
+@pytest.mark.parametrize("reason", ["manual", "resume", "low", "unlimited", "missing", "override", "boost"])
+def test_only_fresh_nights_with_room_for_both_boosts_overlap(server, fleet, monkeypatch, reason):
+    s, reg = fleet
+    if reason == "resume":
+        update.UNFINISHED.write_text("v2 c2 @pool bob\n")
+    if reason == "low":
+        update.MEMINFO.write_text(f"MemAvailable: {12 * 2**20 - 1} kB\n")
+    if reason == "missing":
+        update.MEMINFO.unlink()
+    if reason in ("unlimited", "override"):
+        (instances.CGROUPS / "lxc.payload.carol/memory.max").write_text(
+            "max" if reason == "unlimited" else str(12 * 2**30))
+    if reason == "boost":
+        instances.MEMORY_PENDING.mkdir()
+        (instances.MEMORY_PENDING / "alice").write_text("unresolved")
+    coordinator = threading.current_thread()
+
+    def packages(name, resume):
+        if reason in ("manual", "resume"):
+            assert threading.current_thread() is coordinator
+        assert len(update.pool_repairs()) <= 1
+        server.calls.append(f"packages {name}")
+
+    monkeypatch.setattr(instances, "ensure_packages", packages)
+    assert update.run(s, reg, manual=reason == "manual") == 0
+    assert [c.split()[0] for c in server.calls] == ["packages", "account", "install", "restart"] * 4
 
 
 def test_nothing_to_update_before_the_first_instance(server):
