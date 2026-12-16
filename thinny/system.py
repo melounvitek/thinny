@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from pathlib import Path
 
 STATE_DIR = Path("/var/lib/thinny")
@@ -155,10 +156,36 @@ def run_bytes(cmd: list[str], *, input: bytes | None = None, timeout: float = 60
     return code, bytes(out), bytes(err)
 
 
+# Killing incus exec need not stop its guest command. A pool update must distinguish an ordinary
+# guest failure from losing the client, even for calls that ignore a nonzero exit (e.g. pm gc).
+guest_exit_unknown: ContextVar[threading.Event | None] = ContextVar("guest_exit_unknown", default=None)
+
+
+def confirmed_exec(cmd: list[str], unknown: threading.Event, **kw) -> tuple[int, bytes, bytes]:
+    # Keep env THINNY=<pid> first for the access trace. No command or argument is interpolated.
+    start = cmd.index("--") + 1 + len(INTERNAL)
+    nonce = os.urandom(16).hex()
+    wrapper = ["sh", "-c", '"$@"; printf "\\n%s:%s\\n" "$0" "$?" >&2', nonce]
+    try:
+        code, out, err = run_bytes([*cmd[:start], *wrapper, *cmd[start:]], **kw)
+        err, marker, status = err.rpartition(f"\n{nonce}:".encode())
+        if code or not marker or not status.endswith(b"\n") or not status[:-1].isdigit():
+            raise CommandError(f"{cmd[2]}: incus exec did not confirm the command finished")
+        return int(status), out, err
+    except BaseException:
+        unknown.set()
+        raise
+
+
 def run(cmd: list[str], *, check: bool = True, input: str | None = None, timeout: float = 600,
         env: dict | None = None, cwd: str | Path | None = None) -> subprocess.CompletedProcess:
     """Run a command with captured text output; raise CommandError with its printable tail on failure."""
-    code, out, err = run_bytes(cmd, input=None if input is None else input.encode(), timeout=timeout, env=env, cwd=cwd)
+    data = None if input is None else input.encode()
+    unknown = guest_exit_unknown.get()
+    if unknown is not None and cmd[:2] == ["incus", "exec"]:
+        code, out, err = confirmed_exec(cmd, unknown, input=data, timeout=timeout, env=env, cwd=cwd)
+    else:
+        code, out, err = run_bytes(cmd, input=data, timeout=timeout, env=env, cwd=cwd)
     res = subprocess.CompletedProcess(cmd, code, out.decode(errors="replace"), err.decode(errors="replace"))
     if check and code != 0:
         tail = "\n".join(map(printable, (res.stdout + res.stderr).strip().splitlines()[-15:]))

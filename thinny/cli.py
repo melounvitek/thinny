@@ -301,7 +301,7 @@ def main(argv: list[str] | None = None) -> int:
         # Before the lock: the install.sh of a new thinny runs `thinny setup`.
         if command == "update" and not a.dry_run and (s.auto_update or not a.scheduled):
             # setup may restart a gateway whose new checkout hasn't finished installing.
-            if update.pool_repairs():
+            if update.pool_repairs() or update.POOL_ACTIVE.exists():
                 if not (a.all or a.scheduled):
                     raise CommandError("finish the interrupted update with thinny update --all first")
                 new = False
@@ -314,6 +314,8 @@ def main(argv: list[str] | None = None) -> int:
         with lock():
             reg = Registry.load()
             if command == "setup":
+                if update.POOL_ACTIVE.exists():
+                    raise CommandError(update.POOL_WARNING)
                 apply.setup(s)
             elif command == "config apply":
                 apply.apply(s)

@@ -25,6 +25,7 @@ def server(tmp_path, monkeypatch):
     monkeypatch.setattr(Registry, "load", classmethod(lambda cls, path=None: Registry()))
     monkeypatch.setattr(system, "LOCK_FILE", tmp_path / "lock")
     monkeypatch.setattr(update, "UNFINISHED", tmp_path / "unfinished")
+    monkeypatch.setattr(update, "POOL_ACTIVE", tmp_path / "pool-active")
     monkeypatch.setattr(instances, "uid_of", lambda name: None)
     monkeypatch.setattr(instances, "container_state", lambda name: None)
     monkeypatch.setattr(instances, "pool_sizes", lambda: {})
@@ -43,6 +44,15 @@ def test_pool_repair_precedes_a_self_update_that_would_run_setup(server):
     assert "thinny" not in calls and calls[-1][0] == "update"
     assert cli.main(["update"]) == 1  # thinny only: don't run setup or silently start a rollout
     assert "thinny" not in calls
+
+
+def test_an_uncertain_guest_command_blocks_self_update_and_setup(server):
+    _, calls = server
+    update.POOL_ACTIVE.touch()
+    assert cli.main(["update"]) == 1
+    assert cli.main(["setup"]) == 1
+    assert "thinny" not in calls
+    assert cli.main(["update", "--all", "--dry-run"]) == 0
 
 
 def editor(monkeypatch, *texts, code=0):

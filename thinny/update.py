@@ -3,6 +3,8 @@ Hermes to exactly the same release, then the same for WebUI."""
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import datetime as dt
 import json
 import os
@@ -26,6 +28,8 @@ UNFINISHED = STATE_DIR / "update-unfinished"
 UNFINISHED_WEBUI = STATE_DIR / "update-unfinished-webui"
 REBOOT_REQUIRED = Path("/run/reboot-required")
 MEMINFO = Path("/proc/meminfo")
+POOL_ACTIVE = Path("/run/thinny-update-pool")
+POOL_WARNING = f"{POOL_ACTIVE}: a guest command may still be running; verify it has stopped or reboot before retrying"
 # Hermes's own pruning keeps every kind of session 90 days; scheduled jobs pile up gigabytes by then.
 CRON_SESSION_DAYS = 30
 
@@ -49,6 +53,8 @@ def run(s: Settings, reg: Registry, *, dry_run: bool = False, manual: bool = Fal
         f"{' --dry-run' if dry_run else ''}")
     try:
         if not dry_run:
+            if POOL_ACTIVE.exists():
+                raise CommandError(POOL_WARNING)
             for name in reg.instances:
                 instances.restore_memory(name)   # even when no release is due
         interrupted = unfinished()
@@ -82,7 +88,11 @@ def run(s: Settings, reg: Registry, *, dry_run: bool = False, manual: bool = Fal
             detail += "; the OS needs a reboot"
     except Exception as e:  # noqa: BLE001 - any failure must end as FAILED
         result, detail = "FAILED", str(e) or type(e).__name__
-    if not dry_run:
+    if not dry_run and POOL_ACTIVE.exists():
+        if POOL_WARNING not in detail:
+            detail += f"; {POOL_WARNING}"
+        result = "FAILED"
+    elif not dry_run:
         # Don't start Hermes (it can rebuild its own environment) on an incomplete pool installation.
         skip = pool_repairs()
         names = [i.name for i in reg.current() if i.state == "active" and i.name not in skip]
@@ -223,7 +233,7 @@ def parallel_rollout(s: Settings, reg: Registry, tag: str, commit: str, active: 
                     break
                 outstanding.append(candidate.name)
                 checkpoint(tag, commit, outstanding)
-                running[workers.submit(update_one, candidate)] = candidate
+                running[workers.submit(contextvars.copy_context().run, update_one, candidate)] = candidate
                 candidate = None
             if not running:
                 break
@@ -250,16 +260,38 @@ def parallel_rollout(s: Settings, reg: Registry, tag: str, commit: str, active: 
         raise CommandError("; ".join(failures))
 
 
+@contextlib.contextmanager
+def guard_pool():
+    """Leave a same-boot interlock on a hard stop, Ctrl+C or a lost guest command, including on repair."""
+    write_file(POOL_ACTIVE, "", 0o600)
+    unknown = threading.Event()
+    token = system.guest_exit_unknown.set(unknown)
+    try:
+        yield
+    except Exception:
+        if not unknown.is_set():
+            POOL_ACTIVE.unlink()
+        raise
+    else:
+        if unknown.is_set():
+            raise CommandError(POOL_WARNING)
+        POOL_ACTIVE.unlink()
+    finally:
+        system.guest_exit_unknown.reset(token)
+
+
 def rollout(s: Settings, reg: Registry, tag: str, commit: str, current: list[str] | None = None,
             *, parallel: bool = False) -> None:
     """Repair interrupted installations first, even if the checkout already moved. Only publish the
     release once every active instance is healthy and all owed restarts have finished."""
     active = {i.name: i for i in reg.current() if i.state == "active"}
-    if parallel:
-        parallel_rollout(s, reg, tag, commit, list(active.values()))
-    else:
-        serial_rollout(s, reg, tag, commit, active, current or [])
-    instances.restart_all(s, [], reg)
+    guarded = parallel or (current or [])[:1] == ["@pool"]
+    with guard_pool() if guarded else contextlib.nullcontext():
+        if parallel:
+            parallel_rollout(s, reg, tag, commit, list(active.values()))
+        else:
+            serial_rollout(s, reg, tag, commit, active, current or [])
+        instances.restart_all(s, [], reg)
     host.write_release(tag, commit)
     UNFINISHED.unlink(missing_ok=True)
 

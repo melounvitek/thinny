@@ -73,6 +73,7 @@ def server(tmp_path, monkeypatch):
     monkeypatch.setattr(system, "LOG_FILE", tmp_path / "thinny.log")
     monkeypatch.setattr(update, "STATUS_FILE", tmp_path / "status.json")
     monkeypatch.setattr(update, "UNFINISHED", tmp_path / "update-unfinished")
+    monkeypatch.setattr(update, "POOL_ACTIVE", tmp_path / "pool-active")
     monkeypatch.setattr(update, "UNFINISHED_WEBUI", tmp_path / "update-unfinished-webui")
     monkeypatch.setattr(update, "REBOOT_REQUIRED", tmp_path / "reboot-required")
     monkeypatch.setattr(instances, "RESTART_PENDING", tmp_path / "restart-pending")
@@ -379,6 +380,63 @@ def test_only_fresh_nights_with_room_for_both_boosts_overlap(server, fleet, monk
     monkeypatch.setattr(instances, "ensure_packages", packages)
     assert update.run(s, reg, manual=reason == "manual") == 0
     assert [c.split()[0] for c in server.calls] == ["packages", "account", "install", "restart"] * 4
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "lost", "too_large", "failure"])
+def test_only_confirmed_command_exits_allow_same_boot_repair(server, fleet, monkeypatch, outcome):
+    s, reg = fleet
+    original = system.run_bytes
+
+    def execute(cmd, **kw):
+        assert cmd[:3] == ["incus", "exec", "bob"]
+        if outcome == "lost":
+            return 1, b"", b"connection closed"
+        # Run the real guest command locally, not Incus. Check the trace prefix stays intact.
+        start = cmd.index("--") + 1
+        assert cmd[start:start + 2] == system.INTERNAL
+        return original(cmd[start:], **kw)
+
+    def install(s, name, commit, enable):
+        assert update.POOL_ACTIVE.exists()
+        if name == "bob":
+            if outcome == "timeout":
+                system.in_container(name, ["sleep", "1"], timeout=0.01)
+            elif outcome == "too_large":
+                system.in_container(name, ["yes"])
+            else:
+                system.in_container(name, ["sh", "-c", "echo ordinary >&2; exit 1"])
+        server.install_hermes(s, name, commit, enable)
+
+    monkeypatch.setattr(system, "run_bytes", execute)
+    monkeypatch.setattr(instances, "install_hermes", install)
+    assert update.run(s, reg) == 1
+    assert update.pool_repairs() == ["bob"]
+    if outcome == "failure":
+        assert "ordinary" in server.status()["detail"]
+        assert not update.POOL_ACTIVE.exists()
+    else:
+        assert update.POOL_ACTIVE.exists()
+        server.calls.clear()
+        assert update.run(s, reg, manual=True) == 1
+        assert not server.calls and "reboot" in server.status()["detail"]
+        update.POOL_ACTIVE.unlink()  # reboot
+    monkeypatch.setattr(instances, "install_hermes", server.install_hermes)
+    assert update.run(s, reg) == 0
+    assert not update.POOL_ACTIVE.exists()
+
+
+def test_a_hard_stop_during_serial_repair_keeps_the_retry_guard(server, fleet, monkeypatch):
+    s, reg = fleet
+    update.UNFINISHED.write_text("v2 c2 @pool bob alice\n")
+
+    def killed(*args, **kw):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(instances, "install_hermes", killed)
+    with pytest.raises(KeyboardInterrupt):
+        update.run(s, reg, manual=True)
+    assert update.pool_repairs() == ["bob", "alice"]
+    assert update.POOL_ACTIVE.exists()
 
 
 def test_nothing_to_update_before_the_first_instance(server):
