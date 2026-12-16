@@ -60,6 +60,12 @@ class Machine:
             raise CommandError(f"{' '.join(cmd)} -> exit {code}\n{out}{err}")
         return subprocess.CompletedProcess(cmd, code, out, err)
 
+    def listing(self, cmd, names):
+        if "--columns" in cmd:
+            return "", "unknown flag: --columns", 1   # Incus 6.0.0
+        assert cmd[-2:] == ["--format", "json"]
+        return json.dumps([{"name": name} for name in names]), "", 0
+
     def answer(self, cmd, env, cwd=None):
         if cmd[0] == "ssh-keygen":
             key = Path(cmd[cmd.index("-f") + 1])
@@ -92,7 +98,7 @@ class Machine:
         elif cmd[:3] == ["incus", "project", "create"]:
             self.projects[cmd[3]] = {"profiles": {}, "containers": {}}
         elif cmd[:3] == ["incus", "project", "list"]:
-            return "\n".join(self.projects), "", 0
+            return self.listing(cmd, self.projects)
         elif cmd[:3] == ["incus", "project", "delete"]:
             assert not self.projects[cmd[3]]["containers"]
             del self.projects[cmd[3]]
@@ -106,9 +112,9 @@ class Machine:
             elif cmd[1:3] == ["profile", "delete"]:
                 del profiles[cmd[3]]
             elif cmd[1:3] == ["profile", "list"]:
-                return "\n".join(profiles), "", 0
+                return self.listing(cmd, profiles)
             elif cmd[1] == "list":
-                return "\n".join(containers), "", 0
+                return self.listing(cmd, containers)
             elif cmd[1] == "delete":
                 del containers[cmd[2]]
             elif cmd[1:3] == ["config", "set"]:
@@ -360,6 +366,13 @@ def server(nas, incus, tmp_path, monkeypatch):
     """This server with backups set up: alice and bob run, carol is disabled, dave is removed; its settings and state
     in tmp_path."""
     nas.server = incus
+
+    def run(cmd, **kw):
+        if "--project" in cmd or cmd[1:3] == ["project", "list"]:
+            return nas.run(cmd, **kw)
+        return incus.run(cmd, **kw)
+
+    monkeypatch.setattr(backup.instances, "run", run)
     backup.KEY.write_text("PRIVATE\n")
     backup.KNOWN_HOSTS.write_text("nas ssh-ed25519 AAAAnas\n")
     monkeypatch.setattr(settings, "CONFIG_TOML", tmp_path / "etc" / "config.toml")
@@ -967,6 +980,29 @@ def test_only_a_verified_import_gets_the_instances_name(old_server, server, nas,
     assert incus.ran("--storage thinny-alice") == (cut != "rename")
     assert chats(incus, "alice") == "alice's chats"
     assert not nas.projects and set(incus.containers) == {"alice", "bob", "carol"}
+
+
+@pytest.mark.parametrize("listing", ["project list", "list", "profile list"])
+@pytest.mark.parametrize("output, code", [
+    ("", 0), ("private", 0), ("null", 0), ("{}", 0), ('["private"]', 0), ('[{"name": 1}]', 0),
+    ('[{"name": ""}]', 0), ('[{"name": "a/b"}]', 0), ('[{"name": "thinny-instance"}, {"config": "private"}]', 0),
+    ("private", 1),
+])
+def test_a_bad_listing_cannot_authorize_stage_cleanup(server, nas, listing, output, code):
+    stage = "thinny-restore-" + "a" * 32
+    nas.projects[stage] = {"profiles": {render.PROFILE: ""}, "containers": {stage: {}}}
+    original = nas.answer
+
+    def fail(cmd, env, cwd=None):
+        if cmd[1:1 + len(listing.split())] == listing.split():
+            return output, "private", code
+        return original(cmd, env, cwd)
+
+    nas.answer = fail
+    with pytest.raises(CommandError, match="incus " + listing) as error:
+        backup.discard_stage(stage, "thinny-alice")
+    assert "private" not in str(error.value)
+    assert not nas.ran(" delete ")
 
 
 @pytest.mark.parametrize("cut", ["stop", "delete", "replace", "finish"])

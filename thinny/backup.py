@@ -619,11 +619,12 @@ def discard_stage(stage: str, pool: str) -> None:
     """Only this attempt's private project and stopped scratch container. Never reuse their names: a client
     killed during upload doesn't necessarily stop Incus working on its behalf."""
     project = ["--project", stage]
-    listing = ["--format", "csv", "--columns", "n"]
-    if stage in run(["incus", "project", "list", *listing]).stdout.splitlines():
-        if stage in run(["incus", "list", *listing, *project]).stdout.splitlines():
+    if stage in instances.names("project", "list"):
+        containers = instances.names("list", *project)
+        profiles = instances.names("profile", "list", *project)
+        if stage in containers:
             run(["incus", "delete", stage, *project])
-        if render.PROFILE in run(["incus", "profile", "list", *listing, *project]).stdout.splitlines():
+        if render.PROFILE in profiles:
             run(["incus", "profile", "delete", render.PROFILE, *project])
         run(["incus", "project", "delete", stage])
     if instances.container_state(stage) is not None:

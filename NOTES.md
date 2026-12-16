@@ -737,6 +737,20 @@ guests' Incus 6.0.4 and borg 1.4.0), one the old server with alice (Webapp) and 
   from the new address.
 - The monthly cleanup line, run as `you`, took 24 s and freed 3 of 16 GB.
 
+Native restore retry **[tested]** in disposable KVM guests at `04238ab`. Ubuntu 24.04.5's Incus 6.0.0
+rejects `--columns` on `project list` and `profile list`. At `aede98f`, retry after a reboot stopped at
+`project list` with the import still isolated. On 6.0.0, 6.0.5 (Ubuntu 26.04.1) and 6.0.4 (Debian 13),
+`--format json` returned arrays of objects with `name` for projects, profiles and instances, `[]` for
+an empty project. Checked default and project-scoped profiles without running uninstall.
+
+- On all three, backed up two disabled Debian 13 containers with the stock borg (1.2.8, 1.4.4 and 1.4.0
+  respectively) over restricted localhost SSH. Deleted the source guest disk. Killed `restore --all` on
+  a fresh guest after Incus accepted the second import in its private project, before verification.
+  On 24.04 also repeated after the move into the default project, before the verification checkpoint.
+- After reboot the import was stopped with autostart off and no public instance under its intended name.
+  Retrying completed, removed staging and kept the first instance's UUID and a new file in it. An unrelated
+  project, profiles and container survived. These tests cover native restore mechanics, not app startup.
+
 Interrupted imports **[tested]** in disposable Debian 13 QEMU/KVM guests, Incus 6.0.4, borg 1.4.0, synthetic
 BusyBox containers on separate loop btrfs pools, native `--optimized-storage` exports:
 
