@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 
 from . import host, instances, render, system
-from .registry import Registry
+from .registry import Instance, Registry
 from .settings import Settings
 from .system import STATE_DIR, CommandError, as_user, lock, log, write_file
 
@@ -18,13 +18,25 @@ INSTALLED = host.LIB / "commit"   # its commit, once install.sh set it up
 # Not the thinny lock: install.sh runs `thinny setup`, which takes that.
 SELF_UPDATE_LOCK = Path("/run/thinny-self-update.lock")
 STATUS_FILE = STATE_DIR / "update-status.json"
-# "<tag> <commit> [<instance being updated>]" while an update runs; a later run finishes the job.
+# First two fields are also used by backup/restore. Then one instance, or @pool and all outstanding names.
 UNFINISHED = STATE_DIR / "update-unfinished"
 # "<tag> <commit>" while a WebUI update runs: a later run finishes it, not one to an older release that is due.
 UNFINISHED_WEBUI = STATE_DIR / "update-unfinished-webui"
 REBOOT_REQUIRED = Path("/run/reboot-required")
 # Hermes's own pruning keeps every kind of session 90 days; scheduled jobs pile up gigabytes by then.
 CRON_SESSION_DAYS = 30
+
+
+def unfinished() -> list[str]:
+    try:
+        return UNFINISHED.read_text().split()
+    except FileNotFoundError:
+        return []
+
+
+def pool_repairs() -> list[str]:
+    fields = unfinished()
+    return fields[3:] if fields[2:3] == ["@pool"] else []
 
 
 def run(s: Settings, reg: Registry, *, dry_run: bool = False, manual: bool = False, now: bool = False) -> int:
@@ -36,11 +48,11 @@ def run(s: Settings, reg: Registry, *, dry_run: bool = False, manual: bool = Fal
         if not dry_run:
             for name in reg.instances:
                 instances.restore_memory(name)   # even when no release is due
-        unfinished = UNFINISHED.read_text().split() if UNFINISHED.exists() else []
-        if unfinished and not dry_run:  # whatever its age, and without asking GitHub
-            tag, commit, *current = unfinished
+        interrupted = unfinished()
+        if interrupted and not dry_run:  # whatever its age, and without asking GitHub
+            tag, commit, *current = interrupted
             log(f"finishing the interrupted update to {tag}")
-            rollout(s, reg, tag, commit, *current)
+            rollout(s, reg, tag, commit, current)
             result, detail = "ok", f"finished the interrupted update to {tag}"
         else:
             result, detail, tag = due(s, dry_run=dry_run, manual=manual, now=now)
@@ -68,8 +80,11 @@ def run(s: Settings, reg: Registry, *, dry_run: bool = False, manual: bool = Fal
     except Exception as e:  # noqa: BLE001 - any failure must end as FAILED
         result, detail = "FAILED", str(e) or type(e).__name__
     if not dry_run:
-        update_claude(reg)
-        prune_cron_sessions(reg)
+        # Don't start Hermes (it can rebuild its own environment) on an incomplete pool installation.
+        skip = pool_repairs()
+        names = [i.name for i in reg.current() if i.state == "active" and i.name not in skip]
+        update_claude(names)
+        prune_cron_sessions(names)
     log(f"{result}: {detail}")
     if not dry_run:
         save_status(result, detail)
@@ -138,25 +153,45 @@ def due(s: Settings, *, dry_run: bool, manual: bool, now: bool, repo: str = host
     return "due", "", tag
 
 
-def rollout(s: Settings, reg: Registry, tag: str, commit: str, current: str = "") -> None:
-    """Every active instance to `commit` and the current built-ins, one at a time, each followed by a
-    checked restart. Stops at the first failure. A repeat starts with the instance it stopped at
-    (its checkout may be at the commit while the rest of its update is not), then skips the
-    instances already done. New instances get the release once all instances run it."""
-    active = [inst for inst in reg.current() if inst.state == "active"]
-    for inst in sorted(active, key=lambda inst: inst.name != current):  # the instance it stopped at first
-        if inst.name != current and inst.built_ins == render.BUILT_INS and instances.installed_commit(inst.name) == commit:
+def install(s: Settings, inst: Instance, tag: str, commit: str) -> None:
+    log(f"{inst.name}: Hermes {tag}")
+    instances.ensure_packages(inst.name, "thinny update --all")
+    instances.ensure_account(inst.name)
+    # Only new built-ins turn plugins on again: keep what users turned off.
+    instances.install_hermes(s, inst.name, commit, enable=inst.built_ins != render.BUILT_INS)
+
+
+def checkpoint(tag: str, commit: str, names: list[str]) -> None:
+    write_file(UNFINISHED, " ".join([tag, commit, "@pool", *names]) + "\n", 0o600)
+
+
+def rollout(s: Settings, reg: Registry, tag: str, commit: str, current: list[str] | None = None) -> None:
+    """Repair interrupted installations first, even if the checkout already moved. Only publish the
+    release once every active instance is healthy and all owed restarts have finished."""
+    active = {i.name: i for i in reg.current() if i.state == "active"}
+    pool = current and current[0] == "@pool"
+    repairs = [name for name in current or [] if name in active]
+    for name in [*repairs, *(n for n in active if n not in repairs)]:
+        inst = active[name]
+        if name not in repairs and inst.built_ins == render.BUILT_INS and instances.installed_commit(name) == commit:
             continue
-        log(f"{inst.name}: Hermes {tag}")
-        write_file(UNFINISHED, f"{tag} {commit} {inst.name}\n", 0o600)
-        instances.mark_restart([inst.name])
-        instances.ensure_packages(inst.name, "thinny update --all")  # a new Hermes may need packages the list gained since
-        instances.ensure_account(inst.name)   # and the groups new built-ins need
-        # Plugins are turned on only when the built-ins change, so a Hermes update keeps what users turned off.
-        instances.install_hermes(s, inst.name, commit, enable=inst.built_ins != render.BUILT_INS)
-        instances.restart_all(s, [inst], reg)  # with the restarts an interrupted run still owes
+        if pool:
+            if name not in repairs:
+                repairs.append(name)
+            checkpoint(tag, commit, repairs)
+        else:
+            write_file(UNFINISHED, f"{tag} {commit} {name}\n", 0o600)
+            instances.mark_restart([name])
+        install(s, inst, tag, commit)
+        if pool:   # restart_all could start an unfinished peer
+            instances.start_or_restart_gateway(s, inst)
+        else:
+            instances.restart_all(s, [inst], reg)
         inst.built_ins = render.BUILT_INS
         reg.save()
+        if pool:
+            repairs.remove(name)
+            checkpoint(tag, commit, repairs)
     instances.restart_all(s, [], reg)
     host.write_release(tag, commit)
     UNFINISHED.unlink(missing_ok=True)
@@ -191,24 +226,20 @@ def update_webui(s: Settings, reg: Registry, *, dry_run: bool, manual: bool, now
     return "ok", f"updated to {tag}"
 
 
-def update_claude(reg: Registry) -> None:
-    """Claude Code for every instance, whatever happened to Hermes: the Claude subscription plugin turns its
-    self-update off. A failure is only logged."""
-    for inst in reg.current():
-        if inst.state == "active":
-            try:
-                as_user(inst.name, ["claude", "update"], timeout=600)
-            except CommandError as e:
-                log(f"{inst.name}: Claude Code not updated: {e}")
+def update_claude(names: list[str]) -> None:
+    """The Claude subscription plugin turns Claude Code's self-update off. A failure is only logged."""
+    for name in names:
+        try:
+            as_user(name, ["claude", "update"], timeout=600)
+        except CommandError as e:
+            log(f"{name}: Claude Code not updated: {e}")
 
 
-def prune_cron_sessions(reg: Registry) -> None:
-    """Delete every instance's ended scheduled-job sessions older than CRON_SESSION_DAYS, whatever happened to
-    Hermes. A failure is only logged."""
-    for inst in reg.current():
-        if inst.state == "active":
-            try:
-                as_user(inst.name, ["hermes", "sessions", "prune", "--source", "cron",
-                                    "--older-than", str(CRON_SESSION_DAYS), "--yes"], timeout=1800)
-            except CommandError as e:
-                log(f"{inst.name}: old cron sessions not deleted: {e}")
+def prune_cron_sessions(names: list[str]) -> None:
+    """Delete ended scheduled-job sessions older than CRON_SESSION_DAYS. A failure is only logged."""
+    for name in names:
+        try:
+            as_user(name, ["hermes", "sessions", "prune", "--source", "cron",
+                           "--older-than", str(CRON_SESSION_DAYS), "--yes"], timeout=1800)
+        except CommandError as e:
+            log(f"{name}: old cron sessions not deleted: {e}")

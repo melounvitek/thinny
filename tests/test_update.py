@@ -289,6 +289,38 @@ def test_an_interrupted_update_is_finished_without_github(server, monkeypatch):
     assert server.release == ("v2", "c2")
 
 
+@pytest.mark.parametrize("manual", [True, False])
+def test_a_pool_repair_keeps_both_names_until_each_is_healthy(server, manual):
+    reg = registry()
+    reg.get("carol").state = "active"
+    server.commits.update(alice="c2", bob="c2")  # moved before the interruption
+    update.UNFINISHED.write_text("v2 c2 @pool bob alice removed\n")
+    instances.mark_restart(["alice", "bob"])
+    server.broken.add("bob")
+    s = dataclasses.replace(S, auto_update=False)
+    assert update.run(s, reg, manual=manual) == 1
+    assert server.calls == ["packages bob", "account bob"]
+    assert update.UNFINISHED.read_text().split() == ["v2", "c2", "@pool", "bob", "alice"]
+    assert server.pruned == server.claude == ["carol"]
+
+    server.broken = {"alice"}
+    server.calls.clear()
+    assert update.run(s, reg, manual=manual) == 1
+    assert server.calls == ["packages bob", "account bob", "install bob c2", "restart bob",
+                            "packages alice", "account alice"]
+    assert update.UNFINISHED.read_text().split() == ["v2", "c2", "@pool", "alice"]
+    assert server.release == ("v1", "c1")
+
+    server.broken.clear()
+    server.calls.clear()
+    server.v3_age = 100
+    assert update.run(s, reg, manual=manual) == 0
+    assert server.calls == ["packages alice", "account alice", "install alice c2", "restart alice",
+                            "packages carol", "account carol", "install carol c2 enable", "restart carol"]
+    assert server.release == ("v2", "c2")
+    assert not update.UNFINISHED.exists() and not instances.RESTART_PENDING.exists()
+
+
 def test_a_resume_redoes_the_instance_it_stopped_at_although_its_checkout_moved(server):
     server.stops_after_checkout.add("alice")
     assert update.run(S, registry()) == 1

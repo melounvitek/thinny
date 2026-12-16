@@ -24,6 +24,7 @@ def server(tmp_path, monkeypatch):
     monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
     monkeypatch.setattr(Registry, "load", classmethod(lambda cls, path=None: Registry()))
     monkeypatch.setattr(system, "LOCK_FILE", tmp_path / "lock")
+    monkeypatch.setattr(update, "UNFINISHED", tmp_path / "unfinished")
     monkeypatch.setattr(instances, "uid_of", lambda name: None)
     monkeypatch.setattr(instances, "container_state", lambda name: None)
     monkeypatch.setattr(instances, "pool_sizes", lambda: {})
@@ -33,6 +34,15 @@ def server(tmp_path, monkeypatch):
     monkeypatch.setattr(update, "update_thinny", lambda: calls.append("thinny") or False)
     monkeypatch.setattr(dashboard, "renew_key", lambda: calls.append("Grafana's key"))
     return site, calls
+
+
+def test_pool_repair_precedes_a_self_update_that_would_run_setup(server):
+    _, calls = server
+    update.UNFINISHED.write_text("v2 c2 @pool bob alice\n")
+    assert cli.main(["update", "--scheduled"]) == 0
+    assert "thinny" not in calls and calls[-1][0] == "update"
+    assert cli.main(["update"]) == 1  # thinny only: don't run setup or silently start a rollout
+    assert "thinny" not in calls
 
 
 def editor(monkeypatch, *texts, code=0):

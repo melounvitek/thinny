@@ -300,7 +300,13 @@ def main(argv: list[str] | None = None) -> int:
             dashboard.renew_key()
         # Before the lock: the install.sh of a new thinny runs `thinny setup`.
         if command == "update" and not a.dry_run and (s.auto_update or not a.scheduled):
-            new = update.update_thinny()
+            # setup may restart a gateway whose new checkout hasn't finished installing.
+            if update.pool_repairs():
+                if not (a.all or a.scheduled):
+                    raise CommandError("finish the interrupted update with thinny update --all first")
+                new = False
+            else:
+                new = update.update_thinny()
             if not (a.all or a.scheduled):
                 return 0
             if new:
