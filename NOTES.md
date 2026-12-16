@@ -841,6 +841,49 @@ path exclusions. Extraction and stopped-import checks still reject every socket.
   seeded conversation, memory entry, file contents and subsequent message writes passed. No full OS
   payload digest, independent `borg check` or application freeze in this pass.
 
+Stock Incus and live incremental recovery **[tested]** in disposable KVM guests. Incus 6.0.0 also lacks
+`--columns` on `snapshot list`. On all three releases below, `--format json` returned `[]` or objects
+in an array with bare names (`thinny-backup`, not `alice/thinny-backup`). First tried `ac383ed` on
+both Ubuntu releases: unmodified opt-in backup and mixed restore refused; changing only the installed
+`require_support` OS, borg and Incus server version checks let live mixed backups and recovery pass.
+Then tested **unmodified `8cdf41d`** on all three, including exact Ubuntu Incus client and server checks.
+Native remained the default. Stock packages, no vendor binary replacements for Incus or borg.
+
+| Server | Incus | borgbackup | btrfs-progs | python3-yaml |
+| --- | --- | --- | --- | --- |
+| Ubuntu 24.04.5 | incus 6.0.0-1ubuntu0.3 | 1.2.8-1 | 6.6.3-1.1build2 | 6.0.1-2build2 |
+| Ubuntu 26.04.1 | incus-base 6.0.5-8 | 1.4.4-3 | 6.17.1-1build1 | 6.0.3-1build1 |
+| Debian 13 | incus-base 6.0.4-2+deb13u12 | 1.4.0-5 | 6.14-1 | 6.0.2-1+b2 |
+
+- Same Hermes v1.0.2 and Claude Code provisioning as above, Debian 13.8 containers, encrypted append-only
+  borg over localhost SSH. In three early 24.04 guests the Webapp build timed out after 60 min, before
+  backup testing. The successful 24.04 trial and all final runs used 6 vCPUs, 14 GiB guest RAM, writeback
+  on the server disk and 4 CPUs, 8 GiB RAM (10 GiB during installation) for the container. Cause not isolated.
+- On each final stack, checked the default native archives. Opted in, refused an unowned reserved snapshot,
+  then killed a real backup with its own read-only snapshot and marker. The next run cleaned both and
+  kept `thinny-backup-other`. First, repeat and edited backups all gave `files-v1` for the same running
+  gateway and native fallback for a disabled sibling with a FIFO. Borg listed the index and socket parents
+  but neither socket. No incomplete runs remained.
+- Deleted the source guest disk. During fresh `restore --all`, killed thinny after the staged Hermes import
+  moved into the default project but before the verification checkpoint. After reboot, still stopped with
+  autostart off, no public instance under its intended name. Retry cleaned staging, preserved the verified
+  sibling's UUID and a new file, and left unrelated projects, profiles and containers alone.
+- Checked both recreated sockets, Webapp 302 then 200, loaded plugins, SQLite integrity and conversation,
+  memory, new writes, access trace and `thinny doctor` exit 0. Same-size edits with mtime restored came
+  back in plain and hardlinked files. Checked SHA-256, ownership, mode, nanosecond mtime, symlink, sparse
+  allocation, ACL, xattr and capability. On 24.04 a single restore undid a further edit and restoring the
+  native safety copy brought it back. No 24.04-to-Debian restore or new scale benchmark in this pass.
+
+| Single observations, seconds | Native default | First mixed | Repeat | Edited | Mixed whole restore retry only |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ubuntu 24.04.5 | 218.23 | 212.50 | 71.44 | 68.70 | 455.85 |
+| Ubuntu 26.04.1 | 205.87 | 218.30 | 66.25 | 67.10 | 512.19 |
+| Debian 13 | 237.20 | 249.15 | 64.19 | 63.36 | 391.80 |
+
+These are compatibility checks, not paired speed comparisons. The same repository already held native
+archives and the first mixed run included cleanup. The 24.04 single restore took 641.65 s including its
+safety copy, rollback 479.28 s.
+
 ## 2. Rejected options (and why)
 
 - Docker: docker group = root.
