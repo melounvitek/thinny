@@ -88,7 +88,7 @@ def step(message: str):
 
 def run_bytes(cmd: list[str], *, input: bytes | None = None, timeout: float = 600, env: dict | None = None,
               cwd: str | Path | None = None, limit: int = OUTPUT_LIMIT,
-              into: Callable[[bytes], object] | None = None) -> tuple[int, bytes, bytes]:
+              into: Callable[[bytes], object] | None = None, display_cmd: list[str] | None = None) -> tuple[int, bytes, bytes]:
     """(exit code, stdout, stderr) of a command. An instance's users control every program in its
     container, so the output is bounded and the timeout covers it: past either, the command is
     killed and CommandError raised. `into` takes stdout instead, piece by piece (stdout comes back empty), and
@@ -141,9 +141,9 @@ def run_bytes(cmd: list[str], *, input: bytes | None = None, timeout: float = 60
         if failed:
             raise failed[0]
         if too_large:
-            raise OutputTooLarge(f"{' '.join(cmd)}: more than {limit} bytes of output")
+            raise OutputTooLarge(f"{' '.join(display_cmd or cmd)}: more than {limit} bytes of output")
         if code is None or any(thread.is_alive() for thread in threads):
-            raise CommandError(f"{' '.join(cmd)}: timed out after {timeout:.0f} s")
+            raise CommandError(f"{' '.join(display_cmd or cmd)}: timed out after {timeout:.0f} s")
     except BaseException:  # Ctrl+C too: the command must not run on
         proc.kill()
         proc.wait()
@@ -167,7 +167,7 @@ def confirmed_exec(cmd: list[str], unknown: threading.Event, **kw) -> tuple[int,
     nonce = os.urandom(16).hex()
     wrapper = ["sh", "-c", '"$@"; printf "\\n%s:%s\\n" "$0" "$?" >&2', nonce]
     try:
-        code, out, err = run_bytes([*cmd[:start], *wrapper, *cmd[start:]], **kw)
+        code, out, err = run_bytes([*cmd[:start], *wrapper, *cmd[start:]], display_cmd=cmd, **kw)
         err, marker, status = err.rpartition(f"\n{nonce}:".encode())
         if code or not marker or not status.endswith(b"\n") or not status[:-1].isdigit():
             raise CommandError(f"{cmd[2]}: incus exec did not confirm the command finished")

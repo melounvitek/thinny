@@ -441,6 +441,7 @@ def test_only_confirmed_command_exits_allow_same_boot_repair(server, fleet, monk
     monkeypatch.setattr(instances, "install_hermes", install)
     assert update.run(s, reg) == 1
     assert update.pool_repairs() == ["bob"]
+    assert "printf" not in server.status()["detail"]  # report the original command, not the exit probe
     if outcome == "failure":
         assert "ordinary" in server.status()["detail"]
         assert not update.POOL_ACTIVE.exists()
