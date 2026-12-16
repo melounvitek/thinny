@@ -14,10 +14,20 @@ from .system import CommandError, run
 
 def require_support() -> None:
     os_info = platform.freedesktop_os_release()
-    if (os_info.get("ID") != "debian" or os_info.get("VERSION_ID") != "13" or
-            not run(["borg", "--version"]).stdout.startswith("borg 1.4.") or
-            "Server version: 6.0." not in run(["incus", "version"]).stdout):
-        raise CommandError("files-v1 requires Debian 13, borg 1.4 and Incus 6.0")
+    host = os_info.get("ID"), os_info.get("VERSION_ID")
+    ubuntu = {("ubuntu", "24.04"): ("borg 1.2.8", "6.0.0"), ("ubuntu", "26.04"): ("borg 1.4.4", "6.0.5")}
+    supported = False
+    if host == ("debian", "13"):
+        supported = (run(["borg", "--version"]).stdout.startswith("borg 1.4.") and
+                     "Server version: 6.0." in run(["incus", "version"]).stdout)
+    elif host in ubuntu:
+        borg, incus = ubuntu[host]
+        versions = [f"Client version: {incus}", f"Server version: {incus}"]
+        supported = (run(["borg", "--version"]).stdout.strip() == borg and
+                     run(["incus", "version"]).stdout.splitlines() == versions)
+    if not supported:
+        raise CommandError("files-v1 requires Debian 13 (borg 1.4, Incus 6.0), Ubuntu 24.04 (borg 1.2.8, Incus 6.0.0) "
+                           "or Ubuntu 26.04 (borg 1.4.4, Incus 6.0.5)")
     if not importlib.util.find_spec("yaml"):
         raise CommandError("incremental backups require python3-yaml")
 

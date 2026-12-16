@@ -9,6 +9,40 @@ from thinny import backup_files as files
 from thinny.system import CommandError
 
 
+@pytest.mark.parametrize("os_id, release, borg, incus, supported", [
+    ("debian", "13", "1.4.0", "6.0.4", True),
+    ("debian", "13", "1.4.5", "6.0.6", True),
+    ("debian", "13", "1.2.8", "6.0.0", False),
+    ("debian", "12", "1.4.0", "6.0.4", False),
+    ("ubuntu", "24.04", "1.2.8", "6.0.0", True),
+    ("ubuntu", "26.04", "1.4.4", "6.0.5", True),
+    ("ubuntu", "24.04", "1.2.9", "6.0.0", False),
+    ("ubuntu", "24.04", "1.2.8", "6.0.1", False),
+    ("ubuntu", "24.04", "1.4.4", "6.0.5", False),
+    ("ubuntu", "26.04", "1.4.4", "6.0.50", False),
+    ("ubuntu", "26.04", "1.4.40", "6.0.5", False),
+    ("ubuntu", "22.04", "1.2.8", "6.0.0", False),
+])
+def test_files_support_depends_on_the_host_and_package_combination(monkeypatch, os_id, release, borg, incus, supported):
+    monkeypatch.setattr(files.platform, "freedesktop_os_release", lambda: {"ID": os_id, "VERSION_ID": release})
+    versions = {"borg": f"borg {borg}\n", "incus": f"Client version: {incus}\nServer version: {incus}\n"}
+    monkeypatch.setattr(files, "run", lambda cmd: types.SimpleNamespace(stdout=versions[cmd[0]]))
+    monkeypatch.setattr(files.importlib.util, "find_spec", lambda name: name == "yaml")
+    if not supported:
+        with pytest.raises(CommandError, match="files-v1"):
+            files.require_support()
+        return
+    files.require_support()
+    if os_id == "ubuntu":
+        versions["incus"] = f"Client version: 6.1.0\nServer version: {incus}\n"
+        with pytest.raises(CommandError, match="files-v1"):
+            files.require_support()
+        versions["incus"] = f"Client version: {incus}\nServer version: {incus}\n"
+    monkeypatch.setattr(files.importlib.util, "find_spec", lambda name: None)
+    with pytest.raises(CommandError, match="python3-yaml"):
+        files.require_support()
+
+
 def tree(path):
     root = path / 'rootfs'
     root.mkdir(parents=True)

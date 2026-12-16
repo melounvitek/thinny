@@ -851,9 +851,19 @@ thinny backup list     # the backups: each run, with its instances
 
 ### Incremental backups (experimental)
 
-For **large instances with few changes**, on **Debian 13 with Incus 6.0 and borg 1.4**: install
-`python3-yaml` on the thinny server, set `incremental = true` under `[backup]` and run `thinny backup`.
-Use the same stack for recovery. Try a restore on a spare server before relying on it.
+For **large instances with few changes**. Native exports remain the default. File backups and their
+restores require `python3-yaml` and one of these combinations on the thinny server:
+
+| Server | borg | Incus |
+| --- | --- | --- |
+| Debian 13 | 1.4.x | 6.0.x |
+| Ubuntu 24.04 | 1.2.8 | 6.0.0 |
+| Ubuntu 26.04 | 1.4.4 | 6.0.5 |
+
+On Ubuntu the versions reported by `borg --version` and `incus version` (client and server) must match
+exactly. A version change can block both backups and restores of file archives. Check before upgrading.
+Use the same stack for recovery. Set `incremental = true` under `[backup]`, run `thinny backup` and
+try a restore on a spare server before relying on it.
 
 - Instead of reading a whole export, borg reads the files of an Incus read-only snapshot. It uses
   inode, size and change time (rather than modification time) to reuse unchanged files. It still visits
