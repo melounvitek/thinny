@@ -97,29 +97,38 @@ def test_other_sockets_still_need_native_export(tmp_path, monkeypatch, relative)
             files.manifest(tmp_path, instance="alice")
 
 
+def test_two_names_for_one_socket_are_not_the_gateways_two_endpoints(tmp_path, monkeypatch):
+    home = tree(tmp_path) / "home/alice/.hermes"
+    (home / "state").mkdir(parents=True)
+    monkeypatch.chdir(home)
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.bind("gateway.sock")
+        (home / "state/gateway.loop-tick.7.sock").hardlink_to(home / "gateway.sock")
+        with pytest.raises(files.Native):
+            files.manifest(tmp_path, instance="alice")
+
+
 @pytest.mark.parametrize("relative", ["gateway.sock", "state/gateway.loop-tick.1.sock"])
-def test_the_same_names_are_data_unless_they_are_sockets(tmp_path, relative):
+@pytest.mark.parametrize("kind", ["file", "symlink", "directory", "fifo"])
+def test_non_sockets_at_gateway_paths_keep_the_usual_rules(tmp_path, relative, kind):
     path = tree(tmp_path) / "home/alice/.hermes" / relative
     path.parent.mkdir(parents=True)
     before = files.manifest(tmp_path)
-    for kind in ("file", "symlink", "directory"):
-        if kind == "file":
-            path.write_bytes(b"data")
-        elif kind == "symlink":
-            path.symlink_to("elsewhere")
-        else:
-            path.mkdir()
-            (path / "child").write_bytes(b"nested data")
-        recorded = files.manifest(tmp_path, instance="alice")
-        assert recorded == files.manifest(tmp_path)
-        assert recorded["entries"] == before["entries"] + (2 if kind == "directory" else 1)
-        if kind == "directory":
-            shutil.rmtree(path)
-        else:
-            path.unlink()
-    os.mkfifo(path)
-    with pytest.raises(files.Native):
-        files.manifest(tmp_path, instance="alice")
+    if kind == "fifo":
+        os.mkfifo(path)
+        with pytest.raises(files.Native):
+            files.manifest(tmp_path, instance="alice")
+        return
+    if kind == "file":
+        path.write_bytes(b"data")
+    elif kind == "symlink":
+        path.symlink_to("elsewhere")
+    else:
+        path.mkdir()
+        (path / "child").write_bytes(b"nested data")
+    recorded = files.manifest(tmp_path, instance="alice")
+    assert recorded == files.manifest(tmp_path)
+    assert recorded["entries"] == before["entries"] + (2 if kind == "directory" else 1)
 
 
 def test_unsupported_path_encodings_fall_back_before_tar_has_to_translate_them(tmp_path):
