@@ -778,6 +778,53 @@ start instead of Hermes setup and no host config apply. Not a real server or net
   after the injected interruption took 26.39 s, legacy whole restore 27.84 s (not directly comparable).
   These are synthetic data and one run per case, not a prediction for a particular instance.
 
+Running Hermes incremental backups **[tested]** at `d5ec96c`, Debian 13.8 disposable KVM guests,
+Incus 6.0.4, borg 1.4.0, PyYAML 6.0.2. At `7aac9fd` all nine running Hermes trials fell back to
+native; four stopped trials used `files-v1`. The gateway creates two transient Unix sockets that borg
+skips by type. Only the read-only snapshot check now accepts those single-link sockets at the instance
+account's exact gateway and loop-tick paths. No borg path exclusions. Extraction and stopped-import
+checks still reject every socket.
+
+- Real `thinny instance add` with Hermes v1.0.2 (`750c82d8`), local Webapp and both built-in plugins.
+  Used the official Hermes installer and preinstalled Claude Code 2.1.347 from the vendor's Linux x64
+  npm package, checked against its published SHA-512 (the installer URL previously returned 403).
+  Synthetic accounts and data, no provider login, model request or phone call. Provisioned the restricted
+  SSH accounts and keys directly, not through interactive `backup init`.
+- Small live smoke: two `files-v1` runs (275.53 and 56.19 s) across SessionDB writes and a same-size
+  rewrite with mtime restored. Borg listed both parent directories but neither socket, and did list a
+  regular file, symlink, directory and child at matching loop-tick names. Adding an unrelated socket
+  forced native export with a generic reason and no filename in stderr, log or status. Same gateway
+  invocation throughout. After deleting the source VM disk, fresh `backup restore --all` (455.10 s)
+  and then `backup restore alice` (732.60 s, including a native safety copy) each brought back the
+  changed data and lookalikes. The single restore undid a further write and left one native safety copy.
+- Scale: one running gateway throughout all 14 backups, 4 vCPUs, 10 GiB RAM. Grew its btrfs pool to
+  40 GiB, **20.77 GiB used** with 8,141 mostly incompressible synthetic files owned by the instance
+  account, about 386k entries total. Timed the whole `thinny backup` command, including server archive
+  and cleanup. Separate encrypted append-only borg repositories over localhost SSH on a separate guest
+  disk. First pair native first, then alternating order each pair. Independent borg caches retained;
+  synced and dropped guest filesystem caches before each run. No deliberate changes for three pairs,
+  then rewrote 40 × 8 KiB and changed 4 KiB in a 1 GiB file before each of three more pairs. Normal
+  background writes continued. Checked every archive comment: seven native, seven `files-v1`, no fallback.
+
+| Full backup, seconds (repeats: median and range) | Native | `files-v1` | Speedup |
+| --- | ---: | ---: | ---: |
+| First, one each | 776.41 | 537.41 | 1.44× |
+| Unchanged | 521.19 (519.79–534.86) | 53.30 (50.87–54.43) | 9.78× |
+| Low changes | 519.07 (511.87–548.48) | 60.04 (58.27–64.68) | 8.65× |
+
+- Median guest system-disk reads (`/proc/diskstats`, excludes repository disk): 65.64 GiB vs 69.24 MiB
+  unchanged, 65.69 GiB vs 1.08 GiB edited. Borg still reads the whole changed file. This is one local
+  workload, not a WAN benchmark or a prediction for many small files or heavily changing databases.
+- **Slower recovery:** deleted the scale source disk, then timed `backup restore --all` from the last
+  edited pair on separate fresh guests. Native 577.83 s vs `files-v1` 990.27 s (1.71× as long, one each).
+  Peak loss of free space on the server disk sampled every 0.5 s: 43.66 vs 46.88 GiB; restored pools
+  used 20.80 vs 21.37 GiB. Not sizing guarantees. Both verified all 8,141 SHA-256 digests and owners,
+  the access trace and the same Claude provider module hash as the installed copy.
+- After each restore both sockets returned, gateway active, Webapp HTTP 302 then 200, plugins enabled
+  with phone modules loaded and Claude provider registered, `thinny doctor` exit 0. SQLite integrity,
+  seeded conversation, memory entry, file contents and subsequent message writes passed. No full OS
+  payload digest, independent `borg check` or application freeze in this pass.
+
 ## 2. Rejected options (and why)
 
 - Docker: docker group = root.
