@@ -779,11 +779,11 @@ start instead of Hermes setup and no host config apply. Not a real server or net
   These are synthetic data and one run per case, not a prediction for a particular instance.
 
 Running Hermes incremental backups **[tested]** at `d5ec96c`, Debian 13.8 disposable KVM guests,
-Incus 6.0.4, borg 1.4.0, PyYAML 6.0.2. At `7aac9fd` all nine running Hermes trials fell back to
-native; four stopped trials used `files-v1`. The gateway creates two transient Unix sockets that borg
-skips by type. Only the read-only snapshot check now accepts those single-link sockets at the instance
-account's exact gateway and loop-tick paths. No borg path exclusions. Extraction and stopped-import
-checks still reject every socket.
+Incus 6.0.4, borg 1.4.0, PyYAML 6.0.2. In the earlier Phase 2 verification report for `7aac9fd`,
+all nine running Hermes trials fell back to native; four stopped trials used `files-v1`. The gateway
+creates two transient Unix sockets that borg skips by type. Only the read-only snapshot check now
+accepts those single-link sockets at the instance account's exact gateway and loop-tick paths. No borg
+path exclusions. Extraction and stopped-import checks still reject every socket.
 
 - Real `thinny instance add` with Hermes v1.0.2 (`750c82d8`), local Webapp and both built-in plugins.
   Used the official Hermes installer and preinstalled Claude Code 2.1.347 from the vendor's Linux x64
@@ -813,13 +813,15 @@ checks still reject every socket.
 | Low changes | 519.07 (511.87–548.48) | 60.04 (58.27–64.68) | 8.65× |
 
 - Median guest system-disk reads (`/proc/diskstats`, excludes repository disk): 65.64 GiB vs 69.24 MiB
-  unchanged, 65.69 GiB vs 1.08 GiB edited. Borg still reads the whole changed file. This is one local
-  workload, not a WAN benchmark or a prediction for many small files or heavily changing databases.
+  unchanged, 65.69 GiB vs 1.08 GiB edited. Median writes on that disk: 47.31 GiB vs 108.28 MiB
+  unchanged, 47.31 GiB vs 125.96 MiB edited. Borg still reads the whole changed file. This is one
+  local workload, not a WAN benchmark or a prediction for many small files or busy databases.
 - **Slower recovery:** deleted the scale source disk, then timed `backup restore --all` from the last
   edited pair on separate fresh guests. Native 577.83 s vs `files-v1` 990.27 s (1.71× as long, one each).
   Peak loss of free space on the server disk sampled every 0.5 s: 43.66 vs 46.88 GiB; restored pools
-  used 20.80 vs 21.37 GiB. Not sizing guarantees. Both verified all 8,141 SHA-256 digests and owners,
-  the access trace and the same Claude provider module hash as the installed copy.
+  used 20.80 vs 21.37 GiB. Not sizing guarantees. Both verified all 8,141 SHA-256 digests and owners
+  and the same Claude provider module hash as the installed copy. Both traces had the expected
+  snapshot/export counts (6/7 native, 7/7 `files-v1`, taken last).
 - After each restore both sockets returned, gateway active, Webapp HTTP 302 then 200, plugins enabled
   with phone modules loaded and Claude provider registered, `thinny doctor` exit 0. SQLite integrity,
   seeded conversation, memory entry, file contents and subsequent message writes passed. No full OS
