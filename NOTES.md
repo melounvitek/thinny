@@ -155,6 +155,13 @@ Debian 13, kernel 6.12, Incus 6.0.4 (`incus-base`), Hermes v0.23.0 -> v0.23.1. A
 - A timed-out command (2026-11-17, Incus 6.0.5 on this workstation): killing `incus exec`, as thinny's
   timeout does, leaves the command running in the container under its init (`runuser` goes, its child
   stays). Its output pipe is closed, so it dies at its next write (a shell from SIGPIPE).
+- Nightly pool (Debian 13 VM, Incus 6.0.4, 2026-12-16): a synthetic installer made a file after its
+  `incus exec` timed out, also after thinny was killed. The pool therefore records its work before
+  dispatch and requires both an exit status from inside the container and a successful Incus client
+  before allowing a same-boot retry. This confirms the direct command ended, not any detached children.
+  Four real containers with synthetic installers, user services and HTTP checks: two 600 MiB allocations
+  overlapped under temporary boosts, the fourth instance finished during the second's delayed restart,
+  and the run fell back to serial with insufficient room for both limits. Not a Hermes benchmark.
 - Policy: a read-only `/etc/hermes` disk (`shift=true`) was honoured ("9 managed settings
   were not saved"); model-guard mounted read-only into `hermes-agent/plugins/` plus a
   `.git/info/exclude` line was enabled. Managed `plugins.enabled` replaces the instance's

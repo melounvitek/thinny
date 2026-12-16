@@ -34,7 +34,7 @@ Status: in development. Design notes: [`NOTES.md`](NOTES.md). Website, in Czech:
   write to (optional, see [Telegram](#telegram)).
 - **A mailbox per instance**, at any provider, or created for you at Purelymail, that the people you
   name can email and get replies from (optional, see [Email](#email)).
-- **One Hermes release**, with an optional nightly update that moves instances one at a time (see
+- **One Hermes release**, with an optional nightly update that moves instances one at a time by default (see
   [Updates](#updates)).
 - **Nightly backups** of every instance and of the server to another machine over SSH, encrypted and
   append-only, and restores of one instance or of everything on a new server (optional, see
@@ -760,8 +760,8 @@ Every night at `hermes.update_time`, after the [backup](#backups) when it is on,
    run, while GitHub lists that one), with the
    plugins from Hermes's catalog (the Claude plugin, the language pack) at the versions that
    release pins, and the built-ins a new thinny brings (the packages and plugins it gives every
-   instance), which do not wait for a new release. It updates one instance at a time and stops at
-   the first failure; the next run finishes the job.
+   instance), which do not wait for a new release. By default it updates one instance at a time
+   and stops at the first failure; the next run finishes the job.
 3. Does the same for WebUI's stable releases, on the instances that use it. WebUI restarts
    with every gateway restart, which a new Hermes needs.
 4. Whatever came of steps 2 and 3, updates Claude Code and deletes the scheduled jobs' sessions
@@ -786,6 +786,32 @@ thinny update --all --dry-run   # only report what --all would do to Hermes, Web
 - A gateway restart waits for a reply in progress, but cuts off scheduled jobs. Keep them away
   from the nightly run.
 - The update never reboots the server.
+
+### Two instances at a time
+
+Set `parallel_updates = true` under `[hermes]` only if two instances can be disrupted at once.
+It applies to step 2 of a **new nightly rollout**. The first instance that needs work (in port
+order) must finish alone. After that, each time an instance finishes installing, restarting
+(including WebUI), passing its checks and refreshing prompts, another can start, even while its
+neighbour waits for a reply. The backup still has to succeed first when enabled. Manual updates,
+repairs and separate WebUI releases stay serial.
+
+Allow CPU, disk and RAM for two builds alongside normal use. Before overlapping them, thinny checks
+that available memory covers both containers' full live or temporary installation limits, whichever
+are higher, plus 2 GiB for the host. Unknown limits, insufficient room or a memory
+boost left over from an earlier install mean updating one at a time. This is a check, not a reservation.
+
+On failure thinny stops starting new updates and lets those already started finish. A slow failure can
+be detected after several others have finished. Even a failed prompt refresh stops new starts, but
+doesn't by itself cause a reinstall. The next run repairs incomplete instances first, at the same
+release, before moving on. While repairs are owed, leave settings and gateways alone; thinny defers
+its own update and skips maintenance on unfinished instances.
+
+If the log names `/run/thinny-update-pool`, a command may still be running inside a container after
+thinny stopped. Don't retry or remove the file while an update or its commands may still be running.
+The safest recovery is to reboot the server, then let the next nightly run finish. Only if you've
+verified that all those commands have ended can you remove that file instead. **Keep**
+`/var/lib/thinny/update-unfinished`: it records the release and the instances to repair.
 
 ## Backups
 
