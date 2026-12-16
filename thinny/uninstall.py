@@ -73,8 +73,7 @@ def run() -> None:
     if host.CADDYFILE.exists() and render.HEADER in host.CADDYFILE.read_text():
         system.run(["systemctl", "disable", "--now", "caddy"])
         host.CADDYFILE.unlink()
-    profiles = system.run(["incus", "profile", "list", "--format", "csv", "--columns", "n"]).stdout.splitlines()
-    if render.PROFILE in profiles:
+    if render.PROFILE in instances.names("profile", "list"):
         system.run(["incus", "profile", "delete", render.PROFILE])
     for pool in instances.pool_sizes():   # also one an add or a move here left without its instance
         system.run(["incus", "storage", "delete", pool])

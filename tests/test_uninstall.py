@@ -61,7 +61,9 @@ class Server:
         if cmd[:3] == ["incus", "delete", "--force"]:
             del self.containers[cmd[3]]
         elif cmd[:3] == ["incus", "profile", "list"]:
-            return "default\n" + "thinny-instance\n" * self.profile, 0
+            assert cmd[3:] == ["--format", "json"]
+            profiles = ["default", "thinny-instance-other"] + ["thinny-instance"] * self.profile
+            return json.dumps([{"name": name} for name in profiles]), 0
         elif cmd[:3] == ["incus", "profile", "delete"]:
             self.profile = False
         elif cmd[:3] == ["incus", "storage", "list"]:   # as JSON
@@ -232,7 +234,7 @@ def test_an_install_that_stopped_before_setup_is_removed(server):
         path.unlink()
     srv.containers, srv.served, srv.table, srv.profile, srv.pools = {}, set(), False, False, set()
     assert cli.main(["uninstall"]) == 0
-    assert srv.calls == ["tailscale serve status --json", "incus profile list --format csv --columns n",
+    assert srv.calls == ["tailscale serve status --json", "incus profile list --format json",
                          "incus storage list --format json", "systemctl daemon-reload", "nft list tables"]
     assert thinny_files() == []
 
@@ -283,6 +285,8 @@ def test_nothing_is_removed_while_another_thinny_runs(server, lock):
     ("tailscale serve status --json", ("", 1)),
     ("tailscale serve status --json", ("<html>", 0)),           # not JSON
     ("incus profile list", ("", 1)),
+    ("incus profile list", ("", 0)),
+    ("incus profile list", ('[{"name": "thinny-instance"}, {}]', 0)),
     ("incus profile delete thinny-instance", ("", 1)),         # e.g. a container of the admin's uses it
     ("incus storage list", ("", 1)),
     ("nft list tables", ("", 1)),

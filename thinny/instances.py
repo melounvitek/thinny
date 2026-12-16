@@ -114,6 +114,23 @@ def url_for(s: Settings, inst: Instance) -> str:
 
 # ---------- pieces ----------
 
+def names(*args: str) -> set[str]:
+    """Incus 6.0.0 lacks --columns on several lists. Validate the whole list before any cleanup;
+    don't include JSON in errors as it can contain private configuration."""
+    cmd = ["incus", *args, "--format", "json"]
+    result = run(cmd, check=False)
+    if result.returncode:
+        raise CommandError(f"{' '.join(cmd)} -> exit {result.returncode}")
+    try:
+        rows = json.loads(result.stdout)
+    except ValueError:
+        rows = None
+    if not isinstance(rows, list) or not all(isinstance(row, dict) and isinstance(row.get("name"), str)
+                                             and row["name"] and "/" not in row["name"] for row in rows):
+        raise CommandError(f"{' '.join(cmd)}: expected a list of named objects")
+    return {row["name"] for row in rows}
+
+
 def container_state(name: str) -> str | None:
     """RUNNING, STOPPED, ... or None when there is no such container."""
     out = run(["incus", "list", "--format", "csv", "--columns", "s", f"^{name}$"]).stdout.strip()
