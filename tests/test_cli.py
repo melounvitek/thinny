@@ -46,12 +46,14 @@ def test_pool_repair_precedes_a_self_update_that_would_run_setup(server):
     assert "thinny" not in calls
 
 
-def test_an_uncertain_guest_command_blocks_self_update_and_setup(server):
+def test_an_uncertain_guest_command_blocks_mutations_but_not_backup_or_dry_run(server, capsys):
     _, calls = server
     update.POOL_ACTIVE.touch()
-    assert cli.main(["update"]) == 1
-    assert cli.main(["setup"]) == 1
+    for args in (["update"], ["setup"], ["config", "apply"], ["instance", "restart"]):
+        assert cli.main(args) == 1
+        assert "reboot" in capsys.readouterr().err
     assert "thinny" not in calls
+    assert cli.main(["backup", "--scheduled"]) == 0  # backups disabled on this server
     assert cli.main(["update", "--all", "--dry-run"]) == 0
 
 

@@ -455,6 +455,63 @@ def test_only_confirmed_command_exits_allow_same_boot_repair(server, fleet, monk
     assert not update.POOL_ACTIVE.exists()
 
 
+def test_even_a_swallowed_lost_guest_exit_prevents_publication(server, fleet, monkeypatch):
+    s, reg = fleet
+    server.commits.update(dict.fromkeys(reg.instances, "c2"))
+    for inst in reg.current():
+        inst.built_ins = render.BUILT_INS
+    update.UNFINISHED.write_text("v2 c2 @pool bob\n")
+    monkeypatch.setattr(system, "run_bytes", lambda *a, **kw: (1, b"", b"connection lost"))
+
+    def refresh(s, inst):
+        try:
+            system.as_user(inst.name, ["hermes", "sessions", "refresh-prompts"])
+        except CommandError:  # normally best effort
+            return False
+        return True
+
+    monkeypatch.setattr(instances, "_gateway_up", refresh)
+    assert update.run(s, reg) == 1
+    assert update.POOL_ACTIVE.exists() and not update.pool_repairs()
+    assert update.UNFINISHED.exists() and server.release == ("v1", "c1")
+    assert not server.pruned and not server.claude
+
+
+def test_a_boost_left_after_the_canary_keeps_the_rest_serial(server, fleet, monkeypatch):
+    s, reg = fleet
+    instances.MEMORY_PENDING.mkdir()
+
+    def install(s, name, commit, enable):
+        if name == "alice":
+            (instances.MEMORY_PENDING / name).touch()
+        assert update.pool_repairs() == [name]
+        server.install_hermes(s, name, commit, enable)
+
+    monkeypatch.setattr(instances, "install_hermes", install)
+    assert update.run(s, reg) == 0
+
+
+def test_a_failed_registry_write_does_not_forget_either_slot(server, fleet, monkeypatch):
+    s, reg = fleet
+    ready = threading.Barrier(2, timeout=5)
+
+    def restart(s, inst):
+        if inst.name in ("bob", "carol"):
+            ready.wait()
+        return server.restart(s, inst)
+
+    def save(self):
+        if "restart bob" in server.calls or "restart carol" in server.calls:
+            raise OSError("disk full")
+
+    monkeypatch.setattr(instances, "_gateway_up", restart)
+    monkeypatch.setattr(Registry, "save", save)
+    assert update.run(s, reg) == 1
+    assert update.pool_repairs() == ["bob", "carol"]
+    assert "restart bob" in server.calls and "restart carol" in server.calls
+    assert server.commits["dave"] == "c1" and server.release == ("v1", "c1")
+
+
 def test_a_hard_stop_during_serial_repair_keeps_the_retry_guard(server, fleet, monkeypatch):
     s, reg = fleet
     update.UNFINISHED.write_text("v2 c2 @pool bob alice\n")

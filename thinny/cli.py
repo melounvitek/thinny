@@ -265,6 +265,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if command == "uninstall":
             with lock(update.SELF_UPDATE_LOCK), lock():
+                update.check_pool_idle()
                 uninstall.run()
             return 0
         if command == "config edit":
@@ -273,6 +274,7 @@ def main(argv: list[str] | None = None) -> int:
                 if a.group == "none":
                     raise CommandError("'none' means no group; choose another name")
             with lock():  # before editing: a running update says so now, not after the edit
+                update.check_pool_idle()
                 if edit_config(a.group, a.instance, a.secrets) and not a.secrets:
                     apply.apply(load())
             return 0
@@ -301,21 +303,21 @@ def main(argv: list[str] | None = None) -> int:
         # Before the lock: the install.sh of a new thinny runs `thinny setup`.
         if command == "update" and not a.dry_run and (s.auto_update or not a.scheduled):
             # setup may restart a gateway whose new checkout hasn't finished installing.
-            if update.pool_repairs() or update.POOL_ACTIVE.exists():
+            if update.POOL_ACTIVE.exists() or update.pool_repairs():
                 if not (a.all or a.scheduled):
+                    update.check_pool_idle()
                     raise CommandError("finish the interrupted update with thinny update --all first")
-                new = False
             else:
                 new = update.update_thinny()
-            if not (a.all or a.scheduled):
-                return 0
-            if new:
-                os.execv(host.THINNY, [host.THINNY, *argv])   # on with the new code
+                if not (a.all or a.scheduled):
+                    return 0
+                if new:
+                    os.execv(host.THINNY, [host.THINNY, *argv])   # on with the new code
         with lock():
+            if command not in ("update", "backup", "backup init"):  # update handles it with its status
+                update.check_pool_idle()
             reg = Registry.load()
             if command == "setup":
-                if update.POOL_ACTIVE.exists():
-                    raise CommandError(update.POOL_WARNING)
                 apply.setup(s)
             elif command == "config apply":
                 apply.apply(s)

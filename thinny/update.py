@@ -34,6 +34,11 @@ POOL_WARNING = f"{POOL_ACTIVE}: a guest command may still be running; verify it 
 CRON_SESSION_DAYS = 30
 
 
+def check_pool_idle() -> None:
+    if POOL_ACTIVE.exists():
+        raise CommandError(POOL_WARNING)
+
+
 def unfinished() -> list[str]:
     try:
         return UNFINISHED.read_text().split()
@@ -53,8 +58,7 @@ def run(s: Settings, reg: Registry, *, dry_run: bool = False, manual: bool = Fal
         f"{' --dry-run' if dry_run else ''}")
     try:
         if not dry_run:
-            if POOL_ACTIVE.exists():
-                raise CommandError(POOL_WARNING)
+            check_pool_idle()
             for name in reg.instances:
                 instances.restore_memory(name)   # even when no release is due
         interrupted = unfinished()

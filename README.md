@@ -808,7 +808,8 @@ release, before moving on. While repairs are owed, leave settings and gateways a
 its own update and skips maintenance on unfinished instances.
 
 If the log names `/run/thinny-update-pool`, a command may still be running inside a container after
-thinny stopped. Don't retry or remove the file while an update or its commands may still be running.
+thinny stopped. This blocks retries and other changes to instances, not the backup. Don't remove the
+file while an update or its commands may still be running.
 The safest recovery is to reboot the server, then let the next nightly run finish. Only if you've
 verified that all those commands have ended can you remove that file instead. **Keep**
 `/var/lib/thinny/update-unfinished`: it records the release and the instances to repair.
