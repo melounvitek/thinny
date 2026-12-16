@@ -360,7 +360,8 @@ def test_only_fresh_nights_with_room_for_both_boosts_overlap(server, fleet, monk
     if reason == "resume":
         update.UNFINISHED.write_text("v2 c2 @pool bob\n")
     if reason == "low":
-        update.MEMINFO.write_text(f"MemAvailable: {12 * 2**20 - 1} kB\n")
+        # MemAvailable can include both instances' file cache. Don't count those bytes twice.
+        update.MEMINFO.write_text(f"MemAvailable: {14 * 2**20 - 1} kB\n")
     if reason == "missing":
         update.MEMINFO.unlink()
     if reason in ("unlimited", "override"):
@@ -380,6 +381,35 @@ def test_only_fresh_nights_with_room_for_both_boosts_overlap(server, fleet, monk
     monkeypatch.setattr(instances, "ensure_packages", packages)
     assert update.run(s, reg, manual=reason == "manual") == 0
     assert [c.split()[0] for c in server.calls] == ["packages", "account", "install", "restart"] * 4
+
+
+def test_a_failed_preflight_still_checkpoints_the_in_flight_update(server, fleet, monkeypatch):
+    s, reg = fleet
+    reg.get("carol").built_ins = render.BUILT_INS
+    server.commits["bob"] = "c2"
+    reg.get("bob").built_ins = "old"
+
+    def installed(name):
+        if name == "carol":
+            raise CommandError("carol: no checkout")
+        return server.commits[name]
+
+    monkeypatch.setattr(instances, "installed_commit", installed)
+    assert update.run(s, reg) == 1
+    assert "carol: no checkout" in server.status()["detail"]
+    assert "restart bob" in server.calls and "packages dave" not in server.calls
+    assert reg.get("bob").built_ins == render.BUILT_INS and not update.pool_repairs()
+
+
+def test_a_builtin_only_rollout_skips_current_instances_and_checks_the_first_needed_one(server, fleet):
+    s, reg = fleet
+    server.release = "v2", "c2"
+    server.commits = dict.fromkeys(reg.instances, "c2")
+    server.broken = {"carol"}
+    instances.mark_restart(["bob"])
+    assert update.run(s, reg) == 1
+    assert server.calls == ["restart bob", "packages carol", "account carol"]
+    assert update.pool_repairs() == ["carol"]
 
 
 @pytest.mark.parametrize("outcome", ["timeout", "lost", "too_large", "failure"])

@@ -184,8 +184,8 @@ def room_for_pair(s: Settings, running: str, candidate: str) -> bool:
         needed = 2 * 2**30
         for name in (running, candidate):
             group = instances.CGROUPS / f"lxc.payload.{name}"
-            limit = max(int((group / "memory.max").read_text()), s.container_update_memory_mb * 2**20)
-            needed += max(0, limit - int((group / "memory.current").read_text()))
+            # Don't subtract memory.current: its file cache may already count towards MemAvailable.
+            needed += max(int((group / "memory.max").read_text()), s.container_update_memory_mb * 2**20)
         for line in MEMINFO.read_text().splitlines():
             if line.startswith("MemAvailable:"):
                 return int(line.split()[1]) * 1024 >= needed
@@ -222,17 +222,23 @@ def parallel_rollout(s: Settings, reg: Registry, tag: str, commit: str, active: 
         candidate = None
         while True:
             while not stop.is_set() and len(running) < (1 if canary or serial else 2):
-                candidate = candidate or next(todo, None)
+                try:
+                    candidate = candidate or next(todo, None)
+                except Exception as e:  # probing a checkout failed; still collect the other slot
+                    failures.append(str(e) or type(e).__name__)
+                    stop.set()
+                    break
                 if candidate is None or stop.is_set():
                     break
                 if running and not room_for_pair(s, outstanding[0], candidate.name):
                     log("not enough memory confirmed for two updates; continuing one at a time")
                     serial = True
                     break
-                if stop.is_set():
+                checkpoint(tag, commit, [*outstanding, candidate.name])
+                if stop.is_set():  # a peer failed during the memory check or checkpoint
+                    checkpoint(tag, commit, outstanding)
                     break
                 outstanding.append(candidate.name)
-                checkpoint(tag, commit, outstanding)
                 running[workers.submit(contextvars.copy_context().run, update_one, candidate)] = candidate
                 candidate = None
             if not running:
