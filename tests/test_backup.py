@@ -368,7 +368,7 @@ def server(nas, incus, tmp_path, monkeypatch):
     nas.server = incus
 
     def run(cmd, **kw):
-        if "--project" in cmd or cmd[1:3] == ["project", "list"]:
+        if "--project" in cmd or cmd[1:3] in (["project", "list"], ["snapshot", "list"]):
             return nas.run(cmd, **kw)
         return incus.run(cmd, **kw)
 
@@ -475,7 +475,7 @@ def incremental(server, nas, incus, monkeypatch, tmp_path):
         if cmd[:2] == ['incus', 'snapshot']:
             op, name = cmd[2:4]
             if op == 'list':
-                return '\n'.join(snap for who, snap in nas.snapshots if who == name), '', 0
+                return nas.listing(cmd, (snap for who, snap in nas.snapshots if who == name))
             snap = cmd[4]
             path = tmp_path / f'storage-pools/thinny-{name}/containers-snapshots' / name / snap
             if op == 'delete':
@@ -565,6 +565,33 @@ def test_a_snapshot_created_before_an_error_is_cleaned_immediately(incremental, 
     nas.answer = late_error
     assert backup.create(incremental, server) == 1
     assert not nas.snapshots and not nas.archives
+
+
+def test_snapshot_names_are_bare_exact_and_scoped_to_the_instance(incremental, nas):
+    nas.snapshots.update({('alice', 'thinny-backup-other'), ('bob', 'thinny-backup')})
+    assert not backup.has_snapshot('alice')
+    assert backup.has_snapshot('bob')
+
+
+@pytest.mark.parametrize('cleanup', [False, True])
+@pytest.mark.parametrize('output, code', [('', 0), ('null', 0), ('{}', 0), ('[{"name":"alice/thinny-backup"}]', 0),
+                                          ('[{"name":"thinny-backup"}, {"config":"private"}]', 0), ('private', 1)])
+def test_a_failed_snapshot_list_blocks_creation_and_cleanup(incremental, server, nas, cleanup, output, code):
+    if cleanup:
+        backup.checkpoint({'name': 'alice', 'uuid': 'original-alice'}, backup.SNAPSHOT_MARKER)
+    original = nas.answer
+
+    def fail(cmd, env, cwd=None):
+        if cmd[:3] == ['incus', 'snapshot', 'list']:
+            return output, 'private', code
+        return original(cmd, env, cwd)
+
+    nas.answer = fail
+    assert backup.create(incremental, server) == 1
+    assert backup.SNAPSHOT_MARKER.exists() == cleanup
+    assert not nas.ran('incus snapshot create') and not nas.ran('incus snapshot delete')
+    assert not nas.ran('incus export') and not nas.archives
+    assert 'private' not in backup.STATUS_FILE.read_text()
 
 
 def test_a_snapshot_without_a_matching_checkpoint_is_never_deleted(incremental, server, nas):

@@ -262,7 +262,7 @@ def create(s: Settings, reg: Registry, scheduled: bool = False) -> int:
 
 
 def has_snapshot(name: str) -> bool:
-    return SNAPSHOT in run(["incus", "snapshot", "list", name, "--format", "csv", "--columns", "n"]).stdout.splitlines()
+    return SNAPSHOT in instances.names("snapshot", "list", name)
 
 
 def cleanup_snapshot() -> None:
