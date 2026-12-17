@@ -1046,6 +1046,25 @@ def test_an_incomplete_tree_stays_isolated_and_retry_starts_over(server, nas, in
     assert not nas.projects and chats(incus, 'alice') == "alice's chats"
 
 
+def test_single_resume_rechecks_before_stopping(server, nas, incus, monkeypatch):
+    backup.create(S, server)
+    checkpoint = backup.checkpoint
+
+    def interrupt(marker):
+        checkpoint(marker)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(backup, 'checkpoint', interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        backup.restore(S, server, 'alice')
+    assert backup.restore_marker()['step'] == 'stop'
+    archive = nas.archives[backup.restore_marker()['archive']]
+    archive['comment'] = json.dumps({'format': 'files-v3'})
+    with pytest.raises(CommandError, match='unsupported backup format'):
+        backup.restore(S, server, 'alice')
+    assert not incus.ran('incus stop')
+
+
 def test_a_restore_cut_short_goes_on_where_it_stopped(server, nas, incus):
     backup.create(S, server)
     nas.down = False
@@ -1307,6 +1326,41 @@ def test_after_an_unfinished_update_every_instance_goes_to_its_release(server, n
     backup.restore_all(S, new_server(incus, tmp_path))
     assert host.RELEASE_FILE.read_text() == "v3 c3\n" and not update.UNFINISHED.exists()
     assert host.WEBUI_RELEASE_FILE.read_text() == "w3 d3\n" and not update.UNFINISHED_WEBUI.exists()
+
+
+def test_resume_checks_tools_but_counts_space_only_after_removing_the_old_import(old_server, nas, incus, tmp_path,
+                                                                               monkeypatch):
+    archive = nas.archives[f'{old_server}.instance.alice']
+    data = archive['data']
+    archive['data'] = b'cut off'
+    with pytest.raises(CommandError, match='incus import'):
+        backup.restore_all(S, new_server(incus, tmp_path))
+    archive['data'] = data
+    monkeypatch.setattr(backup.instances, 'SERVER_DISK', str(tmp_path))
+    stage = backup.restore_marker()['stage']
+    scratch = backup.scratch(stage)
+    scratch.mkdir()
+
+    # The killed attempt left both a private extraction and an Incus project taking up disk.
+    def usage(path):
+        room = 0 if stage in nas.projects or scratch.exists() else 70
+        return types.SimpleNamespace(total=200 * 2**30, free=room * 2**30)
+
+    monkeypatch.setattr(shutil, 'disk_usage', usage)
+    bob = nas.archives[f'{old_server}.instance.bob']
+    before = bob['comment']
+    tree = {'entries': 2, 'bytes': 0, 'sha256': 'a' * 64, 'whiteouts': 1}
+    bob['comment'] = json.dumps(json.loads(before) | {'format': 'files-v2', 'tree': tree, 'index': 'b' * 64})
+    with monkeypatch.context() as missing:
+        def fail():
+            raise CommandError('missing setpriv')
+        missing.setattr(backup.backup_files, 'require_support', fail)
+        with pytest.raises(CommandError, match='missing setpriv'):
+            backup.restore_all(S, Registry.load())
+    assert stage in nas.projects and scratch.exists() and len(nas.applied) == 1
+    bob['comment'] = before
+    backup.restore_all(S, Registry.load())
+    assert not nas.projects and not scratch.exists() and not backup.RESTORE.exists()
 
 
 def test_a_restore_of_everything_cut_short_goes_on_where_it_stopped(old_server, nas, incus, tmp_path):

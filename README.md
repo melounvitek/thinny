@@ -921,11 +921,11 @@ before relying on it. Check the restored containers, including files deleted fro
   instant, also traced). A read error, borg warning or unsupported software version fails the run
   instead. Neither format guarantees inode flags such as immutable, append-only, nodump or no-CoW;
   don't rely on them after restore.
-- Both file formats need extra free space and inodes under `/var/lib/incus` to restore. Budget two uncompressed
-  copies (private extraction and Incus upload), file and directory overhead and pool growth, above the
-  last 10% of the disk. Counting sparse files at full size can refuse a restore that would fit. The
-  estimate doesn't guarantee space, especially with concurrent writes or shared extents. A retry removes
-  the unfinished extraction first. The safety copy before a single restore is still a native export.
+- Restoring either file format needs free space and inodes under `/var/lib/incus`. Budget two
+  uncompressed copies (private extraction and Incus upload), file and directory overhead and pool
+  growth, above the last 10% of the disk. Counting sparse files at full size can refuse a restore that
+  would fit. The estimate doesn't guarantee space, especially with concurrent writes or shared extents.
+  A retry removes unfinished staging first. The safety copy before a single restore is still native.
 - Leave room on the instance's disk too. Restoring from files preserves sparse file contents but may
   write out empty regions that share a borg chunk with data. Compression helps, but the restored files
   can take more space.

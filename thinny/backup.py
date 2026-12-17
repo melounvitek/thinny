@@ -78,8 +78,8 @@ def borg(s: Settings, *args: str, passphrase: str | None = None, cache: str = ""
     env = borg_env(s, passphrase)
     if cache:
         env["BORG_FILES_CACHE_SUFFIX"] = cache
-    prefix = backup_files.EXTRACT_POLICY if restrict else []
-    return run([*prefix, "borg", args[0], "--lock-wait", LOCK_WAIT, *args[1:]], env=env, **kw)
+    policy = backup_files.EXTRACT_POLICY if restrict else []
+    return run([*policy, "borg", args[0], "--lock-wait", LOCK_WAIT, *args[1:]], env=env, **kw)
 
 
 def init(s: Settings) -> None:
@@ -427,7 +427,7 @@ def list_backups(s: Settings) -> None:
         print(f"{name}  {name.split('.')[1]} as it was before a restore")
 
 
-def restore_info(s: Settings, archive_name: str, name: str) -> dict:
+def restore_info(s: Settings, archive_name: str, name: str, *, check_space: bool = True) -> dict:
     info = json.loads(borg(s, "info", "--json", f"::{archive_name}", timeout=600).stdout)["archives"][0]
     details = json.loads(info["comment"])
     size = info["stats"]["original_size"]
@@ -436,7 +436,8 @@ def restore_info(s: Settings, archive_name: str, name: str) -> dict:
     if "format" not in details:
         if "tree" in details or "index" in details:
             raise CommandError(f"{archive_name}: missing backup format")
-        check_room(name, size, "restore")
+        if check_space:
+            check_room(name, size, "restore")
     elif details["format"] in ("files-v1", "files-v2"):
         backup_files.require_support()
         tree = details.get("tree")
@@ -451,8 +452,10 @@ def restore_info(s: Settings, archive_name: str, name: str) -> dict:
                         for h in (tree["sha256"], details.get("index"))) or
                 type(details.get("disk_gb")) is not int or details["disk_gb"] < 1 or
                 not isinstance(details.get("built_ins"), str) or not isinstance(release, list) or
-                len(release) != 2 or not all(isinstance(s, str) for s in release)):
+                len(release) != 2 or not all(isinstance(part, str) for part in release)):
             raise CommandError(f"{archive_name}: invalid {details['format']} metadata")
+        if not check_space:
+            return details
         # Don't count on compression, sparse extraction or tar freeing files as it goes. Budget directory
         # blocks, xattrs and pax headers, and room for the instance's sparse pool file to grow on import.
         tree_size = max(size, tree["bytes"]) + 16384 * tree["entries"] + 2**24
@@ -764,9 +767,6 @@ def restore_all(s: Settings, reg: Registry, source: str | None = None) -> None:
         if run_name not in complete:
             raise CommandError(f"no complete backup {source} (see thinny backup list)" if source else "no backup yet")
         marker = {"name": None, "run": run_name, "step": "files", "verified": {}}
-    elif (stage := marker.get("stage")) and scratch(stage).exists():
-        # Don't count an interrupted extraction against the space required to stage it again.
-        shutil.rmtree(scratch(stage))
     if marker["step"] == "files":
         with server_files(s, marker["run"]) as root:
             if fresh:
@@ -800,7 +800,9 @@ def restore_all(s: Settings, reg: Registry, source: str | None = None) -> None:
         elif backed_up and f"{run_name}.instance.{name}" not in names:
             raise CommandError(f"{run_name} now lacks {name}'s backup")
         elif backed_up and not fresh:
-            restore_info(s, f"{run_name}.instance.{name}", name)   # recheck before apply on resume
+            # Recheck tools and formats before apply. With a leftover stage, only import_container
+            # can measure space accurately, after removing both the extraction and the Incus import.
+            restore_info(s, f"{run_name}.instance.{name}", name, check_space="stage" not in marker)
     apply.apply(s)   # firewall, profile and units as the restored config.toml says, before any container starts
     for inst in sorted(reg.instances.values(), key=lambda inst: inst.port):
         if not members.get(inst.name):
