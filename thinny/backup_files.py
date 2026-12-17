@@ -1,4 +1,4 @@
-"""The files-v1 instance archive: a read-only Incus snapshot and its portable import index."""
+"""File archives: a read-only Incus snapshot and its portable import index."""
 
 import hashlib
 import importlib.util
@@ -50,15 +50,33 @@ class Native(CommandError):
     """An unsupported tree, never a read error. Decide before starting borg."""
 
 
-def manifest(folder: Path, *, snapshot: bool = False) -> dict:
+def portable_xattr(key: str, value: bytes, st: os.stat_result) -> bool:
+    # Only the tested userxattr shapes. In particular a nonempty origin can encode a file handle
+    # into the old filesystem. Matching its bytes doesn't mean that copied layers will still work.
+    if key.startswith("trusted."):
+        return False
+    if not key.startswith("user.overlay."):
+        return True
+    if stat.S_ISDIR(st.st_mode):
+        return (key == "user.overlay.opaque" and value in (b"y", b"x") or
+                key == "user.overlay.impure" and value == b"y" or
+                key == "user.overlay.uuid" and len(value) == 16 or
+                key == "user.overlay.origin" and not value)
+    return stat.S_ISREG(st.st_mode) and not value and (
+        key == "user.overlay.origin" or key == "user.overlay.whiteout" and not st.st_size)
+
+
+def manifest(folder: Path, *, snapshot: bool = False, whiteouts: dict | None = None) -> dict:
     """Compare a snapshot and the stopped import, without reading regular file contents on backup nights.
-    Incus manages the volume directory itself and rewrites backup.yaml. Include templates and metadata too."""
+    Incus manages the volume directory itself and rewrites backup.yaml. Include templates and metadata too.
+    Pass an empty dict to allow files-v2 whiteouts. Without any whiteouts keep the exact v1 digest."""
     digest = hashlib.sha256()
     links = {}
-    entries = size = 0
+    entries = size = devices = 0
+    portable = True
 
     def visit(path: bytes, relative: bytes, depth: int):
-        nonlocal entries, size
+        nonlocal entries, size, devices, portable
         st = os.lstat(path)
         # A nested btrfs subvolume has its own device, or leaves an empty placeholder in the snapshot.
         # Inode 256 alone can be an ordinary directory when checking extraction on ext4.
@@ -69,19 +87,29 @@ def manifest(folder: Path, *, snapshot: bool = False) -> dict:
         if depth >= 480 or len(relative) > 3500:   # borg recursion, PATH_MAX including staging prefixes
             raise Native("deep or long paths")
         if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
-            raise Native("special files")
+            if not (whiteouts is not None and stat.S_ISCHR(st.st_mode) and st.st_rdev == 0 and
+                    relative.startswith(b"rootfs/") and st.st_nlink == 1):
+                raise Native("special files")
         if not 0 <= st.st_mtime < 2**33 or st.st_size >= 2**44:
             raise Native("outside staging filesystem limits")
         attrs = []
         for key in sorted(os.listxattr(path, follow_symlinks=False)):
             if not key.isascii() or not key.isprintable() or "=" in key:
                 raise Native("non-portable extended attribute name")
-            attrs.append((key, os.getxattr(path, key, follow_symlinks=False)))
+            value = os.getxattr(path, key, follow_symlinks=False)
+            if whiteouts is not None and not portable_xattr(key, value, st):
+                portable = False
+            attrs.append((key, value))
         if sum(32 + len(k) + len(v) for k, v in attrs) > 3000:
             raise Native("large extended attributes")
         link = None
         length = 0
-        if stat.S_ISLNK(st.st_mode):
+        if stat.S_ISCHR(st.st_mode):
+            if attrs:
+                raise Native("whiteout attributes")
+            devices += 1
+            digest.update(repr((st.st_rdev, st.st_nlink)).encode())
+        elif stat.S_ISLNK(st.st_mode):
             if st.st_nlink != 1:
                 raise Native("hardlinked symlink")
             link = os.readlink(path)
@@ -110,7 +138,14 @@ def manifest(folder: Path, *, snapshot: bool = False) -> dict:
     for child in sorted(os.listdir(base)):
         if child != b"backup.yaml":
             visit(base + b"/" + child, child, 1)
-    return {"entries": entries, "bytes": size, "sha256": digest.hexdigest()}
+        elif not stat.S_ISREG(os.lstat(base + b"/backup.yaml").st_mode):
+            raise Native("unexpected Incus metadata")
+    tree = {"entries": entries, "bytes": size, "sha256": digest.hexdigest()}
+    if devices:
+        if not portable:
+            raise Native("unsupported overlay metadata")
+        tree["whiteouts"] = devices
+    return tree
 
 
 def index(path: Path, name: str, uuid: str) -> str:

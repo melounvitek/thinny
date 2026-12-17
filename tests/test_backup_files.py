@@ -1,6 +1,7 @@
 import os
 import shutil
 import socket
+import stat
 import types
 
 import pytest
@@ -98,6 +99,95 @@ def test_manifest_checks_the_whole_tree_without_reading_payloads(tmp_path):
     shutil.copy2(root / 'file', root / 'link')
     os.utime(root, ns=(stamp, stamp))
     assert files.manifest(tmp_path) != manifest
+
+
+def test_v1_checksum_is_unchanged_when_checking_for_whiteouts(tmp_path, monkeypatch):
+    root = tmp_path / 'rootfs'
+    root.mkdir()
+    original = os.lstat
+
+    def fixed(path, **kw):
+        st = original(path, **kw)
+        if path == os.fsencode(root):
+            return types.SimpleNamespace(st_mode=0o40755, st_dev=st.st_dev, st_ino=st.st_ino, st_uid=1000, st_gid=1000,
+                                         st_mtime_ns=1234567890123456789, st_mtime=1234567890, st_size=0)
+        return st
+
+    monkeypatch.setattr(os, 'lstat', fixed)
+    monkeypatch.setattr(os, 'listxattr', lambda *args, **kw: [])
+    assert files.manifest(tmp_path, snapshot=True, whiteouts={}) == {
+        'entries': 1, 'bytes': 0, 'sha256': 'ea0a94ea09825156035518238207a2513c27c564d13fa938874edd4da22f4318'}
+
+
+@pytest.fixture
+def devices(monkeypatch):
+    # Model device metadata on ordinary files. No privileges or real device nodes on the test host.
+    nodes = {}
+    original = os.lstat
+
+    def lstat(path, **kw):
+        st = original(path, **kw)
+        if st.st_ino not in nodes:
+            return st
+        mode, dev = nodes[st.st_ino]
+        fields = {k: getattr(st, k) for k in ('st_dev', 'st_ino', 'st_nlink', 'st_uid', 'st_gid', 'st_mtime',
+                                              'st_mtime_ns', 'st_size')}
+        return types.SimpleNamespace(**fields, st_mode=mode, st_rdev=dev)
+    monkeypatch.setattr(os, 'lstat', lstat)
+
+    def make(path, mode=stat.S_IFCHR, dev=0):
+        path.touch()
+        nodes[path.stat().st_ino] = mode, dev
+        return path
+    return make
+
+
+def test_exact_whiteouts_are_bound_to_the_tree_and_strictly_v2(tmp_path, devices):
+    root = tree(tmp_path)
+    node = devices(root / 'gone')
+    before = files.manifest(tmp_path, snapshot=True, whiteouts={})
+    assert before['whiteouts'] == 1 and before['bytes'] == 4
+    assert files.manifest(tmp_path, whiteouts={}) == before
+    with pytest.raises(files.Native):
+        files.manifest(tmp_path)
+    os.setxattr(node, 'user.note', b'x')
+    with pytest.raises(files.Native):
+        files.manifest(tmp_path, snapshot=True, whiteouts={})
+
+
+@pytest.mark.parametrize('path, mode, dev', [('rootfs/node', stat.S_IFCHR, 1), ('rootfs/node', stat.S_IFBLK, 0),
+                                             ('templates', stat.S_IFCHR, 0), ('backup.yaml', stat.S_IFCHR, 0)])
+def test_no_other_devices_are_allowed(tmp_path, devices, path, mode, dev):
+    tree(tmp_path)
+    devices(tmp_path / path, mode, dev)
+    for snapshot in (True, False):
+        with pytest.raises(files.Native):
+            files.manifest(tmp_path, snapshot=snapshot, whiteouts={})
+
+
+@pytest.mark.parametrize('attr, value, directory, accepted', [
+    ('impure', b'y', True, True), ('uuid', bytes(range(16)), True, True), ('origin', b'', True, True),
+    ('origin', b'', False, True), ('opaque', b'y', True, True), ('opaque', b'x', True, True),
+    ('whiteout', b'', False, True), ('origin', b'handle', False, False), ('upper', b'x', True, False),
+    ('metacopy', b'', False, False), ('redirect', b'/elsewhere', True, False), ('opaque', b'y', False, False),
+    ('uuid', b'short', True, False), ('whiteout', b'value', False, False), ('opaque', b'z', True, False),
+])
+def test_overlay_metadata_only_limits_v2(tmp_path, devices, attr, value, directory, accepted):
+    root = tree(tmp_path)
+    target = root if directory else root / 'a'
+    if not directory:
+        target.touch()
+    os.setxattr(target, 'user.overlay.' + attr, value)
+    assert files.manifest(tmp_path, snapshot=True, whiteouts={}) == files.manifest(tmp_path)
+    devices(root / 'z')
+    if accepted:
+        expected = files.manifest(tmp_path, snapshot=True, whiteouts={})
+        assert expected == files.manifest(tmp_path, whiteouts={})
+        os.removexattr(target, 'user.overlay.' + attr)
+        assert files.manifest(tmp_path, whiteouts={}) != expected
+    else:
+        with pytest.raises(files.Native):
+            files.manifest(tmp_path, snapshot=True, whiteouts={})
 
 
 def test_large_attributes_need_a_native_export(tmp_path):
