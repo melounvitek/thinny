@@ -11,6 +11,10 @@ from pathlib import Path
 from . import render
 from .system import CommandError, run
 
+# Borg creates special files before we can verify extraction. Linux exempts only character 0:0
+# among device nodes from CAP_MKNOD. Never retry unrestricted.
+EXTRACT_POLICY = ["setpriv", "--no-new-privs", "--bounding-set=-mknod", "--inh-caps=-mknod", "--ambient-caps=-mknod"]
+
 
 def require_support() -> None:
     os_info = platform.freedesktop_os_release()
@@ -34,6 +38,12 @@ def require_support() -> None:
                            "stable patches in the same series for borg and both Incus client and server.")
     if not importlib.util.find_spec("yaml"):
         raise CommandError("incremental backups require python3-yaml")
+    try:
+        version = run([*EXTRACT_POLICY, "tar", "--version"]).stdout
+    except (OSError, CommandError) as e:
+        raise CommandError("file backups need setpriv with capability support and GNU tar") from e
+    if not version.startswith("tar (GNU tar)"):
+        raise CommandError("file backups require GNU tar")
 
 
 class Native(CommandError):

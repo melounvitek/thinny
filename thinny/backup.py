@@ -24,6 +24,7 @@ import secrets
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -72,11 +73,13 @@ def borg_env(s: Settings, passphrase: str | None = None) -> dict[str, str]:
             "BORG_PASSPHRASE": secret(PASSPHRASE) if passphrase is None else passphrase}
 
 
-def borg(s: Settings, *args: str, passphrase: str | None = None, cache: str = "", **kw) -> subprocess.CompletedProcess:
+def borg(s: Settings, *args: str, passphrase: str | None = None, cache: str = "", restrict: bool = False,
+         **kw) -> subprocess.CompletedProcess:
     env = borg_env(s, passphrase)
     if cache:
         env["BORG_FILES_CACHE_SUFFIX"] = cache
-    return run(["borg", args[0], "--lock-wait", LOCK_WAIT, *args[1:]], env=env, **kw)
+    prefix = backup_files.EXTRACT_POLICY if restrict else []
+    return run([*prefix, "borg", args[0], "--lock-wait", LOCK_WAIT, *args[1:]], env=env, **kw)
 
 
 def init(s: Settings) -> None:
@@ -644,10 +647,16 @@ def import_files(s: Settings, archive_name: str, stage: str, pool: str, details:
         container = root / "backup/container"
         container.mkdir(parents=True)
         borg(s, "extract", "--numeric-ids", "--sparse", "--noflags", f"::{archive_name}", cwd=container,
-             timeout=ARCHIVE_TIMEOUT)
+             restrict=True, timeout=ARCHIVE_TIMEOUT)
         index = container / "thinny-index.yaml"
-        if hashlib.sha256(index.read_bytes()).hexdigest() != details["index"]:
+        # Don't open a device, block on a FIFO or follow a link out of staging.
+        if not stat.S_ISREG(index.lstat().st_mode):
             raise CommandError(f"{archive_name}: wrong Incus index")
+        with os.fdopen(os.open(index, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or \
+                    hashlib.file_digest(f, "sha256").hexdigest() != details["index"]:
+                raise CommandError(f"{archive_name}: wrong Incus index")
         index.rename(root / "backup/index.yaml")
         if backup_files.manifest(container) != details["tree"]:
             raise CommandError(f"{archive_name}: incomplete extraction")

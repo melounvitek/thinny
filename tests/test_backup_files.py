@@ -33,7 +33,8 @@ from thinny.system import CommandError
 ])
 def test_files_support_depends_on_the_host_and_package_combination(monkeypatch, os_id, release, borg, incus, supported):
     monkeypatch.setattr(files.platform, "freedesktop_os_release", lambda: {"ID": os_id, "VERSION_ID": release})
-    versions = {"borg": f"borg {borg}\n", "incus": f"Client version: {incus}\nServer version: {incus}\n"}
+    versions = {"borg": f"borg {borg}\n", "incus": f"Client version: {incus}\nServer version: {incus}\n",
+                "setpriv": "tar (GNU tar) 1.35\n"}
     monkeypatch.setattr(files, "run", lambda cmd: types.SimpleNamespace(stdout=versions[cmd[0]]))
     monkeypatch.setattr(files.importlib.util, "find_spec", lambda name: name == "yaml")
     if not supported:
@@ -55,7 +56,8 @@ def test_files_support_depends_on_the_host_and_package_combination(monkeypatch, 
 ])
 def test_ubuntu_checks_both_incus_versions_independently(monkeypatch, client, server, supported):
     monkeypatch.setattr(files.platform, "freedesktop_os_release", lambda: {"ID": "ubuntu", "VERSION_ID": "26.04"})
-    versions = {"borg": "borg 1.4.4\n", "incus": f"Client version: {client}\nServer version: {server}\n"}
+    versions = {"borg": "borg 1.4.4\n", "incus": f"Client version: {client}\nServer version: {server}\n",
+                "setpriv": "tar (GNU tar) 1.35\n"}
     monkeypatch.setattr(files, "run", lambda cmd: types.SimpleNamespace(stdout=versions[cmd[0]]))
     monkeypatch.setattr(files.importlib.util, "find_spec", lambda name: name == "yaml")
     if supported:
