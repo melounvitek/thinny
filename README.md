@@ -34,7 +34,7 @@ Status: in development. Design notes: [`NOTES.md`](NOTES.md). Website, in Czech:
   write to (optional, see [Telegram](#telegram)).
 - **A mailbox per instance**, at any provider, or created for you at Purelymail, that the people you
   name can email and get replies from (optional, see [Email](#email)).
-- **One Hermes release**, with an optional nightly update that moves instances one at a time (see
+- **One Hermes release**, with an optional nightly update that moves instances one at a time by default (see
   [Updates](#updates)).
 - **Nightly backups** of every instance and of the server to another machine over SSH, encrypted and
   append-only, and restores of one instance or of everything on a new server (optional, see
@@ -760,8 +760,8 @@ Every night at `hermes.update_time`, after the [backup](#backups) when it is on,
    run, while GitHub lists that one), with the
    plugins from Hermes's catalog (the Claude plugin, the language pack) at the versions that
    release pins, and the built-ins a new thinny brings (the packages and plugins it gives every
-   instance), which do not wait for a new release. It updates one instance at a time and stops at
-   the first failure; the next run finishes the job.
+   instance), which do not wait for a new release. By default it updates one instance at a time
+   and stops at the first failure; the next run finishes the job.
 3. Does the same for WebUI's stable releases, on the instances that use it. WebUI restarts
    with every gateway restart, which a new Hermes needs.
 4. Whatever came of steps 2 and 3, updates Claude Code and deletes the scheduled jobs' sessions
@@ -786,6 +786,33 @@ thinny update --all --dry-run   # only report what --all would do to Hermes, Web
 - A gateway restart waits for a reply in progress, but cuts off scheduled jobs. Keep them away
   from the nightly run.
 - The update never reboots the server.
+
+### Two instances at a time
+
+Set `parallel_updates = true` under `[hermes]` only if two instances can be disrupted at once.
+It applies to step 2 of a **new nightly rollout**. The first instance that needs work (in port
+order) must finish alone. After that, each time an instance finishes installing, restarting
+(including WebUI), passing its checks and refreshing prompts, another can start, even while its
+neighbour waits for a reply. The backup still has to succeed first when enabled. Manual updates,
+repairs and separate WebUI releases stay serial.
+
+Allow CPU, disk and RAM for two builds alongside normal use. Before overlapping them, thinny checks
+that available memory covers both containers' full live or temporary installation limits, whichever
+are higher, plus 2 GiB for the host. Unknown limits, insufficient room or a memory
+boost left over from an earlier install mean updating one at a time. This is a check, not a reservation.
+
+On failure thinny stops starting new updates and lets those already started finish. A slow failure can
+be detected after several others have finished. Even a failed prompt refresh stops new starts, but
+doesn't by itself cause a reinstall. The next run repairs incomplete instances first, at the same
+release, before moving on. While repairs are owed, leave settings and gateways alone; thinny defers
+its own update and skips maintenance on unfinished instances.
+
+If the log names `/run/thinny-update-pool`, a command may still be running inside a container after
+thinny stopped. This blocks retries and other changes to instances, not the backup. Don't remove the
+file while an update or its commands may still be running.
+The safest recovery is to reboot the server, then let the next nightly run finish. Only if you've
+verified that all those commands have ended can you remove that file instead. **Keep**
+`/var/lib/thinny/update-unfinished`: it records the release and the instances to repair.
 
 ## Backups
 
@@ -836,17 +863,65 @@ thinny backup list     # the backups: each run, with its instances
   from an instant snapshot, then the server's settings, tokens, instances and access traces, and the
   certificate authority office PCs trust. Exports stay out.
 - It keeps 7 daily, 4 weekly and 6 monthly backups of each instance and of the server. A run that
-  failed or stopped halfway leaves nothing: the next run deletes what it left. A removed instance's
+  stopped before its server archive was published isn't offered for restore. The next successful run
+  deletes incomplete runs and checkpoints. A removed instance's
   backups go as the server's of the same runs are pruned.
 - **If the backup fails, the update waits** for one that works (`thinny update --all` does not). An
   active or disabled instance without its container fails it too. `thinny status` and `doctor` fail
   then, and when no backup worked for 36 hours. [`extras/nightly-watch`](extras/nightly-watch/) can
   watch it too (`thinny-backup`).
-- Each instance takes a few minutes, even with little changed (about 2.5 for 3 GB on a test server):
+- By default each instance takes a few minutes, even with little changed (about 2.5 for 3 GB on a test server):
   Incus exports it whole, to the server's disk, before borg reads it. When one does not fit there above
   the disk's last tenth, the backup fails. Only what changed goes over the network.
 - The [access trace](#access-trace) notes each backup as `incus export <name>`, so its users can see
   their data is backed up.
+
+### Incremental backups (experimental)
+
+For **large instances with few changes**. Native exports remain the default. File backups and their
+restores require `python3-yaml` and one of these combinations on the thinny server:
+
+| Server | borg | Incus |
+| --- | --- | --- |
+| Debian 13 | 1.4.x | 6.0.x |
+| Ubuntu 24.04 | 1.2.x from 1.2.8 | 6.0.x from 6.0.0 |
+| Ubuntu 26.04 | 1.4.x from 1.4.4 | 6.0.x from 6.0.5 |
+
+On Ubuntu, the minimum versions above were tested together. Later stable patches in the same series
+are accepted, not individually tested. The Incus client and server may differ in patch level; both must
+meet the minimum. Check `borg --version` and `incus version` before upgrading or rolling back:
+pre-releases, other series and versions below the minimum block file backups and restores on Ubuntu.
+
+Use the same stack for recovery. Set `incremental = true` under `[backup]`, run `thinny backup` and
+try a restore on a spare server before relying on it.
+
+- Instead of reading a whole export, borg reads the files of an Incus read-only snapshot. It uses
+  inode, size and change time (rather than modification time) to reuse unchanged files. It still visits
+  every path; many small files, a first run or rebuilding `/root/.cache/borg` can be slower. Each
+  archive stands alone after pruning. Allow for both formats in storage until older backups age out.
+- The trace shows `incus snapshot create <name> thinny-backup`. Reserve that snapshot name. A run
+  interrupted by a reboot can leave the snapshot consuming space as writes continue; run `thinny backup`
+  again to clean it up. Don't change snapshots during a backup. This isn't an application-level freeze.
+- File backups leave out only the gateway's transient Unix sockets at `~/.hermes/gateway.sock` and
+  `~/.hermes/state/gateway.loop-tick.<pid>.sock` in the instance account's home. The running gateway
+  recreates them on startup. Files, directories and symlinks with those names are still backed up.
+- For a tree with any other socket or special file, nested subvolumes, deep, long or non-UTF-8 paths, or
+  metadata outside staging limits, thinny first removes the snapshot and logs why it uses the usual
+  export **for that instance** (a slightly later instant, also traced). A read error, borg warning or
+  unsupported software version fails the run instead. Neither format guarantees inode flags such as
+  immutable, append-only, nodump or no-CoW; don't rely on them after restore.
+- Restores of `files-v1` need extra free space and inodes under `/var/lib/incus`. Budget two uncompressed
+  copies (private extraction and Incus upload), file and directory overhead and pool growth, above the
+  last 10% of the disk. Counting sparse files at full size can refuse a restore that would fit. The
+  estimate doesn't guarantee space, especially with concurrent writes or shared extents. A retry removes
+  the unfinished extraction first. The safety copy before a single restore is still a native export.
+- Leave room on the instance's disk too. A `files-v1` restore preserves sparse file contents but may
+  write out empty regions that share a borg chunk with data. Compression helps, but the restored files
+  can take more space.
+- To go back to native backups, set `incremental = false`. No repository conversion is needed. **Don't
+  downgrade thinny** while you need file backups: older versions can't identify them and could delete
+  the instance before failing to import. Keep this version or newer for recovery. A whole-server restore
+  brings back the old server's setting too.
 
 ### Restore an instance
 
@@ -863,7 +938,8 @@ thinny backup restore alice --from 2026-11-18T03:00:12   # a run from thinny bac
   renewed since may need `thinny instance login alice` again.
 - It refuses a backup from a newer Hermes release than the server's, and runs only when no update is
   unfinished. If it stops halfway, run it again: it goes on where it stopped. Until then, every backup
-  fails, and the nightly update waits.
+  fails, and the nightly update waits. If the import keeps failing, before it is verified you can also
+  pass `--from before-restore.alice.<time>` with **this restore's** fallback (see `thinny backup list`).
 
 ### Rebuild on a new server
 
@@ -884,6 +960,23 @@ thinny backup restore alice --from 2026-11-18T03:00:12   # a run from thinny bac
   delete the old server's line in `~/.ssh/authorized_keys` (ending in `thinny-backup@<old hostname>`).
 - Not in the backups: the dashboard's history and your tunnel's settings. Mailboxes and Telegram bots
   live outside the server and work on.
+
+### Interrupted restores
+
+- For either restore, `thinny doctor` and `thinny status` tell you which command to repeat. Don't
+  run `incus start`, remove `/var/lib/thinny/restore.json` or change the containers by hand. Instance
+  changes wait for the restore. `thinny config edit` can still save corrections without applying them.
+- Each import gets a temporary Incus project with autostart off. Only after Borg **and** Incus succeed
+  and the stopped container moves back to the default project does thinny record it as verified and
+  give it its normal name. For `files-v1`, tar must succeed too. thinny compares the extracted and
+  imported trees with the backup's metadata (paths, types, sizes, links, ownership, permissions, mtimes
+  and extended attributes). This isn't a second hash of file contents; borg checks its chunks.
+  A retry discards an unfinished attempt and keeps verified imports. If Incus is still working, wait
+  for the operation to finish first (`incus operation list --all-projects`).
+- This assumes thinny's own profiles and containers. Backups refuse a local `boot.autostart=true`:
+  an older archive with that manual override can start even in the temporary project. An unknown
+  container or an old or damaged restore record needs manual inspection, not a forced retry. Finish
+  any restore before upgrading; earlier versions' imports aren't protected by the temporary project.
 
 ### Limits
 

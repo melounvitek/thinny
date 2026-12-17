@@ -155,6 +155,37 @@ Debian 13, kernel 6.12, Incus 6.0.4 (`incus-base`), Hermes v0.23.0 -> v0.23.1. A
 - A timed-out command (2026-11-17, Incus 6.0.5 on this workstation): killing `incus exec`, as thinny's
   timeout does, leaves the command running in the container under its init (`runuser` goes, its child
   stays). Its output pipe is closed, so it dies at its next write (a shell from SIGPIPE).
+- Nightly pool (Debian 13 VM, Incus 6.0.4, 2026-12-16): a synthetic installer made a file after its
+  `incus exec` timed out, also after thinny was killed. The pool therefore records its work before
+  dispatch and requires both an exit status from inside the container and a successful Incus client
+  before allowing a same-boot retry. This confirms the direct command ended, not any detached children.
+  Four real containers with synthetic installers, user services and HTTP checks: two 600 MiB allocations
+  overlapped under temporary boosts, the fourth instance finished during the second's delayed restart,
+  and the run fell back to serial with insufficient room for both limits. Not a Hermes benchmark.
+- Combined nightly run (2026-12-17, `f821eec`): Debian 13 KVM guest, 10 vCPUs, 20.5 GiB RAM,
+  Incus 6.0.4, four Debian 13 instances (4 CPUs each, three Webapps and one WebUI v0.52.797).
+  Started `thinny-update.service` once each from separate overlays of the same powered-off server
+  and empty encrypted borg 1.4.0 repository (second guest disk, append-only over localhost SSH).
+  Both were first backups with incremental mode on: three `files-v1`, one native (a FIFO).
+  With SSH stopped, the failed backup prevented the update. The thinny clone was already current
+  against a local bundle. Started at Hermes v1.0.1 and set `min_release_age_hours` in the lab so
+  v1.0.2 (`750c82d8`) was due. Official installer, Webapp build and built-ins, Claude Code 2.1.347
+  preinstalled from the vendor's SHA-512-checked npm package.
+  - Parallel first: 24:27 total, 10:42 from scheduled update through maintenance. Serial default:
+    26:10 total, 12:31 updating. One pair, not a forecast: the first installer alone took 3:20 vs
+    1:41. After the checked canary the next two installers overlapped for 75 s. The fourth instance
+    started 6 s before the WebUI instance finished. Gateway and WebUI unit invocation IDs changed,
+    HTTP 302 then 200, both plugins enabled. Synthetic data, no provider login or live replies.
+  - In both runs every instance hit its temporary 6 GiB limit (`memory.peak`, `memory.events:max`),
+    with no OOM kills. All returned to 4 GiB limits. Sampling every 0.5 s, the two boosted containers
+    together reached 9,933 MiB (`memory.current`, including cache); guest `MemAvailable` bottomed at
+    13,167 MiB. These are capped measurements, not estimates of unconstrained demand.
+  - Restored the parallel run's pre-update backup on a fresh server. Losing SSH after the restore
+    checkpoint blocked scheduled backup, update and instance restart until resume. All four came
+    back at v1.0.1 with their files and SQLite checks intact. On the next rollout, killed the
+    updater with both workers' checkouts already at v1.0.2. The interlock blocked same-boot retries.
+    After reboot, single restore was still refused. The scheduled backup recorded the pinned tag
+    and commit in both formats; serial repair reinstalled both workers, then updated the fourth.
 - Policy: a read-only `/etc/hermes` disk (`shift=true`) was honoured ("9 managed settings
   were not saved"); model-guard mounted read-only into `hermes-agent/plugins/` plus a
   `.git/info/exclude` line was enabled. Managed `plugins.enabled` replaces the instance's
@@ -737,6 +768,172 @@ guests' Incus 6.0.4 and borg 1.4.0), one the old server with alice (Webapp) and 
   from the new address.
 - The monthly cleanup line, run as `you`, took 24 s and freed 3 of 16 GB.
 
+Native restore retry **[tested]** in disposable KVM guests at `04238ab`. Ubuntu 24.04.5's Incus 6.0.0
+rejects `--columns` on `project list` and `profile list`. At `aede98f`, retry after a reboot stopped at
+`project list` with the import still isolated. On 6.0.0, 6.0.5 (Ubuntu 26.04.1) and 6.0.4 (Debian 13),
+`--format json` returned arrays of objects with `name` for projects, profiles and instances, `[]` for
+an empty project. Checked default and project-scoped profiles without running uninstall.
+
+- On all three, backed up two disabled Debian 13 containers with the stock borg (1.2.8, 1.4.4 and 1.4.0
+  respectively) over restricted localhost SSH. Deleted the source guest disk. Killed `restore --all` on
+  a fresh guest after Incus accepted the second import in its private project, before verification.
+  On 24.04 also repeated after the move into the default project, before the verification checkpoint.
+- After reboot the import was stopped with autostart off and no public instance under its intended name.
+  Retrying completed, removed staging and kept the first instance's UUID and a new file in it. An unrelated
+  project, profiles and container survived. These tests cover native restore mechanics, not app startup.
+
+Interrupted imports **[tested]** in disposable Debian 13 QEMU/KVM guests, Incus 6.0.4, borg 1.4.0, synthetic
+BusyBox containers on separate loop btrfs pools, native `--optimized-storage` exports:
+
+- Cutting the stream at 32 KiB failed `btrfs receive` (short read). A producer writing the whole stream and
+  then failing gave pipeline statuses 2 and 0. This does **not** show Incus accepting incomplete native data.
+  Restarting Incus started a control import on a profile with autostart on, but not the one in a project with
+  its own profile set to false, even with `volatile.last_state.power: RUNNING`.
+- With thinny's profile, a local borg repository and a synthetic start instead of Hermes setup: a late error
+  after `borg extract` left a stopped import across a daemon restart. Repeating the single restore brought
+  back the file and kept one fallback. Exiting `restore --all` immediately after Incus accepted a running
+  instance's backup, then rebooting, left it stopped in its own project. A retry imported it again, retained
+  a new file in the already verified instance and left the disabled one stopped. No staging project remained.
+
+Incremental backups **[tested]** in disposable Debian 13 QEMU/KVM guests (Incus 6.0.4, borg 1.4.0),
+synthetic BusyBox containers on separate loop btrfs pools, encrypted repository on a separate disk via
+localhost SSH restricted to `borg serve --append-only`. thinny backup and restore functions with a synthetic
+start instead of Hermes setup and no host config apply. Not a real server or network benchmark.
+
+- The snapshot's `backup.yaml` could still say Stopped and `volatile.apply_template: create` for a running
+  container. Use the updated one from the live volume immediately after snapshot creation; send its portable
+  index to borg on stdin. The original timestamp spelling matters. No change to native archive comments.
+- With 64 MiB and then 1 GiB payloads plus 1,024 small files, a same-size edit with restored mtime came back, with
+  numeric ownership, ACL, xattr, capability, hardlink and sparse allocation. A disabled instance with a FIFO
+  used native fallback. Incus reported both lifecycle events. The next run cleaned a simulated interrupted
+  snapshot and a real borg checkpoint. Prune kept the first and last runs. After storage-side check and
+  compaction and removing the source VM disk, fresh guests verified borg data and restored the mixed and
+  original native runs respectively, with different idmaps, the trace and the disabled instance still stopped.
+- An intentionally incomplete tar accepted by Incus but with producer exit 2, and an interruption just after
+  a successful import during whole recovery, both left a stopped instance across an Incus daemon restart.
+  Retrying succeeded. Restoring the native pre-restore safety copy brought back the more recent data.
+- Separate backup timing passes (seconds, one sample each, warm guest caches, 3 vCPUs, 3.5 GiB RAM,
+  native first/repeat vs mixed first/repeat/edit, including cleanup and borg unchanged-file reporting):
+  1 GiB random + 1,024 small files: 27.19/16.68 vs 24.15/9.36/9.76; 384 MiB + 48,000 small files:
+  20.91/14.66 vs 31.13/19.30/21.28. Borg reported 1,029 and 48,005 unchanged respectively, one less
+  after the edit. The latter case **slowed down**. Those runs measured backup only: the larger guest
+  timed out later during fault testing, and the many-file test assumed prune wouldn't keep the oldest run.
+- Repeating the 1 GiB case on filesystem-backed VM scratch instead of tmpfs completed fault testing and
+  both fresh restores. Native 29.53/18.36 vs mixed 26.05/13.26/12.30 seconds. Mixed restore **resume**
+  after the injected interruption took 26.39 s, legacy whole restore 27.84 s (not directly comparable).
+  These are synthetic data and one run per case, not a prediction for a particular instance.
+
+Running Hermes incremental backups **[tested]** at `d5ec96c`, Debian 13.8 disposable KVM guests,
+Incus 6.0.4, borg 1.4.0, PyYAML 6.0.2. In the earlier Phase 2 verification report for `7aac9fd`,
+all nine running Hermes trials fell back to native; four stopped trials used `files-v1`. The gateway
+creates two transient Unix sockets that borg skips by type. Only the read-only snapshot check now
+accepts those single-link sockets at the instance account's exact gateway and loop-tick paths. No borg
+path exclusions. Extraction and stopped-import checks still reject every socket.
+
+- Real `thinny instance add` with Hermes v1.0.2 (`750c82d8`), local Webapp and both built-in plugins.
+  Used the official Hermes installer and preinstalled Claude Code 2.1.347 from the vendor's Linux x64
+  npm package, checked against its published SHA-512 (the installer URL previously returned 403).
+  Synthetic accounts and data, no provider login, model request or phone call. Provisioned the restricted
+  SSH accounts and keys directly, not through interactive `backup init`.
+- Small live smoke: two `files-v1` runs (275.53 and 56.19 s) across SessionDB writes and a same-size
+  rewrite with mtime restored. Borg listed both parent directories but neither socket, and did list a
+  regular file, symlink, directory and child at matching loop-tick names. Adding an unrelated socket
+  forced native export with a generic reason and no filename in stderr, log or status. Same gateway
+  invocation throughout. After deleting the source VM disk, fresh `backup restore --all` (455.10 s)
+  and then `backup restore alice` (732.60 s, including a native safety copy) each brought back the
+  changed data and lookalikes. The single restore undid a further write and left one native safety copy.
+- Scale: one running gateway throughout all 14 backups, 4 vCPUs, 10 GiB RAM. Grew its btrfs pool to
+  40 GiB, **20.77 GiB used** with 8,141 mostly incompressible synthetic files owned by the instance
+  account, about 386k entries total. Timed the whole `thinny backup` command, including server archive
+  and cleanup. Separate encrypted append-only borg repositories over localhost SSH on a separate guest
+  disk. First pair native first, then alternating order each pair. Independent borg caches retained;
+  synced and dropped guest filesystem caches before each run. No deliberate changes for three pairs,
+  then rewrote 40 × 8 KiB and changed 4 KiB in a 1 GiB file before each of three more pairs. Normal
+  background writes continued. Checked every archive comment: seven native, seven `files-v1`, no fallback.
+
+| Full backup, seconds (repeats: median and range) | Native | `files-v1` | Speedup |
+| --- | ---: | ---: | ---: |
+| First, one each | 776.41 | 537.41 | 1.44× |
+| Unchanged | 521.19 (519.79–534.86) | 53.30 (50.87–54.43) | 9.78× |
+| Low changes | 519.07 (511.87–548.48) | 60.04 (58.27–64.68) | 8.65× |
+
+- Median guest system-disk reads (`/proc/diskstats`, excludes repository disk): 65.64 GiB vs 69.24 MiB
+  unchanged, 65.69 GiB vs 1.08 GiB edited. Median writes on that disk: 47.31 GiB vs 108.28 MiB
+  unchanged, 47.31 GiB vs 125.96 MiB edited. Borg still reads the whole changed file. This is one
+  local workload, not a WAN benchmark or a prediction for many small files or busy databases.
+- **Slower recovery:** deleted the scale source disk, then timed `backup restore --all` from the last
+  edited pair on separate fresh guests. Native 577.83 s vs `files-v1` 990.27 s (1.71× as long, one each).
+  Peak loss of free space on the server disk sampled every 0.5 s: 43.66 vs 46.88 GiB; restored pools
+  used 20.80 vs 21.37 GiB. Not sizing guarantees. Both verified all 8,141 SHA-256 digests and owners
+  and the same Claude provider module hash as the installed copy. Both traces had the expected
+  snapshot/export counts (6/7 native, 7/7 `files-v1`, taken last).
+- After each restore both sockets returned, gateway active, Webapp HTTP 302 then 200, plugins enabled
+  with phone modules loaded and Claude provider registered, `thinny doctor` exit 0. SQLite integrity,
+  seeded conversation, memory entry, file contents and subsequent message writes passed. No full OS
+  payload digest, independent `borg check` or application freeze in this pass.
+
+Stock Incus and live incremental recovery **[tested]** in disposable KVM guests. Incus 6.0.0 also lacks
+`--columns` on `snapshot list`. On all three releases below, `--format json` returned `[]` or objects
+in an array with bare names (`thinny-backup`, not `alice/thinny-backup`). First tried `ac383ed` on
+both Ubuntu releases: unmodified opt-in backup and mixed restore refused; changing only the installed
+`require_support` OS, borg and Incus server version checks let live mixed backups and recovery pass.
+Then tested **unmodified `8cdf41d`** on all three, including exact Ubuntu Incus client and server checks.
+Native remained the default. Stock packages, no vendor binary replacements for Incus or borg.
+
+| Server | Incus | borgbackup | btrfs-progs | python3-yaml |
+| --- | --- | --- | --- | --- |
+| Ubuntu 24.04.5 | incus 6.0.0-1ubuntu0.3 | 1.2.8-1 | 6.6.3-1.1build2 | 6.0.1-2build2 |
+| Ubuntu 26.04.1 | incus-base 6.0.5-8 | 1.4.4-3 | 6.17.1-1build1 | 6.0.3-1build1 |
+| Debian 13 | incus-base 6.0.4-2+deb13u12 | 1.4.0-5 | 6.14-1 | 6.0.2-1+b2 |
+
+The Ubuntu borg and Incus versions above are the tested minimums. Tests for later stable patches in
+those series, including different Incus client and server patch levels, used simulated version output,
+not additional VM runs.
+
+- Same Hermes v1.0.2 and Claude Code provisioning as above, Debian 13.8 containers, encrypted append-only
+  borg over localhost SSH. In three early 24.04 guests the Webapp build timed out after 60 min, before
+  backup testing. The successful 24.04 trial and all final runs used 6 vCPUs, 14 GiB guest RAM, writeback
+  on the server disk and 4 CPUs, 8 GiB RAM (10 GiB during installation) for the container. Cause not isolated.
+- On each final stack, checked the default native archives. Opted in, refused an unowned reserved snapshot,
+  then killed a real backup with its own read-only snapshot and marker. The next run cleaned both and
+  kept `thinny-backup-other`. First, repeat and edited backups all gave `files-v1` for the same running
+  gateway and native fallback for a disabled sibling with a FIFO. Borg listed the index and socket parents
+  but neither socket. No incomplete runs remained.
+- Deleted the source guest disk. During fresh `restore --all`, killed thinny after the staged Hermes import
+  moved into the default project but before the verification checkpoint. After reboot, still stopped with
+  autostart off, no public instance under its intended name. Retry cleaned staging, preserved the verified
+  sibling's UUID and a new file, and left unrelated projects, profiles and containers alone.
+- Checked both recreated sockets, Webapp 302 then 200, loaded plugins, SQLite integrity and conversation,
+  memory, new writes, access trace and `thinny doctor` exit 0. Same-size edits with mtime restored came
+  back in plain and hardlinked files. Checked SHA-256, ownership, mode, nanosecond mtime, symlink, sparse
+  allocation, ACL, xattr and capability. On 24.04 a single restore undid a further edit and restoring the
+  native safety copy brought it back. No 24.04-to-Debian restore or new scale benchmark in this pass.
+
+| Single observations, seconds | Native default | First mixed | Repeat | Edited | Mixed whole restore retry only |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ubuntu 24.04.5 | 218.23 | 212.50 | 71.44 | 68.70 | 455.85 |
+| Ubuntu 26.04.1 | 205.87 | 218.30 | 66.25 | 67.10 | 512.19 |
+| Debian 13 | 237.20 | 249.15 | 64.19 | 63.36 | 391.80 |
+
+These are compatibility checks, not paired speed comparisons. The same repository already held native
+archives and the first mixed run included cleanup. The 24.04 single restore took 641.65 s including its
+safety copy, rollback 479.28 s.
+
+Cross-OS recovery at `c88bb8f` **[tested]** on the three stock stacks above, with borg repositories on
+separate VMs, `thinny backup init` and two small disabled Debian containers, one with a FIFO. After
+removing the source disks, fresh hosts restored native and mixed runs in all six directions. Each mixed
+run restored after pruning and compaction left just that run's three archives. Ubuntu 24.04 and Debian 13
+both wrote a new backup after restoring from the other, and the original OS restored the new data.
+Five `borg check --verify-data` runs passed.
+
+- The sparse allocation checks above apply only to those fixtures. With `--sparse`, borg skips whole
+  zero chunks, not every hole. A 16 MiB file with data at both ends went from 8 KiB to 16 MiB by
+  `st_blocks` on file restore, with identical contents. On Debian 13, three sparse files totalling
+  112 MiB went from 84 KiB to 96 MiB by `st_blocks`, but btrfs stored only 3 MiB after compression.
+- A 3.25 GiB sparse file taking 4 KiB backed up successfully, but the server lacked staging space by
+  thinny's estimate. Both restore commands refused before changing the registry, containers or pools.
+  The check covers server space, not the instance's pool. We didn't test exhausting the pool.
+
 ## 2. Rejected options (and why)
 
 - Docker: docker group = root.
@@ -775,8 +972,8 @@ guests' Incus 6.0.4 and borg 1.4.0), one the old server with alice (Webapp) and 
   its own, but without compression (about 6 GB instead of 3 GB for an idle instance), and a full
   thin pool can damage every one of them. A `df` wrapper in the containers: only `df` would see it.
 - Backups with restic over SFTP: append-only needs rclone or rest-server on the backup machine; borg's own `serve
-  --append-only` in authorized_keys does it. Backing up the containers' files rather than Incus's exports: faster
-  nightly, but a restore would have to rebuild the container, its idmap and devices. `incus copy --refresh` to a
+  --append-only` in authorized_keys does it. Backing up just the root filesystem would require rebuilding
+  the container, its idmap and devices. The opt-in file backup keeps the Incus index too. `incus copy --refresh` to a
   standby server: a second Incus and its API port, not SSH. Plain archives over scp, like `move`: the whole of each
   container every night, unencrypted.
 - Mail: a mail server on the host (inbound port 25, and mail from a VPS address lands in spam), Migadu
@@ -789,8 +986,7 @@ guests' Incus 6.0.4 and borg 1.4.0), one the old server with alice (Webapp) and 
 
 ## 3. Open questions
 
-- WebUI after a real Hermes update (its restart with the gateway is tested with fakes only), and
-  with Firefox and over LAN through Caddy.
+- WebUI with Firefox and over LAN through Caddy; a chat in progress during a Hermes update.
 
 - The Google Sheet of the access trace is tested against a stand-in only: check a real Apps
   Script web app, its "ok" after the redirect, and the answer of one not open to anyone.

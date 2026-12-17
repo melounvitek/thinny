@@ -39,6 +39,7 @@ class Settings:
     language_pack: str = ""
     model_guard_message: str = "Model {model} is not allowed on this server. Allowed: {allowed}."
     auto_update: bool = True
+    parallel_updates: bool = False
     update_time: str = "03:00"
     min_release_age_hours: float = 48
     container_cpu: int = 2
@@ -68,6 +69,7 @@ class Settings:
     dashboard_retention_days: int = 30
     dashboard_subscription_usage: bool = False
     backup_target: str = ""
+    backup_incremental: bool = False
     groups: dict[str, dict] = field(default_factory=dict)   # name -> the Hermes settings its members' policies pin
     overrides: dict[str, dict] = field(default_factory=dict)   # instance name -> settings over its group's
     hermes: dict = field(default_factory=dict)   # one instance's effective settings (instances.settings_for)
@@ -80,6 +82,7 @@ class Settings:
 # (section, key) in config.toml -> Settings field
 KEYS = {
     ("hermes", "auto_update"): "auto_update",
+    ("hermes", "parallel_updates"): "parallel_updates",
     ("hermes", "update_time"): "update_time",
     ("hermes", "min_release_age_hours"): "min_release_age_hours",
     ("policy", "model_provider"): "model_provider",
@@ -118,6 +121,7 @@ KEYS = {
     ("dashboard", "retention_days"): "dashboard_retention_days",
     ("dashboard", "subscription_usage"): "dashboard_subscription_usage",
     ("backup", "target"): "backup_target",
+    ("backup", "incremental"): "backup_incremental",
 }
 
 

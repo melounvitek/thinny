@@ -306,9 +306,8 @@ def _usage_of(name: str) -> list[tuple[str, str, str, float]]:
     while an update changes its Hermes. Hermes asks the provider the instance uses, its lock's included. Its users
     control what Hermes says."""
     # Read just before starting Hermes, which could otherwise finish the update itself and fail it (NOTES, Dashboard).
-    with contextlib.suppress(FileNotFoundError):
-        if update.UNFINISHED.read_text().split()[2:] == [name]:
-            return []
+    if name in update.unfinished()[2:]:
+        return []
     try:
         res = instances.hermes(name, ["usage", "--json"], check=False, timeout=instances.USAGE_TIMEOUT)
         if res.returncode:   # without a credential, or the provider did not answer

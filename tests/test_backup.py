@@ -1,9 +1,11 @@
 import datetime as dt
 import fnmatch
+import hashlib
 import ipaddress
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import types
@@ -44,6 +46,7 @@ class Machine:
         self.down = False   # whether the backup machine answers
         self.server = None   # the fake Incus, for the commands thinny runs on the server
         self.du = {}   # container -> (size or None, errors)
+        self.projects = {}   # on the server side of the pipeline: project -> profiles, containers
         self.applied = []   # thinny config apply's runs on the server
 
     def tool(self, name, script):
@@ -56,6 +59,12 @@ class Machine:
         if check and code:
             raise CommandError(f"{' '.join(cmd)} -> exit {code}\n{out}{err}")
         return subprocess.CompletedProcess(cmd, code, out, err)
+
+    def listing(self, cmd, names):
+        if "--columns" in cmd:
+            return "", "unknown flag: --columns", 1   # Incus 6.0.0
+        assert cmd[-2:] == ["--format", "json"]
+        return json.dumps([{"name": name} for name in names]), "", 0
 
     def answer(self, cmd, env, cwd=None):
         if cmd[0] == "ssh-keygen":
@@ -78,9 +87,50 @@ class Machine:
         elif cmd[0] == "bash":   # borg extract --stdout ::ARCHIVE | incus import - NAME --storage POOL
             if self.down:
                 return "", "Connection closed by remote host\n", 2
-            res = self.server.run(["incus", "import", "-", cmd[-2], "--storage", cmd[-1], "--quiet"], check=False,
-                                  input=self.archives[cmd[-3]]["data"].decode())
+            archive, name, pool = cmd[-3:]
+            project = self.projects[name]
+            assert project["profiles"][render.PROFILE] == "boot.autostart=false"
+            res = self.server.run(["incus", "import", "-", name, "--storage", pool, "--quiet"], check=False,
+                                  input=self.archives[archive]["data"].decode())
+            if not res.returncode:
+                project["containers"][name] = self.server.containers.pop(name)
             return res.stdout, res.stderr, res.returncode
+        elif cmd[:3] == ["incus", "project", "create"]:
+            self.projects[cmd[3]] = {"profiles": {}, "containers": {}}
+        elif cmd[:3] == ["incus", "project", "list"]:
+            return self.listing(cmd, self.projects)
+        elif cmd[:3] == ["incus", "project", "delete"]:
+            assert not self.projects[cmd[3]]["containers"]
+            del self.projects[cmd[3]]
+        elif "--project" in cmd:
+            project = self.projects[cmd[cmd.index("--project") + 1]]
+            profiles, containers = project["profiles"], project["containers"]
+            if cmd[1:3] == ["profile", "create"]:
+                profiles[cmd[3]] = ""
+            elif cmd[1:3] == ["profile", "set"]:
+                profiles[cmd[3]] = cmd[4]
+            elif cmd[1:3] == ["profile", "delete"]:
+                del profiles[cmd[3]]
+            elif cmd[1:3] == ["profile", "list"]:
+                return self.listing(cmd, profiles)
+            elif cmd[1] == "list":
+                return self.listing(cmd, containers)
+            elif cmd[1] == "delete":
+                del containers[cmd[2]]
+            elif cmd[1:3] == ["config", "set"]:
+                containers[cmd[3]].setdefault("config", {}).update(p.split("=", 1) for p in cmd[4:6])
+            elif cmd[1] == "move":
+                assert cmd[-2:] == ["--target-project", "default"]
+                assert cmd[2] not in self.server.containers
+                self.server.containers[cmd[2]] = containers.pop(cmd[2])
+            else:
+                raise AssertionError(cmd)
+        elif cmd[:2] == ["incus", "move"]:
+            assert cmd[3] not in self.server.containers
+            self.server.containers[cmd[3]] = self.server.containers.pop(cmd[2])
+        elif cmd[:2] == ["incus", "query"]:
+            c = self.server.containers[cmd[2].split("/")[-1]]
+            return json.dumps({"config": c.get("config", {}), "devices": {"root": {"pool": c.get("pool")}}}), "", 0
         elif cmd[:5] == ["ip", "-o", "addr", "show", "to"]:   # this server's addresses, as IPs
             lines = {"192.168.1.20": "2: eth0    inet 192.168.1.20/24 brd 192.168.1.255 scope global eth0\n",
                      "fd00::5": "2: eth0    inet6 fd00::5/64 scope global\n"}
@@ -126,8 +176,12 @@ class Machine:
                         if not any(path == e or path.startswith(e + "/") for e in excluded):
                             files[path.lstrip("/")] = Path(path).read_bytes()
             self.archives[args[at][2:]] = {"time": option("--timestamp"), "comment": "", "files": files}
+        elif command == "rename":
+            assert args[-1] not in self.archives
+            self.archives[args[-1]] = self.archives.pop(args[-2][2:])
         elif command == "list":
-            return json.dumps({"archives": [{"name": name} for name in self.archives]}), "", 0
+            return json.dumps({"archives": [{"name": n} for n in self.archives
+                                            if '.checkpoint' not in n or '--consider-checkpoints' in args]}), "", 0
         elif command == "extract":   # ::NAME, its files under cwd
             for path, data in self.archives[args[-1][2:]]["files"].items():
                 (Path(cwd) / path).parent.mkdir(parents=True, exist_ok=True)
@@ -136,6 +190,8 @@ class Machine:
             found = self.archives[args[-1][2:]]
             return json.dumps({"archives": [{"comment": found["comment"],
                                              "stats": {"original_size": len(found["data"])}}]}), "", 0
+        elif command == "delete" and args[-1].startswith('::'):
+            del self.archives[args[-1][2:]]
         elif command == "delete":
             for name in fnmatch.filter(list(self.archives), option("--glob-archives")):
                 del self.archives[name]
@@ -310,6 +366,13 @@ def server(nas, incus, tmp_path, monkeypatch):
     """This server with backups set up: alice and bob run, carol is disabled, dave is removed; its settings and state
     in tmp_path."""
     nas.server = incus
+
+    def run(cmd, **kw):
+        if "--project" in cmd or cmd[1:3] in (["project", "list"], ["snapshot", "list"]):
+            return nas.run(cmd, **kw)
+        return incus.run(cmd, **kw)
+
+    monkeypatch.setattr(backup.instances, "run", run)
     backup.KEY.write_text("PRIVATE\n")
     backup.KNOWN_HOSTS.write_text("nas ssh-ed25519 AAAAnas\n")
     monkeypatch.setattr(settings, "CONFIG_TOML", tmp_path / "etc" / "config.toml")
@@ -322,6 +385,7 @@ def server(nas, incus, tmp_path, monkeypatch):
     for module in (backup, update, export):
         monkeypatch.setattr(module, "STATE_DIR", state, raising=False)
     monkeypatch.setattr(backup, "STATUS_FILE", state / "backup-status.json")
+    monkeypatch.setattr(backup, "SNAPSHOT_MARKER", state / "backup-snapshot.json")
     monkeypatch.setattr(update, "UNFINISHED", state / "update-unfinished")
     monkeypatch.setattr(update, "UNFINISHED_WEBUI", state / "update-unfinished-webui")
     monkeypatch.setattr(export, "EXPORTS", state / "exports")
@@ -349,7 +413,8 @@ def server(nas, incus, tmp_path, monkeypatch):
                                                         ("dave", "removed")])})
     for name, running in (("alice", True), ("bob", True), ("carol", False)):
         incus.containers[name] = {"state": "RUNNING" if running else "STOPPED", "devices": {}, "account": True,
-                                  "hermes": True, "unit": True,
+                                  "hermes": True, "unit": True, "pool": f"thinny-{name}",
+                                  "config": {"volatile.uuid": f"original-{name}"},
                                   "files": {"/home/x/.hermes/state.db": f"{name}'s chats"}}
         incus.pools[f"thinny-{name}"] = {"size": 30 * 2**30, "used": 0}
     return reg
@@ -393,6 +458,164 @@ def test_a_backup_takes_every_container_running_and_then_the_servers_settings(se
     assert checks.backup_status(dt.datetime.fromisoformat(run).astimezone(dt.UTC))[0] == "OK"
 
 
+def ubuntu_host(monkeypatch, server_version='6.0.5'):
+    files = backup.backup_files
+    monkeypatch.setattr(files.platform, 'freedesktop_os_release', lambda: {'ID': 'ubuntu', 'VERSION_ID': '26.04'})
+    versions = {'borg': 'borg 1.4.10\n', 'incus': f'Client version: 6.0.11\nServer version: {server_version}\n'}
+    monkeypatch.setattr(files, 'run', lambda cmd: types.SimpleNamespace(stdout=versions[cmd[0]]))
+    monkeypatch.setattr(files.importlib.util, 'find_spec', lambda name: name == 'yaml')
+
+
+@pytest.fixture
+def incremental(server, nas, incus, monkeypatch, tmp_path):
+    ubuntu_host(monkeypatch)
+    monkeypatch.setattr(backup.backup_files, 'index', lambda *args: 'index')
+    monkeypatch.setattr(backup.instances, 'SERVER_DISK', str(tmp_path))
+    monkeypatch.setattr(shutil, 'disk_usage', lambda path: types.SimpleNamespace(total=100 * 2**30, free=70 * 2**30))
+    nas.snapshots = set()
+    nas.cached = []
+    nas.warning = False
+    monkeypatch.chdir(tmp_path)
+    nas.socket_paths = {}
+    original = nas.answer
+
+    def answer(cmd, env, cwd=None):
+        if cmd[:2] == ['incus', 'snapshot']:
+            op, name = cmd[2:4]
+            if op == 'list':
+                return nas.listing(cmd, (snap for who, snap in nas.snapshots if who == name))
+            snap = cmd[4]
+            path = tmp_path / f'storage-pools/thinny-{name}/containers-snapshots' / name / snap
+            if op == 'delete':
+                nas.snapshots.remove((name, snap))
+                if path.exists():
+                    shutil.rmtree(path)
+            else:
+                assert op == 'create' and (name, snap) not in nas.snapshots
+                nas.snapshots.add((name, snap))
+                (path / 'rootfs').mkdir(parents=True)
+                if name == 'bob' and name not in nas.socket_paths:
+                    os.mkfifo(path / 'rootfs/private')
+                for relative in nas.socket_paths.get(name, []):
+                    target = path / 'rootfs' / relative
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with socket.socket(socket.AF_UNIX) as sock:
+                        sock.bind('short.sock')   # the full snapshot path exceeds AF_UNIX's limit
+                        os.rename('short.sock', target)
+            return '', '', 0
+        if cmd[0] == 'btrfs':
+            return 'ro=true\n', '', 0
+        if cmd[:2] == ['borg', 'create'] and '--numeric-ids' in cmd:
+            nas.cached.append((cwd, env['BORG_FILES_CACHE_SUFFIX']))
+            assert (cwd.parent.name, cwd.name) in nas.snapshots
+            assert cmd[cmd.index('--files-cache') + 1] == 'ctime,size,inode'
+            comment = json.loads(cmd[cmd.index('--comment') + 1].format())
+            assert comment['format'] == 'files-v1'
+            assert comment['tree']['entries'] == (5 if cwd.parent.name in nas.socket_paths else 1)
+            name = next(a[2:] for a in cmd if a.startswith('::'))
+            nas.archives[name] = {'comment': json.dumps(comment)}
+            if nas.warning:
+                return '', 'private filename', 1
+            return '', '', 0
+        if cmd[0] == 'du':
+            assert not nas.snapshots and (nas.down or cmd[-1].endswith('/bob'))
+        return original(cmd, env, cwd)
+    nas.answer = answer
+    return settings.parse(CONFIG + 'incremental = true\n')
+
+
+def test_opt_in_refuses_an_incus_downgrade_before_creating_a_snapshot(server, nas, monkeypatch):
+    ubuntu_host(monkeypatch, server_version='6.0.4')
+    assert backup.create(settings.parse(CONFIG + 'incremental = true\n'), server) == 1
+    assert '6.0.5' in backup.STATUS_FILE.read_text() and not nas.ran('incus snapshot')
+
+
+def test_eligible_instances_keep_their_own_cache_and_unsupported_ones_export(incremental, server, nas, incus):
+    for _ in range(2):
+        assert backup.create(incremental, server, scheduled=True) == 0
+        assert not nas.snapshots
+    alice, carol, alice2, carol2 = nas.cached
+    assert alice == alice2 and carol == carol2 and alice[1] != carol[1]
+    assert incus.ran('incus export bob') and not incus.ran('incus export alice')
+
+
+def test_only_the_owning_instances_gateway_sockets_allow_a_file_backup(incremental, server, nas, incus, capsys):
+    nas.socket_paths['alice'] = ['home/alice/.hermes/gateway.sock', 'home/alice/.hermes/state/gateway.loop-tick.7.sock']
+    nas.socket_paths['bob'] = ['home/bob/.hermes/gateway.sock', 'home/bob/.hermes/private.sock']
+    assert backup.create(incremental, server, scheduled=True) == 0
+    [run] = runs(nas)
+    alice = json.loads(nas.archives[f'{run}.instance.alice']['comment'])
+    assert alice['format'] == 'files-v1' and alice['tree']['entries'] == 5
+    assert 'format' not in json.loads(nas.archives[f'{run}.instance.bob']['comment'])
+    assert incus.ran('incus export bob') and not incus.ran('incus export alice')
+    assert not nas.snapshots
+    log = capsys.readouterr().err
+    assert 'bob: native export (special files)' in log
+    assert 'private.sock' not in log + backup.STATUS_FILE.read_text()
+
+
+def test_a_warning_is_not_a_fallback_or_a_private_filename_in_status(incremental, server, nas, incus):
+    nas.warning = True
+    assert backup.create(incremental, server, scheduled=True) == 1
+    assert not nas.snapshots and not nas.archives and not incus.ran('incus export')
+    assert 'private filename' not in backup.STATUS_FILE.read_text()
+    assert 'exit 1' in backup.STATUS_FILE.read_text()
+
+
+def test_a_snapshot_created_before_an_error_is_cleaned_immediately(incremental, server, nas):
+    original = nas.answer
+
+    def late_error(cmd, env, cwd=None):
+        result = original(cmd, env, cwd)
+        if cmd[:3] == ["incus", "snapshot", "create"]:
+            return "", "lost connection", 1
+        return result
+    nas.answer = late_error
+    assert backup.create(incremental, server) == 1
+    assert not nas.snapshots and not nas.archives
+
+
+def test_snapshot_names_are_bare_exact_and_scoped_to_the_instance(incremental, nas):
+    nas.snapshots.update({('alice', 'thinny-backup-other'), ('bob', 'thinny-backup')})
+    assert not backup.has_snapshot('alice')
+    assert backup.has_snapshot('bob')
+
+
+@pytest.mark.parametrize('cleanup', [False, True])
+@pytest.mark.parametrize('output, code', [('', 0), ('null', 0), ('{}', 0), ('[{"name":"alice/thinny-backup"}]', 0),
+                                          ('[{"name":"thinny-backup"}, {"config":"private"}]', 0), ('private', 1)])
+def test_a_failed_snapshot_list_blocks_creation_and_cleanup(incremental, server, nas, cleanup, output, code):
+    if cleanup:
+        backup.checkpoint({'name': 'alice', 'uuid': 'original-alice'}, backup.SNAPSHOT_MARKER)
+    original = nas.answer
+
+    def fail(cmd, env, cwd=None):
+        if cmd[:3] == ['incus', 'snapshot', 'list']:
+            return output, 'private', code
+        return original(cmd, env, cwd)
+
+    nas.answer = fail
+    assert backup.create(incremental, server) == 1
+    assert backup.SNAPSHOT_MARKER.exists() == cleanup
+    assert not nas.ran('incus snapshot create') and not nas.ran('incus snapshot delete')
+    assert not nas.ran('incus export') and not nas.archives
+    assert 'private' not in backup.STATUS_FILE.read_text()
+
+
+def test_a_snapshot_without_a_matching_checkpoint_is_never_deleted(incremental, server, nas):
+    nas.snapshots.add(('alice', 'thinny-backup'))
+    assert backup.create(incremental, server) == 1
+    assert nas.snapshots == {('alice', 'thinny-backup')}
+
+
+def test_a_killed_backup_cleans_its_snapshot_next_run_even_if_opted_out(incremental, server, nas):
+    nas.snapshots.add(('alice', 'thinny-backup'))
+    (backup.STATE_DIR / 'backup-snapshot.json').write_text(json.dumps({'name': 'alice', 'uuid': 'original-alice'}))
+    nas.down = True
+    assert backup.create(S, server) == 1
+    assert not nas.snapshots and not (backup.STATE_DIR / 'backup-snapshot.json').exists()
+
+
 def test_a_failed_backup_keeps_no_part_of_it_and_holds_the_nightly_update(server, nas, incus):
     assert backup.create(S, server) == 0
     [good] = runs(nas)
@@ -408,7 +631,36 @@ def test_a_failed_backup_keeps_no_part_of_it_and_holds_the_nightly_update(server
         in render.UPDATE_SERVICE
 
 
+def test_a_server_warning_and_lost_connection_cannot_publish_a_run(server, nas):
+    original = nas.answer
+
+    def disconnect(cmd, env, cwd=None):
+        result = original(cmd, env, cwd)
+        if cmd[:2] == ['borg', 'create'] and '--content-from-command' not in cmd:
+            nas.down = True
+            return '', 'warning', 1
+        return result
+    nas.answer = disconnect
+    assert backup.create(S, server, scheduled=True) == 1
+    assert not backup.runs(list(nas.archives))[0]
+    with pytest.raises(CommandError):
+        backup.pick(list(nas.archives), 'alice', '2026-11-19T03:00:00')
+    nas.down = False
+    nas.answer = original
+    assert backup.create(S, server) == 0
+    assert not any('2026-11-19T03:00:00' in n for n in nas.archives)
+
+
+def test_a_clock_collision_does_not_replace_or_delete_a_good_run(server, nas):
+    assert backup.create(S, server) == 0
+    first = nas.archives.copy()
+    Clock.days = 0
+    assert backup.create(S, server) == 1
+    assert nas.archives == first
+
+
 def test_a_run_cut_short_is_deleted_by_the_next_and_old_backups_go(server, nas):
+    nas.archives['2026-11-03T03:00:00.instance.alice.checkpoint.1'] = {}
     nas.archives["2026-11-01T03:00:00.instance.alice"] = {"data": b"{}"}   # its server's archive never came
     nas.archives["before-restore.alice.2026-11-02T10:00:00"] = {"data": b"{}"}
     assert backup.create(S, server) == 0
@@ -426,6 +678,13 @@ def test_a_run_cut_short_is_deleted_by_the_next_and_old_backups_go(server, nas):
     assert nas.ran("borg compact")
 
 
+def test_an_instance_named_checkpoint_is_not_an_interrupted_archive(server, nas):
+    nas.archives["2026-11-01T03:00:00.instance.checkpoint"] = {}
+    nas.archives["2026-11-01T03:00:00.server"] = {}
+    backup.tidy(S)
+    assert "2026-11-01T03:00:00.instance.checkpoint" in nas.archives
+
+
 def test_an_instance_named_server_is_kept_apart_from_the_servers_own_backups(server, nas, incus, capsys):
     server.instances["server"] = server.instances.pop("bob")
     server.get("server").name = "server"
@@ -438,6 +697,12 @@ def test_an_instance_named_server_is_kept_apart_from_the_servers_own_backups(ser
     capsys.readouterr()
     backup.list_backups(S)
     assert capsys.readouterr().out == f"{run}  alice, carol, server\n"
+
+
+def test_a_local_autostart_override_would_defeat_the_restore_profile(server, nas, incus):
+    incus.containers["alice"]["config"]["boot.autostart"] = "true"
+    assert backup.create(S, server) == 1
+    assert "boot.autostart" in backup.STATUS_FILE.read_text() and not incus.ran("incus export alice")
 
 
 def test_an_instance_without_its_container_fails_the_backup(server, nas, incus):
@@ -490,6 +755,15 @@ def test_during_an_unfinished_update_a_backup_records_the_release_it_goes_to(ser
     update.UNFINISHED.write_text("v3 c3 bob\n")
     backup.create(S, server)
     assert {json.loads(a["comment"])["release"][0] for a in nas.archives.values() if a.get("comment")} == {"v3"}
+
+
+def test_mixed_scheduled_backup_during_pool_repair_keeps_the_target_release(incremental, server, nas):
+    update.UNFINISHED.write_text("v3 c3 @pool alice bob\n")
+    assert backup.create(incremental, server, scheduled=True) == 0
+    assert update.pool_repairs() == ["alice", "bob"]
+    details = [json.loads(a["comment"]) for a in nas.archives.values() if a.get("comment")]
+    assert {d.get("format") for d in details} == {"files-v1", None}
+    assert all(d["release"] == ["v3", "c3"] for d in details)
 
 
 def test_without_backups_the_nightly_update_goes_on(nas):
@@ -548,8 +822,9 @@ def test_an_instance_comes_back_as_it_was_and_its_state_just_before_is_kept(serv
     assert json.loads(nas.archives[fallback]["data"])["files"]["/home/x/.hermes/state.db"] == \
         "alice's chats, some deleted by mistake"
     assert json.loads(nas.archives[fallback]["data"])["state"] == "STOPPED"
-    assert incus.index("incus stop alice") < incus.index("incus delete --force alice") < \
-        incus.index("incus import - alice --storage thinny-alice")
+    assert incus.index("incus stop alice") < incus.index("incus delete alice") < \
+        incus.index("incus import - ")
+    assert incus.ran("--storage thinny-alice") and not nas.projects
     assert "thinny-alice" in incus.pools
     # finished as a moved instance is, at this server's release, with its users' settings
     alice = server.get("alice")
@@ -611,6 +886,80 @@ def test_a_restore_that_cannot_work_changes_nothing(server, nas, incus, monkeypa
     assert not incus.ran("incus stop") and not backup.RESTORE.exists()
 
 
+@pytest.mark.parametrize('whole', [False, True])
+@pytest.mark.parametrize('format_, error', [('unknown', 'format'), ('files-v1', '6.0.5')])
+def test_unsupported_archives_change_nothing(old_server, nas, incus, tmp_path, server, whole, format_, error, monkeypatch):
+    ubuntu_host(monkeypatch, server_version='6.0.4')
+    archive = nas.archives[f'{old_server}.instance.bob']
+    archive['comment'] = json.dumps(json.loads(archive['comment']) | {'format': format_})
+    with pytest.raises(CommandError, match=error):
+        if whole:
+            backup.restore_all(S, new_server(incus, tmp_path))
+        else:
+            backup.restore(S, server, 'bob')
+    assert not incus.ran('incus stop') and not backup.RESTORE.exists()
+    if whole:
+        assert settings.CONFIG_TOML.read_text() == CONFIG
+
+
+def test_restore_budgets_the_uncompressed_tree_upload_and_pool_before_stopping(server, nas, incus, monkeypatch):
+    backup.create(S, server)
+    archive = nas.archives[f'{runs(nas)[0]}.instance.alice']
+    tree = {'entries': 5000, 'bytes': 4 * 2**30, 'sha256': 'a' * 64}
+    archive['comment'] = json.dumps(json.loads(archive['comment']) | {'format': 'files-v1', 'tree': tree,
+                                                                    'index': 'b' * 64})
+    ubuntu_host(monkeypatch)
+    server_disk(monkeypatch, 100 * 2**30, free=19 * 2**30)
+    with pytest.raises(CommandError, match='the server needs'):
+        backup.restore(S, server, 'alice')
+    assert not incus.ran('incus stop') and not backup.RESTORE.exists()
+
+
+@pytest.mark.parametrize('bad', ['extract', 'tar', 'import'])
+def test_an_incomplete_tree_stays_isolated_and_retry_starts_over(server, nas, incus, monkeypatch, tmp_path, bad):
+    server.save()
+    backup.create(S, server)
+    archive = nas.archives[f'{runs(nas)[0]}.instance.alice']
+    tree = {'entries': 2, 'bytes': 4, 'sha256': 'a' * 64}
+    archive['comment'] = json.dumps(json.loads(archive['comment']) | {'format': 'files-v1', 'tree': tree,
+                                                                    'index': hashlib.sha256(b'index').hexdigest()})
+    ubuntu_host(monkeypatch)
+    monkeypatch.setattr(backup.instances, 'SERVER_DISK', str(tmp_path))
+    monkeypatch.setattr(shutil, 'disk_usage', lambda path: types.SimpleNamespace(total=100 * 2**30, free=70 * 2**30))
+    extracted = []
+    original = nas.answer
+
+    def answer(cmd, env, cwd=None):
+        if cmd[:2] == ['borg', 'extract']:
+            assert not list(cwd.iterdir()) and cwd.parents[1].stat().st_mode & 0o777 == 0o700
+            extracted.append(cwd)
+            (cwd / 'thinny-index.yaml').write_bytes(b'index')
+            return '', '', 0
+        if cmd[0] == 'bash':
+            result = original(['bash', f'{runs(nas)[0]}.instance.alice', *cmd[-2:]], env)
+            if bad == 'tar':
+                return '', 'producer failed', 1   # even though Incus accepted it
+            return result
+        return original(cmd, env, cwd)
+
+    def manifest(folder):
+        if bad == ('extract' if folder in extracted else 'import'):
+            return tree | {'entries': 1}
+        return tree
+
+    monkeypatch.setattr(backup.backup_files, 'manifest', manifest)
+    nas.answer = answer
+    with pytest.raises(CommandError, match='incomplete|producer failed|do not match'):
+        backup.restore(S, server, 'alice')
+    assert 'alice' not in incus.containers and not json.loads(backup.RESTORE.read_text())['verified']
+    assert not extracted[0].parents[1].exists()
+    extracted[0].mkdir(parents=True)   # like a kill before finally
+    bad = None
+    backup.restore(S, Registry.load(), 'alice')
+    assert len(set(extracted)) == 2 and not any(p.parents[1].exists() for p in extracted)
+    assert not nas.projects and chats(incus, 'alice') == "alice's chats"
+
+
 def test_a_restore_cut_short_goes_on_where_it_stopped(server, nas, incus):
     backup.create(S, server)
     nas.down = False
@@ -633,6 +982,158 @@ def test_a_restore_cut_short_goes_on_where_it_stopped(server, nas, incus):
     backup.restore(S, server, "alice")
     assert chats(incus, "alice") == "alice's chats" and server.get("alice").state == "active"
     assert len([name for name in nas.archives if name.startswith("before-restore.")]) == 1   # it was gone by then
+
+
+@pytest.mark.parametrize("single", [True, False])
+@pytest.mark.parametrize("cut", ["producer", "move", "rename"])
+def test_only_a_verified_import_gets_the_instances_name(old_server, server, nas, incus, tmp_path, single, cut):
+    if not single:
+        new_server(incus, tmp_path)
+
+    def restore():
+        if single:
+            backup.restore(S, Registry.load(), "alice")
+        else:
+            backup.restore_all(S, Registry.load())
+
+    original = nas.answer
+
+    def interrupt(cmd, env, cwd=None):
+        if cut == "rename" and cmd[:2] == ["incus", "move"] and "--project" not in cmd:
+            raise KeyboardInterrupt
+        result = original(cmd, env, cwd)
+        if cut == "producer" and cmd[0] == "bash":   # Incus succeeded but borg failed
+            return "", "lost connection", 2
+        if cut == "move" and cmd[:2] == ["incus", "move"]:
+            raise KeyboardInterrupt
+        return result
+
+    nas.answer = interrupt
+    with pytest.raises((KeyboardInterrupt, CommandError)):
+        restore()
+    assert "alice" not in incus.containers
+    if cut == "producer":
+        [project] = nas.projects.values()
+        assert len(project["containers"]) == 1
+    else:
+        [stage] = [c for n, c in incus.containers.items() if n.startswith("thinny-restore-")]
+        assert stage["state"] == "STOPPED" and stage["config"]["boot.autostart"] == "false"
+    nas.answer = original
+    incus.calls.clear()
+    restore()
+    assert incus.ran("--storage thinny-alice") == (cut != "rename")
+    assert chats(incus, "alice") == "alice's chats"
+    assert not nas.projects and set(incus.containers) == {"alice", "bob", "carol"}
+
+
+@pytest.mark.parametrize("listing", ["project list", "list", "profile list"])
+@pytest.mark.parametrize("output, code", [
+    ("", 0), ("private", 0), ("null", 0), ("{}", 0), ('["private"]', 0), ('[{"name": 1}]', 0),
+    ('[{"name": ""}]', 0), ('[{"name": "a/b"}]', 0), ('[{"name": "thinny-instance"}, {"config": "private"}]', 0),
+    ("private", 1),
+])
+def test_a_bad_listing_cannot_authorize_stage_cleanup(server, nas, listing, output, code):
+    stage = "thinny-restore-" + "a" * 32
+    nas.projects[stage] = {"profiles": {render.PROFILE: ""}, "containers": {stage: {}}}
+    original = nas.answer
+
+    def fail(cmd, env, cwd=None):
+        if cmd[1:1 + len(listing.split())] == listing.split():
+            return output, "private", code
+        return original(cmd, env, cwd)
+
+    nas.answer = fail
+    with pytest.raises(CommandError, match="incus " + listing) as error:
+        backup.discard_stage(stage, "thinny-alice")
+    assert "private" not in str(error.value)
+    assert not nas.ran(" delete ")
+
+
+@pytest.mark.parametrize("cut", ["stop", "delete", "replace", "finish"])
+def test_single_resume_will_not_touch_a_namesake(server, nas, incus, monkeypatch, cut):
+    server.save()
+    backup.create(S, server)
+    original = backup.checkpoint
+
+    def interrupt(marker):
+        original(marker)
+        if marker["step"] == cut:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(backup, "checkpoint", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        backup.restore(S, server, "alice")
+    monkeypatch.setattr(backup, "checkpoint", original)
+    other = incus.containers["alice"] = incus_container("elsewhere") | {
+        "pool": "thinny-alice", "config": {"volatile.uuid": "other"}, "state": "STOPPED"}
+    incus.calls.clear()
+    with pytest.raises(CommandError, match="alice"):
+        backup.restore(S, Registry.load(), "alice")
+    assert incus.containers["alice"] is other and other["state"] == "STOPPED"
+    assert not incus.ran("incus delete") and not incus.ran("incus stop") and backup.RESTORE.exists()
+
+
+@pytest.mark.parametrize("lost", ["fallback", "identity"])
+def test_resume_only_deletes_the_original_with_its_fallback_still_available(server, nas, incus, monkeypatch, lost):
+    backup.create(S, server)
+    original = backup.checkpoint
+
+    def interrupt(marker):
+        original(marker)
+        if marker["step"] == "delete":
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as m:
+        m.setattr(backup, "checkpoint", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            backup.restore(S, server, "alice")
+    fallback = backup.restore_marker()["fallback"]
+    if lost == "fallback":
+        del nas.archives[fallback]
+    else:   # a copy of the old container in the very same pool, even with its old UUID
+        incus.containers["alice"] = json.loads(nas.archives[fallback]["data"])
+    with pytest.raises(CommandError, match="alice"):
+        backup.restore(S, server, "alice")
+    assert not incus.ran("incus delete") and backup.RESTORE.exists()
+
+
+def test_a_failed_single_import_can_return_to_its_one_fallback(server, nas, incus):
+    server.save()
+    backup.create(S, server)
+    incus.containers["alice"]["files"]["/home/x/.hermes/state.db"] = "more recent"
+    nas.archives[f"{runs(nas)[0]}.instance.alice"]["data"] = b"damaged"
+    with pytest.raises(CommandError, match="incus import"):
+        backup.restore(S, server, "alice")
+    [fallback] = [n for n in nas.archives if n.startswith("before-restore.")]
+    with pytest.raises(CommandError, match="unfinished"):
+        backup.restore(S, Registry.load(), "alice", "other")
+    backup.restore(S, Registry.load(), "alice", fallback)
+    assert chats(incus, "alice") == "more recent" and not nas.projects
+    assert [n for n in nas.archives if n.startswith("before-restore.")] == [fallback]
+
+
+def test_failed_sync_keeps_the_previous_restore_decision(server, monkeypatch):
+    backup.checkpoint({"step": "before"})
+
+    def no_room(fd):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "fsync", no_room)
+    with pytest.raises(OSError):
+        backup.checkpoint({"step": "after"})
+    assert json.loads(backup.RESTORE.read_text()) == {"step": "before"}
+
+
+@pytest.mark.parametrize("corrupt", ["", "{}", "null", '{"name":null,"run":"old","step":"instances"}',
+                                     '{"name":null,"verified":{},"step":"instances"}',
+                                     '{"name":null,"run":"a","verified":{},"members":{},"step":"instances",'
+                                     '"stage":"default"}',
+                                     '{"name":"alice","step":"replace","archive":"a"}'])
+def test_unknown_restore_state_never_authorizes_replacement(server, nas, incus, corrupt):
+    backup.RESTORE.write_text(corrupt)
+    with pytest.raises(CommandError, match="restore.json"):
+        backup.restore(S, server, "alice")
+    assert not incus.ran("incus delete") and backup.create(S, server) == 1
 
 
 def new_server(incus, tmp_path):
@@ -711,8 +1212,9 @@ def test_a_new_server_gets_the_old_ones_settings_and_instances_as_they_were(old_
     assert f"This server is back as it was in {old_server}." in capsys.readouterr().out
 
 
-def test_after_an_unfinished_update_every_instance_goes_to_its_release(server, nas, incus, tmp_path):
-    update.UNFINISHED.write_text("v3 c3 bob\n")   # alice may be at v3 already, so none may stay at v2
+@pytest.mark.parametrize("outstanding", ["bob", "@pool alice bob"])
+def test_after_an_unfinished_update_every_instance_goes_to_its_release(server, nas, incus, tmp_path, outstanding):
+    update.UNFINISHED.write_text(f"v3 c3 {outstanding}\n")   # alice may be at v3 already, so none may stay at v2
     host.write_release("w2", "d2", host.WEBUI_RELEASE_FILE)
     update.UNFINISHED_WEBUI.write_text("w3 d3\n")   # the same for WebUI
     backup.create(S, server)
@@ -734,8 +1236,45 @@ def test_a_restore_of_everything_cut_short_goes_on_where_it_stopped(old_server, 
     nas.archives[f"{old_server}.instance.bob"]["data"] = json.dumps(incus_container("bob")).encode()
     incus.calls.clear()
     backup.restore_all(S, Registry.load())
-    assert not incus.ran("incus import - alice") and incus.ran("incus import - bob")
+    assert not incus.ran("--storage thinny-alice") and incus.ran("--storage thinny-bob")
     assert Registry.load().get("bob").state == "active" and not backup.RESTORE.exists()
+
+
+@pytest.mark.parametrize("problem", ["unrelated", "swapped", "missing", "archive", "registry", "source"])
+def test_restore_all_checks_its_progress_before_apply_or_start(old_server, nas, incus, tmp_path, problem):
+    archive = f"{old_server}.instance.bob"
+    nas.archives[archive]["data"] = b"cut off"
+    with pytest.raises(CommandError, match="incus import"):
+        backup.restore_all(S, new_server(incus, tmp_path))
+    nas.archives[archive]["data"] = json.dumps(incus_container("bob")).encode()
+    if problem == "unrelated":
+        incus.containers["bob"] = incus_container("someone") | {"state": "STOPPED"}
+    if problem == "swapped":
+        incus.containers["alice"]["config"].pop("user.thinny.restore")
+    if problem == "missing":
+        del incus.containers["alice"]
+    if problem == "archive":
+        del nas.archives[archive]
+    if problem == "registry":
+        (tmp_path / "state/instances.json").unlink()
+    incus.calls.clear()
+    with pytest.raises(CommandError):
+        backup.restore_all(S, Registry.load(), "other" if problem == "source" else None)
+    assert len(nas.applied) == 1 and backup.RESTORE.exists()
+    assert not incus.ran("incus start") and not incus.ran("incus delete")
+
+
+def test_pending_with_and_without_an_archive_and_disabled_are_not_started(server, nas, incus, tmp_path):
+    server.get("alice").state = server.get("bob").state = "pending"
+    del incus.containers["bob"]
+    server.save()
+    assert backup.create(S, server) == 0
+    backup.restore_all(S, new_server(incus, tmp_path))
+    assert set(incus.containers) == {"alice", "carol"}
+    assert all(c["state"] == "STOPPED" and c["config"]["boot.autostart"] == "false"
+               for c in incus.containers.values())
+    backup.instances.add(S, Registry.load(), "alice", "local")
+    assert "boot.autostart" not in incus.containers["alice"]["config"]
 
 
 def incus_container(name):
