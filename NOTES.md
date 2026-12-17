@@ -162,6 +162,30 @@ Debian 13, kernel 6.12, Incus 6.0.4 (`incus-base`), Hermes v0.23.0 -> v0.23.1. A
   Four real containers with synthetic installers, user services and HTTP checks: two 600 MiB allocations
   overlapped under temporary boosts, the fourth instance finished during the second's delayed restart,
   and the run fell back to serial with insufficient room for both limits. Not a Hermes benchmark.
+- Combined nightly run (2026-12-17, `f821eec`): Debian 13 KVM guest, 10 vCPUs, 20.5 GiB RAM,
+  Incus 6.0.4, four Debian 13 instances (4 CPUs each, three Webapps and one WebUI v0.52.797).
+  Started `thinny-update.service` once each from separate overlays of the same powered-off server
+  and empty encrypted borg 1.4.0 repository (second guest disk, append-only over localhost SSH).
+  Both were first backups with incremental mode on: three `files-v1`, one native (a FIFO).
+  With SSH stopped, the failed backup prevented the update. The thinny clone was already current
+  against a local bundle. Started at Hermes v1.0.1 and set `min_release_age_hours` in the lab so
+  v1.0.2 (`750c82d8`) was due. Official installer, Webapp build and built-ins, Claude Code 2.1.347
+  preinstalled from the vendor's SHA-512-checked npm package.
+  - Parallel first: 24:27 total, 10:42 from scheduled update through maintenance. Serial default:
+    26:10 total, 12:31 updating. One pair, not a forecast: the first installer alone took 3:20 vs
+    1:41. After the checked canary the next two installers overlapped for 75 s. The fourth instance
+    started 6 s before the WebUI instance finished. Gateway and WebUI unit invocation IDs changed,
+    HTTP 302 then 200, both plugins enabled. Synthetic data, no provider login or live replies.
+  - In both runs every instance hit its temporary 6 GiB limit (`memory.peak`, `memory.events:max`),
+    with no OOM kills. All returned to 4 GiB limits. Sampling every 0.5 s, the two boosted containers
+    together reached 9,933 MiB (`memory.current`, including cache); guest `MemAvailable` bottomed at
+    13,167 MiB. These are capped measurements, not estimates of unconstrained demand.
+  - Restored the parallel run's pre-update backup on a fresh server. Losing SSH after the restore
+    checkpoint blocked scheduled backup, update and instance restart until resume. All four came
+    back at v1.0.1 with their files and SQLite checks intact. On the next rollout, killed the
+    updater with both workers' checkouts already at v1.0.2. The interlock blocked same-boot retries.
+    After reboot, single restore was still refused. The scheduled backup recorded the pinned tag
+    and commit in both formats; serial repair reinstalled both workers, then updated the fourth.
 - Policy: a read-only `/etc/hermes` disk (`shift=true`) was honoured ("9 managed settings
   were not saved"); model-guard mounted read-only into `hermes-agent/plugins/` plus a
   `.git/info/exclude` line was enabled. Managed `plugins.enabled` replaces the instance's
@@ -947,8 +971,7 @@ safety copy, rollback 479.28 s.
 
 ## 3. Open questions
 
-- WebUI after a real Hermes update (its restart with the gateway is tested with fakes only), and
-  with Firefox and over LAN through Caddy.
+- WebUI with Firefox and over LAN through Caddy; a chat in progress during a Hermes update.
 
 - The Google Sheet of the access trace is tested against a stand-in only: check a real Apps
   Script web app, its "ok" after the redirect, and the answer of one not open to anyone.
