@@ -879,7 +879,8 @@ thinny backup list     # the backups: each run, with its instances
 ### Incremental backups (experimental)
 
 For **large instances with few changes**. Native exports remain the default. File backups and their
-restores require `python3-yaml` and one of these combinations on the thinny server:
+restores require `python3-yaml`, GNU tar and `setpriv` (util-linux) with capability support on the
+thinny server. Use the distribution packages with one of these combinations:
 
 | Server | borg | Incus |
 | --- | --- | --- |
@@ -892,8 +893,10 @@ are accepted, not individually tested. The Incus client and server may differ in
 meet the minimum. Check `borg --version` and `incus version` before upgrading or rolling back:
 pre-releases, other series and versions below the minimum block file backups and restores on Ubuntu.
 
-Use the same stack for recovery. Set `incremental = true` under `[backup]`, run `thinny backup` and
-try a restore on a spare server before relying on it.
+Use the same stack for recovery. Upgrade the recovery copy of thinny **first**, even if you already
+use incremental backups: eligible Docker instances can now switch from native exports to `files-v2`.
+Set `incremental = true` under `[backup]`, run `thinny backup` and try a restore on a spare server
+before relying on it. Check the restored containers, including files deleted from lower image layers.
 
 - Instead of reading a whole export, borg reads the files of an Incus read-only snapshot. It uses
   inode, size and change time (rather than modification time) to reuse unchanged files. It still visits
@@ -906,24 +909,31 @@ try a restore on a spare server before relying on it.
   whether live or stale. Applications or service managers must recreate them on startup. This goes by
   type, not name: parent directories, regular files named `*.sock` and even symlinks to sockets are
   still backed up. Such a symlink can point to a missing socket after restore.
-- FIFOs, device nodes, other unsupported special files and nested subvolumes still require a native
+- `files-v2` preserves character `0:0` nodes under `rootfs` (including linked OverlayFS whiteouts).
+  These can hide deleted files. Thinny keeps them even in Docker work directories; it never opens
+  them. Tested with Docker `overlay2`, `userxattr`, index and metacopy off. Device attributes,
+  incomplete or excessive links (over 4096 linked whiteout names), trusted attributes and unrecognized
+  overlay metadata such as file handles or redirects rule out v2. Trees without these devices still
+  use the `files-v1` rules. Either file format extracts with borg unable to create other devices.
+- FIFOs, other devices, unsupported special files and nested subvolumes still require a native
   export, as do deep, long or non-UTF-8 paths to back up and metadata outside staging limits. Thinny
   removes the snapshot and logs why it uses the usual export **for that instance** (a slightly later
   instant, also traced). A read error, borg warning or unsupported software version fails the run
   instead. Neither format guarantees inode flags such as immutable, append-only, nodump or no-CoW;
   don't rely on them after restore.
-- Restores of `files-v1` need extra free space and inodes under `/var/lib/incus`. Budget two uncompressed
+- Both file formats need extra free space and inodes under `/var/lib/incus` to restore. Budget two uncompressed
   copies (private extraction and Incus upload), file and directory overhead and pool growth, above the
   last 10% of the disk. Counting sparse files at full size can refuse a restore that would fit. The
   estimate doesn't guarantee space, especially with concurrent writes or shared extents. A retry removes
   the unfinished extraction first. The safety copy before a single restore is still a native export.
-- Leave room on the instance's disk too. A `files-v1` restore preserves sparse file contents but may
+- Leave room on the instance's disk too. Restoring from files preserves sparse file contents but may
   write out empty regions that share a borg chunk with data. Compression helps, but the restored files
   can take more space.
 - To go back to native backups, set `incremental = false`. No repository conversion is needed. **Don't
-  downgrade thinny** while you need file backups: older versions can't identify them and could delete
-  the instance before failing to import. Keep this version or newer for recovery. A whole-server restore
-  brings back the old server's setting too.
+  downgrade thinny** during recovery or while you need file backups. A v1-only reader refuses v2;
+  versions predating file backups could delete the instance before failing to import. Keep this version
+  or newer for recovery. A whole-server restore stays on its chosen run and brings back the old server's
+  setting too.
 
 ### Restore an instance
 
@@ -970,7 +980,7 @@ thinny backup restore alice --from 2026-11-18T03:00:12   # a run from thinny bac
   changes wait for the restore. `thinny config edit` can still save corrections without applying them.
 - Each import gets a temporary Incus project with autostart off. Only after Borg **and** Incus succeed
   and the stopped container moves back to the default project does thinny record it as verified and
-  give it its normal name. For `files-v1`, tar must succeed too. thinny compares the extracted and
+  give it its normal name. For both file formats, tar must succeed too. thinny compares the extracted and
   imported trees with the backup's metadata (paths, types, sizes, links, ownership, permissions, mtimes
   and extended attributes). This isn't a second hash of file contents; borg checks its chunks.
   A retry discards an unfinished attempt and keeps verified imports. If Incus is still working, wait
