@@ -458,9 +458,17 @@ def test_a_backup_takes_every_container_running_and_then_the_servers_settings(se
     assert checks.backup_status(dt.datetime.fromisoformat(run).astimezone(dt.UTC))[0] == "OK"
 
 
+def ubuntu_host(monkeypatch, server_version='6.0.5'):
+    files = backup.backup_files
+    monkeypatch.setattr(files.platform, 'freedesktop_os_release', lambda: {'ID': 'ubuntu', 'VERSION_ID': '26.04'})
+    versions = {'borg': 'borg 1.4.10\n', 'incus': f'Client version: 6.0.11\nServer version: {server_version}\n'}
+    monkeypatch.setattr(files, 'run', lambda cmd: types.SimpleNamespace(stdout=versions[cmd[0]]))
+    monkeypatch.setattr(files.importlib.util, 'find_spec', lambda name: name == 'yaml')
+
+
 @pytest.fixture
 def incremental(server, nas, incus, monkeypatch, tmp_path):
-    monkeypatch.setattr(backup.backup_files, 'require_support', lambda: None)
+    ubuntu_host(monkeypatch)
     monkeypatch.setattr(backup.backup_files, 'index', lambda *args: 'index')
     monkeypatch.setattr(backup.instances, 'SERVER_DISK', str(tmp_path))
     monkeypatch.setattr(shutil, 'disk_usage', lambda path: types.SimpleNamespace(total=100 * 2**30, free=70 * 2**30))
@@ -516,10 +524,10 @@ def incremental(server, nas, incus, monkeypatch, tmp_path):
     return settings.parse(CONFIG + 'incremental = true\n')
 
 
-def test_opt_in_refuses_an_unsupported_host_before_creating_a_snapshot(server, nas, monkeypatch):
-    monkeypatch.setattr(backup.backup_files.platform, 'freedesktop_os_release', lambda: {'ID': 'unsupported'})
+def test_opt_in_refuses_an_incus_downgrade_before_creating_a_snapshot(server, nas, monkeypatch):
+    ubuntu_host(monkeypatch, server_version='6.0.4')
     assert backup.create(settings.parse(CONFIG + 'incremental = true\n'), server) == 1
-    assert 'Debian' in backup.STATUS_FILE.read_text() and not nas.ran('incus snapshot')
+    assert '6.0.5' in backup.STATUS_FILE.read_text() and not nas.ran('incus snapshot')
 
 
 def test_eligible_instances_keep_their_own_cache_and_unsupported_ones_export(incremental, server, nas, incus):
@@ -870,9 +878,9 @@ def test_a_restore_that_cannot_work_changes_nothing(server, nas, incus, monkeypa
 
 
 @pytest.mark.parametrize('whole', [False, True])
-@pytest.mark.parametrize('format_, error', [('unknown', 'format'), ('files-v1', 'Debian')])
+@pytest.mark.parametrize('format_, error', [('unknown', 'format'), ('files-v1', '6.0.5')])
 def test_unsupported_archives_change_nothing(old_server, nas, incus, tmp_path, server, whole, format_, error, monkeypatch):
-    monkeypatch.setattr(backup.backup_files.platform, 'freedesktop_os_release', lambda: {'ID': 'unsupported'})
+    ubuntu_host(monkeypatch, server_version='6.0.4')
     archive = nas.archives[f'{old_server}.instance.bob']
     archive['comment'] = json.dumps(json.loads(archive['comment']) | {'format': format_})
     with pytest.raises(CommandError, match=error):
@@ -891,7 +899,7 @@ def test_restore_budgets_the_uncompressed_tree_upload_and_pool_before_stopping(s
     tree = {'entries': 5000, 'bytes': 4 * 2**30, 'sha256': 'a' * 64}
     archive['comment'] = json.dumps(json.loads(archive['comment']) | {'format': 'files-v1', 'tree': tree,
                                                                     'index': 'b' * 64})
-    monkeypatch.setattr(backup.backup_files, 'require_support', lambda: None)
+    ubuntu_host(monkeypatch)
     server_disk(monkeypatch, 100 * 2**30, free=19 * 2**30)
     with pytest.raises(CommandError, match='the server needs'):
         backup.restore(S, server, 'alice')
@@ -906,7 +914,7 @@ def test_an_incomplete_tree_stays_isolated_and_retry_starts_over(server, nas, in
     tree = {'entries': 2, 'bytes': 4, 'sha256': 'a' * 64}
     archive['comment'] = json.dumps(json.loads(archive['comment']) | {'format': 'files-v1', 'tree': tree,
                                                                     'index': hashlib.sha256(b'index').hexdigest()})
-    monkeypatch.setattr(backup.backup_files, 'require_support', lambda: None)
+    ubuntu_host(monkeypatch)
     monkeypatch.setattr(backup.instances, 'SERVER_DISK', str(tmp_path))
     monkeypatch.setattr(shutil, 'disk_usage', lambda path: types.SimpleNamespace(total=100 * 2**30, free=70 * 2**30))
     extracted = []

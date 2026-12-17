@@ -15,19 +15,23 @@ from .system import CommandError, run
 def require_support() -> None:
     os_info = platform.freedesktop_os_release()
     host = os_info.get("ID"), os_info.get("VERSION_ID")
-    ubuntu = {("ubuntu", "24.04"): ("borg 1.2.8", "6.0.0"), ("ubuntu", "26.04"): ("borg 1.4.4", "6.0.5")}
+    # Tested borg series, minimum borg patch and minimum Incus 6.0 patch (client and server).
+    ubuntu = {("ubuntu", "24.04"): ("1.2", 8, 0), ("ubuntu", "26.04"): ("1.4", 4, 5)}
     supported = False
     if host == ("debian", "13"):
         supported = (run(["borg", "--version"]).stdout.startswith("borg 1.4.") and
                      "Server version: 6.0." in run(["incus", "version"]).stdout)
     elif host in ubuntu:
-        borg, incus = ubuntu[host]
-        versions = [f"Client version: {incus}", f"Server version: {incus}"]
-        supported = (run(["borg", "--version"]).stdout.strip() == borg and
-                     run(["incus", "version"]).stdout.splitlines() == versions)
+        series, min_borg, min_incus = ubuntu[host]
+        borg = re.fullmatch(rf"borg {re.escape(series)}\.([0-9]+)", run(["borg", "--version"]).stdout.strip())
+        incus = re.fullmatch(r"Client version: 6\.0\.([0-9]+)\nServer version: 6\.0\.([0-9]+)",
+                             run(["incus", "version"]).stdout.strip())
+        supported = (borg is not None and incus is not None and int(borg[1]) >= min_borg and
+                     min(map(int, incus.groups())) >= min_incus)
     if not supported:
         raise CommandError("files-v1 requires Debian 13 (borg 1.4, Incus 6.0), Ubuntu 24.04 (borg 1.2.8, Incus 6.0.0) "
-                           "or Ubuntu 26.04 (borg 1.4.4, Incus 6.0.5)")
+                           "or Ubuntu 26.04 (borg 1.4.4, Incus 6.0.5). Ubuntu accepts these tested versions or later "
+                           "stable patches in the same series for borg and both Incus client and server.")
     if not importlib.util.find_spec("yaml"):
         raise CommandError("incremental backups require python3-yaml")
 

@@ -16,11 +16,19 @@ from thinny.system import CommandError
     ("debian", "12", "1.4.0", "6.0.4", False),
     ("ubuntu", "24.04", "1.2.8", "6.0.0", True),
     ("ubuntu", "26.04", "1.4.4", "6.0.5", True),
-    ("ubuntu", "24.04", "1.2.9", "6.0.0", False),
-    ("ubuntu", "24.04", "1.2.8", "6.0.1", False),
+    ("ubuntu", "24.04", "1.2.9", "6.0.0", True),
+    ("ubuntu", "24.04", "1.2.10", "6.0.10", True),
+    ("ubuntu", "26.04", "1.4.4", "6.0.50", True),
+    ("ubuntu", "26.04", "1.4.40", "6.0.5", True),
+    ("ubuntu", "24.04", "1.2.7", "6.0.0", False),
+    ("ubuntu", "26.04", "1.4.3", "6.0.5", False),
     ("ubuntu", "24.04", "1.4.4", "6.0.5", False),
-    ("ubuntu", "26.04", "1.4.4", "6.0.50", False),
-    ("ubuntu", "26.04", "1.4.40", "6.0.5", False),
+    ("ubuntu", "26.04", "1.2.10", "6.0.5", False),
+    ("ubuntu", "26.04", "2.0.0", "6.0.5", False),
+    ("ubuntu", "24.04", "1.2.9rc1", "6.0.0", False),
+    ("ubuntu", "26.04", "1.4.5.dev1", "6.0.5", False),
+    ("ubuntu", "24.04", "1.2", "6.0.0", False),
+    ("ubuntu", "24.04", "1.2.8 extra", "6.0.0", False),
     ("ubuntu", "22.04", "1.2.8", "6.0.0", False),
 ])
 def test_files_support_depends_on_the_host_and_package_combination(monkeypatch, os_id, release, borg, incus, supported):
@@ -33,14 +41,28 @@ def test_files_support_depends_on_the_host_and_package_combination(monkeypatch, 
             files.require_support()
         return
     files.require_support()
-    if os_id == "ubuntu":
-        versions["incus"] = f"Client version: 6.1.0\nServer version: {incus}\n"
-        with pytest.raises(CommandError, match="files-v1"):
-            files.require_support()
-        versions["incus"] = f"Client version: {incus}\nServer version: {incus}\n"
     monkeypatch.setattr(files.importlib.util, "find_spec", lambda name: None)
     with pytest.raises(CommandError, match="python3-yaml"):
         files.require_support()
+
+
+@pytest.mark.parametrize("client, server, supported", [
+    ("6.0.5", "6.0.12", True), ("6.0.12", "6.0.5", True),
+    ("6.0.4", "6.0.12", False), ("6.0.12", "6.0.4", False),
+    ("6.1.0", "6.0.5", False), ("6.0.5", "6.1.0", False),
+    ("6.0.6~rc1", "6.0.5", False), ("6.0.5", "6.0.6-rc.1", False),
+    ("6.0.5", "unreachable", False), ("6.0.5", "6.0.5\nServer version: 6.0.6", False),
+])
+def test_ubuntu_checks_both_incus_versions_independently(monkeypatch, client, server, supported):
+    monkeypatch.setattr(files.platform, "freedesktop_os_release", lambda: {"ID": "ubuntu", "VERSION_ID": "26.04"})
+    versions = {"borg": "borg 1.4.4\n", "incus": f"Client version: {client}\nServer version: {server}\n"}
+    monkeypatch.setattr(files, "run", lambda cmd: types.SimpleNamespace(stdout=versions[cmd[0]]))
+    monkeypatch.setattr(files.importlib.util, "find_spec", lambda name: name == "yaml")
+    if supported:
+        files.require_support()
+    else:
+        with pytest.raises(CommandError, match="files-v1"):
+            files.require_support()
 
 
 def tree(path):

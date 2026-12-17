@@ -857,11 +857,14 @@ restores require `python3-yaml` and one of these combinations on the thinny serv
 | Server | borg | Incus |
 | --- | --- | --- |
 | Debian 13 | 1.4.x | 6.0.x |
-| Ubuntu 24.04 | 1.2.8 | 6.0.0 |
-| Ubuntu 26.04 | 1.4.4 | 6.0.5 |
+| Ubuntu 24.04 | 1.2.x from 1.2.8 | 6.0.x from 6.0.0 |
+| Ubuntu 26.04 | 1.4.x from 1.4.4 | 6.0.x from 6.0.5 |
 
-On Ubuntu the versions reported by `borg --version` and `incus version` (client and server) must match
-exactly. A version change can block both backups and restores of file archives. Check before upgrading.
+On Ubuntu, the minimum versions above were tested together. Later stable patches in the same series
+are accepted, not individually tested. The Incus client and server may differ in patch level; both must
+meet the minimum. Check `borg --version` and `incus version` before upgrading or rolling back:
+pre-releases, other series and versions below the minimum block file backups and restores on Ubuntu.
+
 Use the same stack for recovery. Set `incremental = true` under `[backup]`, run `thinny backup` and
 try a restore on a spare server before relying on it.
 

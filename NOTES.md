@@ -855,6 +855,10 @@ Native remained the default. Stock packages, no vendor binary replacements for I
 | Ubuntu 26.04.1 | incus-base 6.0.5-8 | 1.4.4-3 | 6.17.1-1build1 | 6.0.3-1build1 |
 | Debian 13 | incus-base 6.0.4-2+deb13u12 | 1.4.0-5 | 6.14-1 | 6.0.2-1+b2 |
 
+The Ubuntu borg and Incus versions above are the tested minimums. Tests for later stable patches in
+those series, including different Incus client and server patch levels, used simulated version output,
+not additional VM runs.
+
 - Same Hermes v1.0.2 and Claude Code provisioning as above, Debian 13.8 containers, encrypted append-only
   borg over localhost SSH. In three early 24.04 guests the Webapp build timed out after 60 min, before
   backup testing. The successful 24.04 trial and all final runs used 6 vCPUs, 14 GiB guest RAM, writeback
