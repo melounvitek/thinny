@@ -24,6 +24,7 @@ import secrets
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -72,11 +73,13 @@ def borg_env(s: Settings, passphrase: str | None = None) -> dict[str, str]:
             "BORG_PASSPHRASE": secret(PASSPHRASE) if passphrase is None else passphrase}
 
 
-def borg(s: Settings, *args: str, passphrase: str | None = None, cache: str = "", **kw) -> subprocess.CompletedProcess:
+def borg(s: Settings, *args: str, passphrase: str | None = None, cache: str = "", restrict: bool = False,
+         **kw) -> subprocess.CompletedProcess:
     env = borg_env(s, passphrase)
     if cache:
         env["BORG_FILES_CACHE_SUFFIX"] = cache
-    return run(["borg", args[0], "--lock-wait", LOCK_WAIT, *args[1:]], env=env, **kw)
+    policy = backup_files.EXTRACT_POLICY if restrict else []
+    return run([*policy, "borg", args[0], "--lock-wait", LOCK_WAIT, *args[1:]], env=env, **kw)
 
 
 def init(s: Settings) -> None:
@@ -292,9 +295,10 @@ def archive_files(s: Settings, name: str, archive_name: str, timestamp: str, fol
         try:
             index = backup_files.index(folder / "backup.yaml", name, uuid)
             action = "checking the snapshot"
-            tree = backup_files.manifest(snapshot, snapshot=True)
+            tree = backup_files.manifest(snapshot, snapshot=True, whiteouts={})
             action = "running borg create"
-            details = details | {"format": "files-v1", "tree": tree, "index": hashlib.sha256(index.encode()).hexdigest()}
+            version = "files-v2" if "whiteouts" in tree else "files-v1"
+            details = details | {"format": version, "tree": tree, "index": hashlib.sha256(index.encode()).hexdigest()}
             result = borg(s, "create", "--timestamp", timestamp, "--comment", comment(details), "--numeric-ids",
                           "--files-cache", "ctime,size,inode", "--stdin-name", "thinny-index.yaml", f"::{archive_name}",
                           ".", "-", cwd=snapshot, input=index, cache=pool, timeout=ARCHIVE_TIMEOUT, check=False)
@@ -423,18 +427,35 @@ def list_backups(s: Settings) -> None:
         print(f"{name}  {name.split('.')[1]} as it was before a restore")
 
 
-def restore_info(s: Settings, archive_name: str, name: str) -> dict:
+def restore_info(s: Settings, archive_name: str, name: str, *, check_space: bool = True) -> dict:
     info = json.loads(borg(s, "info", "--json", f"::{archive_name}", timeout=600).stdout)["archives"][0]
     details = json.loads(info["comment"])
     size = info["stats"]["original_size"]
+    if not isinstance(details, dict):
+        raise CommandError(f"{archive_name}: invalid backup metadata")
     if "format" not in details:
-        check_room(name, size, "restore")
-    elif details["format"] == "files-v1":
+        if "tree" in details or "index" in details:
+            raise CommandError(f"{archive_name}: missing backup format")
+        if check_space:
+            check_room(name, size, "restore")
+    elif details["format"] in ("files-v1", "files-v2"):
         backup_files.require_support()
-        tree = details["tree"]
-        if (tree["entries"] < 1 or tree["bytes"] < 0 or not re.fullmatch("[0-9a-f]{64}", tree["sha256"]) or
-                not re.fullmatch("[0-9a-f]{64}", details["index"])):
-            raise CommandError(f"{archive_name}: invalid files-v1 metadata")
+        tree = details.get("tree")
+        release = details.get("release")
+        v2 = details["format"] == "files-v2"
+        fields = {"entries", "bytes", "sha256"} | ({"whiteouts"} if v2 else set())
+        if (not isinstance(tree, dict) or set(tree) != fields or
+                type(tree["entries"]) is not int or tree["entries"] < 1 or
+                type(tree["bytes"]) is not int or tree["bytes"] < 0 or
+                v2 and (type(tree["whiteouts"]) is not int or not 0 < tree["whiteouts"] < tree["entries"]) or
+                not all(isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h)
+                        for h in (tree["sha256"], details.get("index"))) or
+                type(details.get("disk_gb")) is not int or details["disk_gb"] < 1 or
+                not isinstance(details.get("built_ins"), str) or not isinstance(release, list) or
+                len(release) != 2 or not all(isinstance(part, str) for part in release)):
+            raise CommandError(f"{archive_name}: invalid {details['format']} metadata")
+        if not check_space:
+            return details
         # Don't count on compression, sparse extraction or tar freeing files as it goes. Budget directory
         # blocks, xattrs and pax headers, and room for the instance's sparse pool file to grow on import.
         tree_size = max(size, tree["bytes"]) + 16384 * tree["entries"] + 2**24
@@ -462,6 +483,8 @@ def restore(s: Settings, reg: Registry, name: str, source: str | None = None) ->
             details = restore_info(s, source, name)
             marker.update(archive=source, built_ins=details["built_ins"], disk_gb=details["disk_gb"])
             checkpoint(marker)
+        if marker["step"] == "stop":
+            restore_info(s, marker["archive"], name)
         log(f"{name}: going on with its restore from {marker['archive']}")
     else:
         if inst.state != "active":
@@ -644,17 +667,27 @@ def import_files(s: Settings, archive_name: str, stage: str, pool: str, details:
         container = root / "backup/container"
         container.mkdir(parents=True)
         borg(s, "extract", "--numeric-ids", "--sparse", "--noflags", f"::{archive_name}", cwd=container,
-             timeout=ARCHIVE_TIMEOUT)
+             restrict=True, timeout=ARCHIVE_TIMEOUT)
         index = container / "thinny-index.yaml"
-        if hashlib.sha256(index.read_bytes()).hexdigest() != details["index"]:
+        # Don't open a device, block on a FIFO or follow a link out of staging.
+        if not stat.S_ISREG(index.lstat().st_mode):
             raise CommandError(f"{archive_name}: wrong Incus index")
+        with os.fdopen(os.open(index, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or \
+                    hashlib.file_digest(f, "sha256").hexdigest() != details["index"]:
+                raise CommandError(f"{archive_name}: wrong Incus index")
         index.rename(root / "backup/index.yaml")
-        if backup_files.manifest(container) != details["tree"]:
+        groups = {} if details["format"] == "files-v2" else None
+        if backup_files.manifest(container, whiteouts=groups) != details["tree"]:
             raise CommandError(f"{archive_name}: incomplete extraction")
+        if groups:
+            backup_files.prefix(root, groups)
         # --remove-files only consumes disposable staging; every retry extracts from scratch.
         result = run(["bash", "-o", "pipefail", "-c",
+                      ('{ cat whiteouts && ' if groups else '{ ') +
                       'tar --format=pax --numeric-owner --sparse --xattrs --xattrs-include="*" --acls '
-                      '--remove-files -cf - backup/index.yaml backup/container | '
+                      '--remove-files -cf - backup/index.yaml backup/container; } | '
                       'incus import - "$1" --project "$1" --storage "$2" --quiet', "bash", stage, pool],
                      env={"PATH": borg_env(s)["PATH"], "HOME": "/root", "LANG": "C.UTF-8"}, cwd=root,
                      timeout=ARCHIVE_TIMEOUT)
@@ -694,7 +727,10 @@ def import_container(s: Settings, marker: dict, archive_name: str, name: str) ->
             check_import(stage, stage, pool)
             if "format" in details:
                 folder = Path(instances.SERVER_DISK) / "storage-pools" / pool / "containers" / stage
-                if backup_files.manifest(folder) != details["tree"]:
+                if instances.container_state(stage) != "STOPPED":
+                    raise CommandError(f"{name}: import isn't stopped")
+                groups = {} if details["format"] == "files-v2" else None
+                if backup_files.manifest(folder, whiteouts=groups) != details["tree"]:
                     raise CommandError(f"{name}: the imported files do not match the backup")
             marker["verified"][name] = marker.pop("stage")
             checkpoint(marker)
@@ -735,9 +771,10 @@ def restore_all(s: Settings, reg: Registry, source: str | None = None) -> None:
         with server_files(s, marker["run"]) as root:
             if fresh:
                 marker["members"] = check_run(root, marker["run"], names)   # before anything changes
-                for name, backed_up in marker["members"].items():
-                    if backed_up:
-                        restore_info(s, f"{marker['run']}.instance.{name}", name)
+            for name, backed_up in marker["members"].items():
+                if backed_up:
+                    restore_info(s, f"{marker['run']}.instance.{name}", name)
+            if fresh:
                 checkpoint(marker)
             restore_files(root)
         marker["step"] = "instances"
@@ -762,6 +799,10 @@ def restore_all(s: Settings, reg: Registry, source: str | None = None) -> None:
             raise CommandError(f"{name}: no verified import; check Incus and {RESTORE}")
         elif backed_up and f"{run_name}.instance.{name}" not in names:
             raise CommandError(f"{run_name} now lacks {name}'s backup")
+        elif backed_up and not fresh:
+            # Recheck tools and formats before apply. With a leftover stage, only import_container
+            # can measure space accurately, after removing both the extraction and the Incus import.
+            restore_info(s, f"{run_name}.instance.{name}", name, check_space="stage" not in marker)
     apply.apply(s)   # firewall, profile and units as the restored config.toml says, before any container starts
     for inst in sorted(reg.instances.values(), key=lambda inst: inst.port):
         if not members.get(inst.name):

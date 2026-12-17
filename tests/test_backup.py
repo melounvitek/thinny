@@ -461,7 +461,8 @@ def test_a_backup_takes_every_container_running_and_then_the_servers_settings(se
 def ubuntu_host(monkeypatch, server_version='6.0.5'):
     files = backup.backup_files
     monkeypatch.setattr(files.platform, 'freedesktop_os_release', lambda: {'ID': 'ubuntu', 'VERSION_ID': '26.04'})
-    versions = {'borg': 'borg 1.4.10\n', 'incus': f'Client version: 6.0.11\nServer version: {server_version}\n'}
+    versions = {'borg': 'borg 1.4.10\n', 'incus': f'Client version: 6.0.11\nServer version: {server_version}\n',
+                'setpriv': 'tar (GNU tar) 1.35\n'}
     monkeypatch.setattr(files, 'run', lambda cmd: types.SimpleNamespace(stdout=versions[cmd[0]]))
     monkeypatch.setattr(files.importlib.util, 'find_spec', lambda name: name == 'yaml')
 
@@ -508,7 +509,7 @@ def incremental(server, nas, incus, monkeypatch, tmp_path):
             assert (cwd.parent.name, cwd.name) in nas.snapshots
             assert cmd[cmd.index('--files-cache') + 1] == 'ctime,size,inode'
             comment = json.loads(cmd[cmd.index('--comment') + 1].format())
-            assert comment['format'] == 'files-v1'
+            assert comment['format'] == ('files-v2' if 'whiteouts' in comment['tree'] else 'files-v1')
             name = next(a[2:] for a in cmd if a.startswith('::'))
             nas.archives[name] = {'comment': json.dumps(comment)}
             if nas.warning:
@@ -547,6 +548,26 @@ def test_a_socket_allows_a_file_backup_but_a_fifo_still_forces_native(incrementa
     log = capsys.readouterr().err
     assert 'bob: native export (special files)' in log
     assert 'private.sock' not in log + backup.STATUS_FILE.read_text()
+
+
+def test_only_the_whiteout_tree_changes_format(incremental, server, nas, incus, monkeypatch):
+    original = backup.backup_files.manifest
+
+    def manifest(folder, *, snapshot, whiteouts=None):
+        tree = original(folder, snapshot=snapshot, whiteouts=whiteouts)
+        if folder.parent.name == 'alice':
+            assert whiteouts == {}
+            tree['whiteouts'] = 1
+        return tree
+
+    monkeypatch.setattr(backup.backup_files, 'manifest', manifest)
+    update.UNFINISHED.write_text('v3 c3 @pool alice bob\n')
+    assert backup.create(incremental, server, scheduled=True) == 0
+    [run] = runs(nas)
+    details = [json.loads(nas.archives[f'{run}.instance.{name}']['comment']) for name in ('alice', 'bob', 'carol')]
+    assert [d.get('format') for d in details] == ['files-v2', None, 'files-v1']
+    assert all(d['release'] == ['v3', 'c3'] for d in details)
+    assert not nas.snapshots and not incus.ran('incus export alice')
 
 
 def test_a_warning_is_not_a_fallback_or_a_private_filename_in_status(incremental, server, nas, incus):
@@ -897,6 +918,34 @@ def test_unsupported_archives_change_nothing(old_server, nas, incus, tmp_path, s
         assert settings.CONFIG_TOML.read_text() == CONFIG
 
 
+@pytest.mark.parametrize('whole', [False, True])
+def test_a_missing_extraction_policy_blocks_file_restore_before_replacement(old_server, nas, incus, tmp_path,
+                                                                          server, whole, monkeypatch):
+    ubuntu_host(monkeypatch)
+    monkeypatch.setattr(backup.instances, 'SERVER_DISK', str(tmp_path))
+    monkeypatch.setattr(shutil, 'disk_usage', lambda path: types.SimpleNamespace(total=100 * 2**30, free=70 * 2**30))
+    archive = nas.archives[f'{old_server}.instance.bob']
+    tree = {'entries': 2, 'bytes': 4, 'sha256': 'a' * 64}
+    archive['comment'] = json.dumps(json.loads(archive['comment']) | {'format': 'files-v1', 'tree': tree,
+                                                                    'index': 'b' * 64})
+    original = backup.backup_files.run
+
+    def no_policy(cmd):
+        if cmd[0] == 'setpriv':
+            raise FileNotFoundError('setpriv')
+        return original(cmd)
+
+    monkeypatch.setattr(backup.backup_files, 'run', no_policy)
+    with pytest.raises(CommandError, match='setpriv'):
+        if whole:
+            backup.restore_all(S, new_server(incus, tmp_path))
+        else:
+            backup.restore(S, server, 'bob')
+    assert not incus.ran('incus stop') and not backup.RESTORE.exists()
+    if whole:
+        assert settings.CONFIG_TOML.read_text() == CONFIG
+
+
 def test_restore_budgets_the_uncompressed_tree_upload_and_pool_before_stopping(server, nas, incus, monkeypatch):
     backup.create(S, server)
     archive = nas.archives[f'{runs(nas)[0]}.instance.alice']
@@ -910,13 +959,40 @@ def test_restore_budgets_the_uncompressed_tree_upload_and_pool_before_stopping(s
     assert not incus.ran('incus stop') and not backup.RESTORE.exists()
 
 
-@pytest.mark.parametrize('bad', ['extract', 'tar', 'import'])
-def test_an_incomplete_tree_stays_isolated_and_retry_starts_over(server, nas, incus, monkeypatch, tmp_path, bad):
+@pytest.mark.parametrize('change', [
+    {'tree': {}}, {'tree': {'whiteouts': 0}}, {'tree': {'whiteouts': True}}, {'tree': {'whiteouts': 3}},
+    {'tree': {'entries': '2'}}, {'tree': {'bytes': -1}}, {'tree': {'sha256': None}}, {'index': 'short'},
+    {'format': 'files-v1'}, {'disk_gb': -1}, {'built_ins': []}, {'release': ['only one']},
+])
+def test_bad_whiteout_metadata_is_refused_before_stopping(server, nas, incus, monkeypatch, tmp_path, change):
+    backup.create(S, server)
+    archive = nas.archives[f'{runs(nas)[0]}.instance.alice']
+    tree = {'entries': 2, 'bytes': 0, 'sha256': 'a' * 64, 'whiteouts': 1}
+    details = json.loads(archive['comment']) | {'format': 'files-v2', 'tree': tree, 'index': 'b' * 64}
+    if 'tree' in change:
+        if not change['tree']:
+            del tree['whiteouts']
+        tree.update(change['tree'])
+    else:
+        details.update(change)
+    archive['comment'] = json.dumps(details)
+    ubuntu_host(monkeypatch)
+    monkeypatch.setattr(backup.instances, 'SERVER_DISK', str(tmp_path))
+    with pytest.raises(CommandError, match='invalid'):
+        backup.restore(S, server, 'alice')
+    assert not incus.ran('incus stop') and not backup.RESTORE.exists()
+
+
+@pytest.mark.parametrize('version', ['files-v1', 'files-v2'])
+@pytest.mark.parametrize('bad', ['extract', 'index', 'tar', 'import'])
+def test_an_incomplete_tree_stays_isolated_and_retry_starts_over(server, nas, incus, monkeypatch, tmp_path, bad, version):
     server.save()
     backup.create(S, server)
     archive = nas.archives[f'{runs(nas)[0]}.instance.alice']
-    tree = {'entries': 2, 'bytes': 4, 'sha256': 'a' * 64}
-    archive['comment'] = json.dumps(json.loads(archive['comment']) | {'format': 'files-v1', 'tree': tree,
+    tree = {'entries': 4, 'bytes': 4, 'sha256': 'a' * 64}
+    if version == 'files-v2':
+        tree['whiteouts'] = 2
+    archive['comment'] = json.dumps(json.loads(archive['comment']) | {'format': version, 'tree': tree,
                                                                     'index': hashlib.sha256(b'index').hexdigest()})
     ubuntu_host(monkeypatch)
     monkeypatch.setattr(backup.instances, 'SERVER_DISK', str(tmp_path))
@@ -925,26 +1001,41 @@ def test_an_incomplete_tree_stays_isolated_and_retry_starts_over(server, nas, in
     original = nas.answer
 
     def answer(cmd, env, cwd=None):
-        if cmd[:2] == ['borg', 'extract']:
+        if 'extract' in cmd:
+            assert cmd[:7] == ['setpriv', '--no-new-privs', '--bounding-set=-mknod', '--inh-caps=-mknod',
+                               '--ambient-caps=-mknod', 'borg', 'extract']
             assert not list(cwd.iterdir()) and cwd.parents[1].stat().st_mode & 0o777 == 0o700
             extracted.append(cwd)
-            (cwd / 'thinny-index.yaml').write_bytes(b'index')
+            index = cwd / 'thinny-index.yaml'
+            if bad == 'index':
+                (cwd / 'other').write_bytes(b'index')
+                index.symlink_to('other')
+            else:
+                index.write_bytes(b'index')
             return '', '', 0
         if cmd[0] == 'bash':
+            assert ('cat whiteouts &&' in cmd[4]) == (version == 'files-v2')
             result = original(['bash', f'{runs(nas)[0]}.instance.alice', *cmd[-2:]], env)
             if bad == 'tar':
                 return '', 'producer failed', 1   # even though Incus accepted it
             return result
         return original(cmd, env, cwd)
 
-    def manifest(folder):
+    def manifest(folder, *, whiteouts=None):
+        assert (whiteouts is not None) == (version == 'files-v2')
+        if whiteouts is not None:
+            whiteouts[123] = ['linked group']
         if bad == ('extract' if folder in extracted else 'import'):
             return tree | {'entries': 1}
         return tree
 
+    def prefix(root, groups):
+        assert bad not in ('extract', 'index') and groups == {123: ['linked group']}
+
+    monkeypatch.setattr(backup.backup_files, 'prefix', prefix)
     monkeypatch.setattr(backup.backup_files, 'manifest', manifest)
     nas.answer = answer
-    with pytest.raises(CommandError, match='incomplete|producer failed|do not match'):
+    with pytest.raises(CommandError, match='incomplete|wrong Incus index|producer failed|do not match'):
         backup.restore(S, server, 'alice')
     assert 'alice' not in incus.containers and not json.loads(backup.RESTORE.read_text())['verified']
     assert not extracted[0].parents[1].exists()
@@ -953,6 +1044,25 @@ def test_an_incomplete_tree_stays_isolated_and_retry_starts_over(server, nas, in
     backup.restore(S, Registry.load(), 'alice')
     assert len(set(extracted)) == 2 and not any(p.parents[1].exists() for p in extracted)
     assert not nas.projects and chats(incus, 'alice') == "alice's chats"
+
+
+def test_single_resume_rechecks_before_stopping(server, nas, incus, monkeypatch):
+    backup.create(S, server)
+    checkpoint = backup.checkpoint
+
+    def interrupt(marker):
+        checkpoint(marker)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(backup, 'checkpoint', interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        backup.restore(S, server, 'alice')
+    assert backup.restore_marker()['step'] == 'stop'
+    archive = nas.archives[backup.restore_marker()['archive']]
+    archive['comment'] = json.dumps({'format': 'files-v3'})
+    with pytest.raises(CommandError, match='unsupported backup format'):
+        backup.restore(S, server, 'alice')
+    assert not incus.ran('incus stop')
 
 
 def test_a_restore_cut_short_goes_on_where_it_stopped(server, nas, incus):
@@ -1216,6 +1326,41 @@ def test_after_an_unfinished_update_every_instance_goes_to_its_release(server, n
     backup.restore_all(S, new_server(incus, tmp_path))
     assert host.RELEASE_FILE.read_text() == "v3 c3\n" and not update.UNFINISHED.exists()
     assert host.WEBUI_RELEASE_FILE.read_text() == "w3 d3\n" and not update.UNFINISHED_WEBUI.exists()
+
+
+def test_resume_checks_tools_but_counts_space_only_after_removing_the_old_import(old_server, nas, incus, tmp_path,
+                                                                               monkeypatch):
+    archive = nas.archives[f'{old_server}.instance.alice']
+    data = archive['data']
+    archive['data'] = b'cut off'
+    with pytest.raises(CommandError, match='incus import'):
+        backup.restore_all(S, new_server(incus, tmp_path))
+    archive['data'] = data
+    monkeypatch.setattr(backup.instances, 'SERVER_DISK', str(tmp_path))
+    stage = backup.restore_marker()['stage']
+    scratch = backup.scratch(stage)
+    scratch.mkdir()
+
+    # The killed attempt left both a private extraction and an Incus project taking up disk.
+    def usage(path):
+        room = 0 if stage in nas.projects or scratch.exists() else 70
+        return types.SimpleNamespace(total=200 * 2**30, free=room * 2**30)
+
+    monkeypatch.setattr(shutil, 'disk_usage', usage)
+    bob = nas.archives[f'{old_server}.instance.bob']
+    before = bob['comment']
+    tree = {'entries': 2, 'bytes': 0, 'sha256': 'a' * 64, 'whiteouts': 1}
+    bob['comment'] = json.dumps(json.loads(before) | {'format': 'files-v2', 'tree': tree, 'index': 'b' * 64})
+    with monkeypatch.context() as missing:
+        def fail():
+            raise CommandError('missing setpriv')
+        missing.setattr(backup.backup_files, 'require_support', fail)
+        with pytest.raises(CommandError, match='missing setpriv'):
+            backup.restore_all(S, Registry.load())
+    assert stage in nas.projects and scratch.exists() and len(nas.applied) == 1
+    bob['comment'] = before
+    backup.restore_all(S, Registry.load())
+    assert not nas.projects and not scratch.exists() and not backup.RESTORE.exists()
 
 
 def test_a_restore_of_everything_cut_short_goes_on_where_it_stopped(old_server, nas, incus, tmp_path):

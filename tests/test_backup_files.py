@@ -1,6 +1,8 @@
 import os
 import shutil
 import socket
+import stat
+import tarfile
 import types
 
 import pytest
@@ -33,7 +35,8 @@ from thinny.system import CommandError
 ])
 def test_files_support_depends_on_the_host_and_package_combination(monkeypatch, os_id, release, borg, incus, supported):
     monkeypatch.setattr(files.platform, "freedesktop_os_release", lambda: {"ID": os_id, "VERSION_ID": release})
-    versions = {"borg": f"borg {borg}\n", "incus": f"Client version: {incus}\nServer version: {incus}\n"}
+    versions = {"borg": f"borg {borg}\n", "incus": f"Client version: {incus}\nServer version: {incus}\n",
+                "setpriv": "tar (GNU tar) 1.35\n"}
     monkeypatch.setattr(files, "run", lambda cmd: types.SimpleNamespace(stdout=versions[cmd[0]]))
     monkeypatch.setattr(files.importlib.util, "find_spec", lambda name: name == "yaml")
     if not supported:
@@ -55,7 +58,8 @@ def test_files_support_depends_on_the_host_and_package_combination(monkeypatch, 
 ])
 def test_ubuntu_checks_both_incus_versions_independently(monkeypatch, client, server, supported):
     monkeypatch.setattr(files.platform, "freedesktop_os_release", lambda: {"ID": "ubuntu", "VERSION_ID": "26.04"})
-    versions = {"borg": "borg 1.4.4\n", "incus": f"Client version: {client}\nServer version: {server}\n"}
+    versions = {"borg": "borg 1.4.4\n", "incus": f"Client version: {client}\nServer version: {server}\n",
+                "setpriv": "tar (GNU tar) 1.35\n"}
     monkeypatch.setattr(files, "run", lambda cmd: types.SimpleNamespace(stdout=versions[cmd[0]]))
     monkeypatch.setattr(files.importlib.util, "find_spec", lambda name: name == "yaml")
     if supported:
@@ -96,6 +100,154 @@ def test_manifest_checks_the_whole_tree_without_reading_payloads(tmp_path):
     shutil.copy2(root / 'file', root / 'link')
     os.utime(root, ns=(stamp, stamp))
     assert files.manifest(tmp_path) != manifest
+
+
+def test_v1_checksum_is_unchanged_when_checking_for_whiteouts(tmp_path, monkeypatch):
+    root = tmp_path / 'rootfs'
+    root.mkdir()
+    original = os.lstat
+
+    def fixed(path, **kw):
+        st = original(path, **kw)
+        if path == os.fsencode(root):
+            return types.SimpleNamespace(st_mode=0o40755, st_dev=st.st_dev, st_ino=st.st_ino, st_uid=1000, st_gid=1000,
+                                         st_mtime_ns=1234567890123456789, st_mtime=1234567890, st_size=0)
+        return st
+
+    monkeypatch.setattr(os, 'lstat', fixed)
+    monkeypatch.setattr(os, 'listxattr', lambda *args, **kw: [])
+    assert files.manifest(tmp_path, snapshot=True, whiteouts={}) == {
+        'entries': 1, 'bytes': 0, 'sha256': 'ea0a94ea09825156035518238207a2513c27c564d13fa938874edd4da22f4318'}
+
+
+@pytest.fixture
+def devices(monkeypatch):
+    # Model device metadata on ordinary files. No privileges or real device nodes on the test host.
+    nodes = {}
+    original = os.lstat
+    real_stat = os.stat
+
+    def lstat(path, **kw):
+        st = original(path, **kw)
+        if st.st_ino not in nodes:
+            return st
+        mode, dev = nodes[st.st_ino]
+        fields = {k: getattr(st, k) for k in ('st_dev', 'st_ino', 'st_nlink', 'st_uid', 'st_gid', 'st_mtime',
+                                              'st_mtime_ns', 'st_size')}
+        return types.SimpleNamespace(**fields, st_mode=mode, st_rdev=dev)
+    def metadata(path, **kw):
+        if 'dir_fd' in kw and not kw.get('follow_symlinks', True):
+            return lstat(path, dir_fd=kw['dir_fd'])
+        return real_stat(path, **kw)
+    monkeypatch.setattr(os, 'lstat', lstat)
+    monkeypatch.setattr(os, 'stat', metadata)
+
+    def make(path, mode=stat.S_IFCHR, dev=0):
+        path.touch()
+        nodes[path.stat().st_ino] = mode, dev
+        return path
+    return make
+
+
+def test_exact_whiteouts_are_bound_to_the_tree_and_strictly_v2(tmp_path, devices):
+    root = tree(tmp_path)
+    node = devices(root / 'gone')
+    before = files.manifest(tmp_path, snapshot=True, whiteouts={})
+    assert before['whiteouts'] == 1 and before['bytes'] == 4
+    assert files.manifest(tmp_path, whiteouts={}) == before
+    with pytest.raises(files.Native):
+        files.manifest(tmp_path)
+    os.setxattr(node, 'user.note', b'x')
+    with pytest.raises(files.Native):
+        files.manifest(tmp_path, snapshot=True, whiteouts={})
+
+
+@pytest.mark.parametrize('path, mode, dev', [('rootfs/node', stat.S_IFCHR, 1), ('rootfs/node', stat.S_IFBLK, 0),
+                                             ('templates', stat.S_IFCHR, 0), ('backup.yaml', stat.S_IFCHR, 0)])
+def test_no_other_devices_are_allowed(tmp_path, devices, path, mode, dev):
+    tree(tmp_path)
+    devices(tmp_path / path, mode, dev)
+    for snapshot in (True, False):
+        with pytest.raises(files.Native):
+            files.manifest(tmp_path, snapshot=snapshot, whiteouts={})
+
+
+@pytest.mark.parametrize('attr, value, directory, accepted', [
+    ('impure', b'y', True, True), ('uuid', bytes(range(16)), True, True), ('origin', b'', True, True),
+    ('origin', b'', False, True), ('opaque', b'y', True, True), ('opaque', b'x', True, True),
+    ('whiteout', b'', False, True), ('origin', b'handle', False, False), ('upper', b'x', True, False),
+    ('metacopy', b'', False, False), ('redirect', b'/elsewhere', True, False), ('opaque', b'y', False, False),
+    ('uuid', b'short', True, False), ('whiteout', b'value', False, False), ('opaque', b'z', True, False),
+])
+def test_overlay_metadata_only_limits_v2(tmp_path, devices, attr, value, directory, accepted):
+    root = tree(tmp_path)
+    target = root if directory else root / 'a'
+    if not directory:
+        target.touch()
+    os.setxattr(target, 'user.overlay.' + attr, value)
+    assert files.manifest(tmp_path, snapshot=True, whiteouts={}) == files.manifest(tmp_path)
+    devices(root / 'z')
+    if accepted:
+        expected = files.manifest(tmp_path, snapshot=True, whiteouts={})
+        assert expected == files.manifest(tmp_path, whiteouts={})
+        os.removexattr(target, 'user.overlay.' + attr)
+        assert files.manifest(tmp_path, whiteouts={}) != expected
+    else:
+        with pytest.raises(files.Native):
+            files.manifest(tmp_path, snapshot=True, whiteouts={})
+
+
+def test_linked_whiteouts_keep_exact_pax_headers_and_directory_times(tmp_path, devices):
+    container = tmp_path / 'backup/container'
+    root = tree(container)
+    first = devices(root / '#1')
+    second = root / ('d' * 180) / ('d' * 90) / 'gone\nř'
+    second.parent.mkdir(parents=True)
+    second.hardlink_to(first)
+    os.utime(first, ns=(1234567890123456789,) * 2)
+    singleton = devices(root / 'other')
+    times = {p: p.stat().st_mtime_ns for p in (root, second.parent)}
+    groups = {}
+    snapshot = files.manifest(container, snapshot=True, whiteouts={})
+    assert snapshot['whiteouts'] == 3 and files.manifest(container, whiteouts=groups) == snapshot
+    files.prefix(tmp_path, groups)
+    prefix = tmp_path / 'whiteouts'
+    assert prefix.stat().st_mode & 0o777 == 0o600
+    with tarfile.open(prefix, 'r:') as tar:
+        master, alias = tar.getmembers()
+        assert tar.offset == prefix.stat().st_size   # no end blocks before GNU tar's stream
+    assert master.ischr() and master.devmajor == master.devminor == master.size == master.mode == 0
+    assert master.name == str(first.relative_to(tmp_path))
+    assert (master.uid, master.gid, master.pax_headers['mtime']) == (os.getuid(), os.getgid(), '1234567890.123456789')
+    assert alias.islnk() and alias.linkname == master.name and alias.name == str(second.relative_to(tmp_path))
+    assert not first.exists() and not second.exists() and singleton.exists()
+    assert all(path.stat().st_mtime_ns == stamp for path, stamp in times.items())
+    assert (root / 'file').samefile(root / 'link')
+
+
+def test_link_groups_must_be_complete_and_stay_inside_staging(tmp_path, devices):
+    container = tmp_path / 'backup/container'
+    root = tree(container)
+    folder = root / 'folder'
+    folder.mkdir()
+    first = devices(folder / 'one')
+    outside = tmp_path / 'outside'
+    outside.hardlink_to(first)
+    with pytest.raises(files.Native):
+        files.manifest(container, snapshot=True, whiteouts={})
+    outside.rename(folder / 'two')
+    groups = {}
+    linked = files.manifest(container, whiteouts=groups)
+    folder.rename(outside)
+    folder.symlink_to(outside)
+    with pytest.raises(OSError):
+        files.prefix(tmp_path, groups)
+    assert first.samefile(outside / 'two')
+    folder.unlink()
+    outside.rename(folder)
+    (folder / 'two').unlink()
+    devices(folder / 'two')
+    assert files.manifest(container, whiteouts={}) != linked
 
 
 def test_large_attributes_need_a_native_export(tmp_path):
