@@ -37,7 +37,7 @@ Status: in development. Design notes: [`NOTES.md`](NOTES.md). Website, in Czech:
 - **One Hermes release**, with an optional nightly update that moves instances one at a time by default (see
   [Updates](#updates)).
 - **Nightly backups** of every instance and of the server to another machine over SSH, encrypted and
-  append-only, and restores of one instance or of everything on a new server (optional, see
+  append-only, and restores of one instance or of the server and its instances (optional, see
   [Backups](#backups)).
 - **Webapp or WebUI per instance:** Hermes's built-in Webapp, or hermes-webui, with the same
   password. WebUI follows its stable releases like Hermes.
@@ -818,10 +818,10 @@ verified that all those commands have ended can you remove that file instead. **
 
 Every night, just before the update, thinny backs up every instance's container and its own settings to
 another machine over SSH with [borg](https://www.borgbackup.org/): encrypted, and storing only what changed.
-From them it restores one instance, or everything on a new server. Off until `[backup] target` is set.
+Backups are off until `[backup] target` is set. Restore one instance or bring the server's settings
+and instances to a new server. Neither native nor file backups capture running processes or live connections.
 
-**You keep one thing: the passphrase.** With it and SSH access to the backup machine, everything can be
-restored.
+**Keep the passphrase.** You need it and SSH access to the backup machine to restore on a new server.
 
 ### Setup
 
@@ -902,14 +902,16 @@ try a restore on a spare server before relying on it.
 - The trace shows `incus snapshot create <name> thinny-backup`. Reserve that snapshot name. A run
   interrupted by a reboot can leave the snapshot consuming space as writes continue; run `thinny backup`
   again to clean it up. Don't change snapshots during a backup. This isn't an application-level freeze.
-- File backups leave out only the gateway's transient Unix sockets at `~/.hermes/gateway.sock` and
-  `~/.hermes/state/gateway.loop-tick.<pid>.sock` in the instance account's home. The running gateway
-  recreates them on startup. Files, directories and symlinks with those names are still backed up.
-- For a tree with any other socket or special file, nested subvolumes, deep, long or non-UTF-8 paths, or
-  metadata outside staging limits, thinny first removes the snapshot and logs why it uses the usual
-  export **for that instance** (a slightly later instant, also traced). A read error, borg warning or
-  unsupported software version fails the run instead. Neither format guarantees inode flags such as
-  immutable, append-only, nodump or no-CoW; don't rely on them after restore.
+- File backups intentionally omit Unix socket entries and their own metadata, wherever they are,
+  whether live or stale. Applications or service managers must recreate them on startup. This goes by
+  type, not name: parent directories, regular files named `*.sock` and even symlinks to sockets are
+  still backed up. Such a symlink can point to a missing socket after restore.
+- FIFOs, device nodes, other unsupported special files and nested subvolumes still require a native
+  export, as do deep, long or non-UTF-8 paths to back up and metadata outside staging limits. Thinny
+  removes the snapshot and logs why it uses the usual export **for that instance** (a slightly later
+  instant, also traced). A read error, borg warning or unsupported software version fails the run
+  instead. Neither format guarantees inode flags such as immutable, append-only, nodump or no-CoW;
+  don't rely on them after restore.
 - Restores of `files-v1` need extra free space and inodes under `/var/lib/incus`. Budget two uncompressed
   copies (private extraction and Incus upload), file and directory overhead and pool growth, above the
   last 10% of the disk. Counting sparse files at full size can refuse a restore that would fit. The
@@ -934,7 +936,7 @@ thinny backup restore alice --from 2026-11-18T03:00:12   # a run from thinny bac
   kept 30 days; `--from` takes it back), replaces its container with the backup's and finishes it
   like a [moved](#instances) instance, at the server's Hermes release (and its `webapp.redesign`, with no
   choice of the redesigned or classic Webapp stored).
-- Everything in it is as it was then: data, the password, sign-ins and its users' settings. A sign-in
+- The restore brings back the instance's saved data, password, sign-ins and user settings. A sign-in
   renewed since may need `thinny instance login alice` again.
 - It refuses a backup from a newer Hermes release than the server's, and runs only when no update is
   unfinished. If it stops halfway, run it again: it goes on where it stopped. Until then, every backup
@@ -951,8 +953,8 @@ thinny backup restore alice --from 2026-11-18T03:00:12   # a run from thinny bac
    server uses for its own containers, pools or accounts.
 
 - It brings back `config.toml`, `secrets.env`, group and instance files, access traces and the certificate
-  authority, and every instance at its old port and address, with everything in it, at the Hermes
-  release of the backup. Disabled instances stay disabled.
+  authority, and every instance at its old port and address, at the Hermes release of the backup.
+  Disabled instances stay disabled.
 - If it stops halfway, run it again. A `config.toml` that names a network interface, or for `lan`
   instances a LAN address, the new server lacks stops it before the instances: correct it with `thinny
   config edit`, then run it again.
