@@ -509,7 +509,7 @@ def incremental(server, nas, incus, monkeypatch, tmp_path):
             assert (cwd.parent.name, cwd.name) in nas.snapshots
             assert cmd[cmd.index('--files-cache') + 1] == 'ctime,size,inode'
             comment = json.loads(cmd[cmd.index('--comment') + 1].format())
-            assert comment['format'] == 'files-v1'
+            assert comment['format'] == ('files-v2' if 'whiteouts' in comment['tree'] else 'files-v1')
             name = next(a[2:] for a in cmd if a.startswith('::'))
             nas.archives[name] = {'comment': json.dumps(comment)}
             if nas.warning:
@@ -548,6 +548,26 @@ def test_a_socket_allows_a_file_backup_but_a_fifo_still_forces_native(incrementa
     log = capsys.readouterr().err
     assert 'bob: native export (special files)' in log
     assert 'private.sock' not in log + backup.STATUS_FILE.read_text()
+
+
+def test_only_the_whiteout_tree_changes_format(incremental, server, nas, incus, monkeypatch):
+    original = backup.backup_files.manifest
+
+    def manifest(folder, *, snapshot, whiteouts=None):
+        tree = original(folder, snapshot=snapshot, whiteouts=whiteouts)
+        if folder.parent.name == 'alice':
+            assert whiteouts == {}
+            tree['whiteouts'] = 1
+        return tree
+
+    monkeypatch.setattr(backup.backup_files, 'manifest', manifest)
+    update.UNFINISHED.write_text('v3 c3 @pool alice bob\n')
+    assert backup.create(incremental, server, scheduled=True) == 0
+    [run] = runs(nas)
+    details = [json.loads(nas.archives[f'{run}.instance.{name}']['comment']) for name in ('alice', 'bob', 'carol')]
+    assert [d.get('format') for d in details] == ['files-v2', None, 'files-v1']
+    assert all(d['release'] == ['v3', 'c3'] for d in details)
+    assert not nas.snapshots and not incus.ran('incus export alice')
 
 
 def test_a_warning_is_not_a_fallback_or_a_private_filename_in_status(incremental, server, nas, incus):

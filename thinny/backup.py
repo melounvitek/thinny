@@ -295,9 +295,10 @@ def archive_files(s: Settings, name: str, archive_name: str, timestamp: str, fol
         try:
             index = backup_files.index(folder / "backup.yaml", name, uuid)
             action = "checking the snapshot"
-            tree = backup_files.manifest(snapshot, snapshot=True)
+            tree = backup_files.manifest(snapshot, snapshot=True, whiteouts={})
             action = "running borg create"
-            details = details | {"format": "files-v1", "tree": tree, "index": hashlib.sha256(index.encode()).hexdigest()}
+            version = "files-v2" if "whiteouts" in tree else "files-v1"
+            details = details | {"format": version, "tree": tree, "index": hashlib.sha256(index.encode()).hexdigest()}
             result = borg(s, "create", "--timestamp", timestamp, "--comment", comment(details), "--numeric-ids",
                           "--files-cache", "ctime,size,inode", "--stdin-name", "thinny-index.yaml", f"::{archive_name}",
                           ".", "-", cwd=snapshot, input=index, cache=pool, timeout=ARCHIVE_TIMEOUT, check=False)
