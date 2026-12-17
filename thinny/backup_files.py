@@ -40,30 +40,24 @@ class Native(CommandError):
     """An unsupported tree, never a read error. Decide before starting borg."""
 
 
-def manifest(folder: Path, *, instance: str | None = None) -> dict:
+def manifest(folder: Path, *, snapshot: bool = False) -> dict:
     """Compare a snapshot and the stopped import, without reading regular file contents on backup nights.
     Incus manages the volume directory itself and rewrites backup.yaml. Include templates and metadata too."""
-    # Only the read-only snapshot may have these sockets. Borg skips sockets by type and the gateway
-    # recreates them on start. On extraction and before publication, every socket is unexpected.
-    gateway = None
-    if instance:
-        gateway = re.compile(rb"rootfs/home/" + re.escape(instance.encode()) +
-                             rb"/\.hermes/(?:gateway|state/gateway\.loop-tick\.[1-9][0-9]*)\.sock")
     digest = hashlib.sha256()
     links = {}
     entries = size = 0
 
     def visit(path: bytes, relative: bytes, depth: int):
         nonlocal entries, size
-        if depth >= 480 or len(relative) > 3500:   # borg recursion, PATH_MAX including staging prefixes
-            raise Native("deep or long paths")
         st = os.lstat(path)
         # A nested btrfs subvolume has its own device, or leaves an empty placeholder in the snapshot.
         # Inode 256 alone can be an ordinary directory when checking extraction on ext4.
         if st.st_dev != device or (stat.S_ISDIR(st.st_mode) and st.st_ino == 2):
             raise Native("nested subvolume")
-        if stat.S_ISSOCK(st.st_mode) and gateway and st.st_nlink == 1 and gateway.fullmatch(relative):
-            return
+        if snapshot and stat.S_ISSOCK(st.st_mode):
+            return   # borg skips sockets by type. Any socket on extraction or import is unexpected.
+        if depth >= 480 or len(relative) > 3500:   # borg recursion, PATH_MAX including staging prefixes
+            raise Native("deep or long paths")
         if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
             raise Native("special files")
         if not 0 <= st.st_mtime < 2**33 or st.st_size >= 2**44:

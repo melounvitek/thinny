@@ -476,7 +476,6 @@ def incremental(server, nas, incus, monkeypatch, tmp_path):
     nas.cached = []
     nas.warning = False
     monkeypatch.chdir(tmp_path)
-    nas.socket_paths = {}
     original = nas.answer
 
     def answer(cmd, env, cwd=None):
@@ -494,14 +493,13 @@ def incremental(server, nas, incus, monkeypatch, tmp_path):
                 assert op == 'create' and (name, snap) not in nas.snapshots
                 nas.snapshots.add((name, snap))
                 (path / 'rootfs').mkdir(parents=True)
-                if name == 'bob' and name not in nas.socket_paths:
-                    os.mkfifo(path / 'rootfs/private')
-                for relative in nas.socket_paths.get(name, []):
-                    target = path / 'rootfs' / relative
-                    target.parent.mkdir(parents=True, exist_ok=True)
+                if name == 'bob':
+                    os.mkfifo(path / 'rootfs/private.sock')
+                if name == 'alice':
+                    (path / 'rootfs/scratch').mkdir()
                     with socket.socket(socket.AF_UNIX) as sock:
                         sock.bind('short.sock')   # the full snapshot path exceeds AF_UNIX's limit
-                        os.rename('short.sock', target)
+                        os.rename('short.sock', path / 'rootfs/scratch/SingletonSocket')
             return '', '', 0
         if cmd[0] == 'btrfs':
             return 'ro=true\n', '', 0
@@ -511,7 +509,6 @@ def incremental(server, nas, incus, monkeypatch, tmp_path):
             assert cmd[cmd.index('--files-cache') + 1] == 'ctime,size,inode'
             comment = json.loads(cmd[cmd.index('--comment') + 1].format())
             assert comment['format'] == 'files-v1'
-            assert comment['tree']['entries'] == (5 if cwd.parent.name in nas.socket_paths else 1)
             name = next(a[2:] for a in cmd if a.startswith('::'))
             nas.archives[name] = {'comment': json.dumps(comment)}
             if nas.warning:
@@ -539,13 +536,11 @@ def test_eligible_instances_keep_their_own_cache_and_unsupported_ones_export(inc
     assert incus.ran('incus export bob') and not incus.ran('incus export alice')
 
 
-def test_only_the_owning_instances_gateway_sockets_allow_a_file_backup(incremental, server, nas, incus, capsys):
-    nas.socket_paths['alice'] = ['home/alice/.hermes/gateway.sock', 'home/alice/.hermes/state/gateway.loop-tick.7.sock']
-    nas.socket_paths['bob'] = ['home/bob/.hermes/gateway.sock', 'home/bob/.hermes/private.sock']
+def test_a_socket_allows_a_file_backup_but_a_fifo_still_forces_native(incremental, server, nas, incus, capsys):
     assert backup.create(incremental, server, scheduled=True) == 0
     [run] = runs(nas)
     alice = json.loads(nas.archives[f'{run}.instance.alice']['comment'])
-    assert alice['format'] == 'files-v1' and alice['tree']['entries'] == 5
+    assert alice['format'] == 'files-v1' and alice['tree']['entries'] == 2
     assert 'format' not in json.loads(nas.archives[f'{run}.instance.bob']['comment'])
     assert incus.ran('incus export bob') and not incus.ran('incus export alice')
     assert not nas.snapshots

@@ -826,9 +826,9 @@ start instead of Hermes setup and no host config apply. Not a real server or net
 Running Hermes incremental backups **[tested]** at `d5ec96c`, Debian 13.8 disposable KVM guests,
 Incus 6.0.4, borg 1.4.0, PyYAML 6.0.2. In the earlier Phase 2 verification report for `7aac9fd`,
 all nine running Hermes trials fell back to native; four stopped trials used `files-v1`. The gateway
-creates two transient Unix sockets that borg skips by type. Only the read-only snapshot check now
-accepts those single-link sockets at the instance account's exact gateway and loop-tick paths. No borg
-path exclusions. Extraction and stopped-import checks still reject every socket.
+creates two transient Unix sockets that borg skips by type. At `d5ec96c` only the read-only snapshot
+check accepted those single-link sockets at the instance account's exact gateway and loop-tick paths.
+That path restriction has since been superseded (Unix sockets below).
 
 - Real `thinny instance add` with Hermes v1.0.2 (`750c82d8`), local Webapp and both built-in plugins.
   Used the official Hermes installer and preinstalled Claude Code 2.1.347 from the vendor's Linux x64
@@ -933,6 +933,42 @@ Five `borg check --verify-data` runs passed.
 - A 3.25 GiB sparse file taking 4 KiB backed up successfully, but the server lacked staging space by
   thinny's estimate. Both restore commands refused before changing the registry, containers or pools.
   The check covers server space, not the instance's pool. We didn't test exhausting the pool.
+
+Unix sockets in `files-v1` **[tested]** at `07a48bc` in disposable KVM guests with separate Incus
+btrfs pools, encrypted borg repositories and synthetic data. Both borg 1.4.0 (Debian 13, Incus 6.0.4)
+and 1.2.8 (Ubuntu 24.04, Incus 6.0.0) skip Unix sockets by type. Match that only on the read-only
+snapshot, before checking the socket's own path and metadata limits. No borg path exclusions. Extraction
+and stopped-import checks still reject sockets.
+
+- On both stacks, two runs of thinny's backup function with a listener bound from the guest into a
+  stopped container's tree, a stale socket and hardlinked aliases, including a non-UTF-8 name and
+  aliases at depth 480 and path length 3,504 bytes. The listener still answered after each backup.
+  Borg listed the parents but none of the six socket entries. Deleted both containers and pools,
+  then used thinny's import function on fresh pools. Recovered the same-size edit with restored mtime,
+  numeric owner and group, mode, nanosecond mtime, ACL, xattr, hardlink, socket lookalikes and a symlink
+  to the absent socket. A separate FIFO named `private.sock` went native and came back as a FIFO.
+- Debian applications: two `thinny backup` runs over localhost SSH restricted to append-only borg.
+  Both running containers used `files-v1` each time. Checked the archive comments and listings, including
+  the socket parents and profile symlink but not the sockets. Copied the repository to a fresh Debian VM.
+  `borg check --verify-data` passed there and on Ubuntu. Ran thinny's `restore_all` on the fresh VM
+  with a precreated profile instead of host setup and left the imports stopped instead of provisioning
+  Hermes. Both manifests matched without sockets; the native FIFO control also restored. Started the
+  containers and applications manually, without repairing files:
+  - Chromium 156's scratch `SingletonSocket` was live on the first run, stale (connection refused after
+    killing Chromium) on the second. With the same hostname, Chromium reopened the restored profile,
+    read a localStorage marker from a local test site and accepted a second launch via a new socket.
+    TigerVNC's Xvnc 1.15 recreated its live `bot-desktop/rfb.sock`; the RFB 3.8 handshake returned
+    the configured 1024×768 dimensions.
+  - Docker 26.1.5 `overlay2`: the restored Docker container started Asterisk 20.6 (Ubuntu 24.04 packages),
+    recreated `run/asterisk/asterisk.ctl` and served CLI queries. AstDB returned the second run's
+    edited value and accepted a new write. No phone traffic or test of all Asterisk modules.
+  - A separate Docker fixture also had a `0:0` character device under the overlay init layer's `work/work`
+    and correctly fell back to native. The file-backup trial used a new image built without `etc/hosts`,
+    `etc/hostname` and `etc/resolv.conf`, which Docker supplies. No device exclusion or live tree cleanup.
+
+These are startup and selected state checks, not a Hermes retest, an application freeze or a guarantee
+that every service can recover. Neither format saves processes or live connections. File backups omit
+socket entries and their own metadata; applications or service managers must recreate them.
 
 ## 2. Rejected options (and why)
 
