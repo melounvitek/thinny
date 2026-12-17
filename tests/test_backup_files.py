@@ -98,82 +98,62 @@ def test_manifest_checks_the_whole_tree_without_reading_payloads(tmp_path):
     assert files.manifest(tmp_path) != manifest
 
 
-@pytest.mark.parametrize('kind', ['socket', 'fifo', 'large xattr', 'path', 'deep'])
-def test_an_unsupported_tree_needs_a_native_export(tmp_path, kind):
+def test_large_attributes_need_a_native_export(tmp_path):
     root = tree(tmp_path)
-    if kind == 'socket':
-        with socket.socket(socket.AF_UNIX) as sock:
-            sock.bind(str(root / 's'))
-    elif kind == 'fifo':
-        os.mkfifo(root / 'pipe')
-    elif kind == 'large xattr':
-        os.setxattr(root / 'file', 'user.large', b'x' * 3100)
-    else:
-        for _ in range(481 if kind == 'deep' else 16):
-            root /= 'd' if kind == 'deep' else 'p' * 230
-            root.mkdir()
+    os.setxattr(root / 'file', 'user.large', b'x' * 3100)
     with pytest.raises(files.Native):
-        files.manifest(tmp_path)
+        files.manifest(tmp_path, snapshot=True)
 
 
-def test_only_the_snapshot_may_have_the_gateways_transient_sockets(tmp_path, monkeypatch):
-    home = tree(tmp_path) / "home/alice/.hermes"
-    (home / "state").mkdir(parents=True)
-    monkeypatch.chdir(home)   # AF_UNIX limits the length of the path passed to bind
-    sockets = [home / "gateway.sock", home / "state/gateway.loop-tick.7238.sock"]
-    for path in sockets:
-        with socket.socket(socket.AF_UNIX) as sock:
-            sock.bind(str(path.relative_to(home)))
-    snapshot = files.manifest(tmp_path, instance="alice")
-    with pytest.raises(files.Native, match="special files"):
-        files.manifest(tmp_path)   # unexpected on extraction or import
-    with pytest.raises(files.Native):
-        files.manifest(tmp_path, instance="bob")
+def test_only_the_snapshot_omits_sockets_and_their_aliases(tmp_path, monkeypatch):
+    root = tree(tmp_path)
+    (root / 'scratch').mkdir()
+    monkeypatch.chdir(root)   # AF_UNIX limits the length of the path passed to bind
+    with socket.socket(socket.AF_UNIX) as stale:
+        stale.bind('scratch/SingletonSocket')
+    with socket.socket(socket.AF_UNIX) as live:
+        live.bind('rfb.sock')
+        live.listen()
+        alias = tmp_path / os.fsdecode(b'alias\xff')
+        alias.hardlink_to(root / 'rfb.sock')
+        (root / 'endpoint').symlink_to('rfb.sock')
+        snapshot = files.manifest(tmp_path, snapshot=True)
+        assert snapshot['entries'] == 6   # original tree, scratch and the symlink
+        for path in (alias, root / 'rfb.sock', root / 'scratch/SingletonSocket'):
+            with pytest.raises(files.Native, match='special files'):
+                files.manifest(tmp_path)   # unexpected on extraction or stopped import
+            stamp = path.parent.stat().st_mtime_ns
+            path.unlink()
+            os.utime(path.parent, ns=(stamp, stamp))   # borg restores directory timestamps
+        assert files.manifest(tmp_path) == snapshot
 
-    for path in sockets:   # borg skips sockets but restores their parent directories' timestamps
-        stamp = path.parent.stat().st_mtime_ns
-        path.unlink()
-        os.utime(path.parent, ns=(stamp, stamp))
-    assert files.manifest(tmp_path) == snapshot
 
-
-@pytest.mark.parametrize("relative", [
-    "home/bob/.hermes/gateway.sock", "root/.hermes/gateway.sock", "home/alice/tmp/.hermes/gateway.sock",
-    "home/alice/.hermes/gateway.sock\n", "home/alice/.hermes/gatewayXsock", "home/alice/.hermes/private.sock",
-    "home/alice/.hermes/state/gateway.sock", "home/alice/.hermes/gateway.loop-tick.123.sock",
-    *(f"home/alice/.hermes/state/gateway.loop-tick.{pid}.sock" for pid in ("", "0", "01", "-2", "1a", "１")),
-])
-def test_other_sockets_still_need_native_export(tmp_path, monkeypatch, relative):
-    path = tree(tmp_path) / relative
-    path.parent.mkdir(parents=True)
-    monkeypatch.chdir(path.parent)
+@pytest.mark.parametrize('depth, width', [(478, 1), (15, 230)])
+def test_path_limits_apply_to_retained_entries_only(tmp_path, monkeypatch, depth, width):
+    parent = tree(tmp_path)
+    for _ in range(depth):
+        parent /= 'd' * width
+        parent.mkdir()
+    monkeypatch.chdir(parent)
+    path = parent / ('s' * 32)
     with socket.socket(socket.AF_UNIX) as sock:
         sock.bind(path.name)
-        with pytest.raises(files.Native, match="special files"):
-            files.manifest(tmp_path, instance="alice")
+    files.manifest(tmp_path, snapshot=True)
+    path.unlink()
+    path.touch()
+    with pytest.raises(files.Native, match='deep or long paths'):
+        files.manifest(tmp_path, snapshot=True)
 
 
-def test_two_names_for_one_socket_are_not_the_gateways_two_endpoints(tmp_path, monkeypatch):
-    home = tree(tmp_path) / "home/alice/.hermes"
-    (home / "state").mkdir(parents=True)
-    monkeypatch.chdir(home)
-    with socket.socket(socket.AF_UNIX) as sock:
-        sock.bind("gateway.sock")
-        (home / "state/gateway.loop-tick.7.sock").hardlink_to(home / "gateway.sock")
-        with pytest.raises(files.Native):
-            files.manifest(tmp_path, instance="alice")
-
-
-@pytest.mark.parametrize("relative", ["gateway.sock", "state/gateway.loop-tick.1.sock"])
 @pytest.mark.parametrize("kind", ["file", "symlink", "directory", "fifo"])
-def test_non_sockets_at_gateway_paths_keep_the_usual_rules(tmp_path, relative, kind):
-    path = tree(tmp_path) / "home/alice/.hermes" / relative
+def test_non_sockets_with_socket_names_keep_the_usual_rules(tmp_path, kind):
+    path = tree(tmp_path) / "home/alice/.hermes/gateway.sock"
     path.parent.mkdir(parents=True)
     before = files.manifest(tmp_path)
     if kind == "fifo":
         os.mkfifo(path)
         with pytest.raises(files.Native):
-            files.manifest(tmp_path, instance="alice")
+            files.manifest(tmp_path, snapshot=True)
         return
     if kind == "file":
         path.write_bytes(b"data")
@@ -182,7 +162,7 @@ def test_non_sockets_at_gateway_paths_keep_the_usual_rules(tmp_path, relative, k
     else:
         path.mkdir()
         (path / "child").write_bytes(b"nested data")
-    recorded = files.manifest(tmp_path, instance="alice")
+    recorded = files.manifest(tmp_path, snapshot=True)
     assert recorded == files.manifest(tmp_path)
     assert recorded["entries"] == before["entries"] + (2 if kind == "directory" else 1)
 
@@ -191,7 +171,7 @@ def test_unsupported_path_encodings_fall_back_before_tar_has_to_translate_them(t
     root = tree(tmp_path)
     (root / os.fsdecode(b'bad\xff')).touch()
     with pytest.raises(files.Native):
-        files.manifest(tmp_path)
+        files.manifest(tmp_path, snapshot=True)
 
 
 @pytest.mark.parametrize("inode, other_device, supported", [(256, False, True), (256, True, False), (2, False, False)])
@@ -210,10 +190,10 @@ def test_a_subvolume_is_not_just_inode_256_on_the_staging_disk(tmp_path, monkeyp
 
     monkeypatch.setattr(os, "lstat", lstat)
     if supported:
-        assert files.manifest(tmp_path) == expected
+        assert files.manifest(tmp_path, snapshot=True) == expected
     else:
         with pytest.raises(files.Native):
-            files.manifest(tmp_path)
+            files.manifest(tmp_path, snapshot=True)
 
 
 def test_read_errors_are_not_a_fallback(tmp_path, monkeypatch):
@@ -222,7 +202,7 @@ def test_read_errors_are_not_a_fallback(tmp_path, monkeypatch):
         raise OSError('input/output error')
     monkeypatch.setattr(os, 'listxattr', failure)
     with pytest.raises(OSError):
-        files.manifest(tmp_path)
+        files.manifest(tmp_path, snapshot=True)
 
 
 def test_the_index_keeps_incuses_timestamps_and_only_the_instance(tmp_path):
