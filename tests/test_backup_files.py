@@ -2,6 +2,7 @@ import os
 import shutil
 import socket
 import stat
+import tarfile
 import types
 
 import pytest
@@ -124,6 +125,7 @@ def devices(monkeypatch):
     # Model device metadata on ordinary files. No privileges or real device nodes on the test host.
     nodes = {}
     original = os.lstat
+    real_stat = os.stat
 
     def lstat(path, **kw):
         st = original(path, **kw)
@@ -133,7 +135,12 @@ def devices(monkeypatch):
         fields = {k: getattr(st, k) for k in ('st_dev', 'st_ino', 'st_nlink', 'st_uid', 'st_gid', 'st_mtime',
                                               'st_mtime_ns', 'st_size')}
         return types.SimpleNamespace(**fields, st_mode=mode, st_rdev=dev)
+    def metadata(path, **kw):
+        if 'dir_fd' in kw and not kw.get('follow_symlinks', True):
+            return lstat(path, dir_fd=kw['dir_fd'])
+        return real_stat(path, **kw)
     monkeypatch.setattr(os, 'lstat', lstat)
+    monkeypatch.setattr(os, 'stat', metadata)
 
     def make(path, mode=stat.S_IFCHR, dev=0):
         path.touch()
@@ -188,6 +195,59 @@ def test_overlay_metadata_only_limits_v2(tmp_path, devices, attr, value, directo
     else:
         with pytest.raises(files.Native):
             files.manifest(tmp_path, snapshot=True, whiteouts={})
+
+
+def test_linked_whiteouts_keep_exact_pax_headers_and_directory_times(tmp_path, devices):
+    container = tmp_path / 'backup/container'
+    root = tree(container)
+    first = devices(root / '#1')
+    second = root / ('d' * 180) / ('d' * 90) / 'gone\nř'
+    second.parent.mkdir(parents=True)
+    second.hardlink_to(first)
+    os.utime(first, ns=(1234567890123456789,) * 2)
+    singleton = devices(root / 'other')
+    times = {p: p.stat().st_mtime_ns for p in (root, second.parent)}
+    groups = {}
+    snapshot = files.manifest(container, snapshot=True, whiteouts={})
+    assert snapshot['whiteouts'] == 3 and files.manifest(container, whiteouts=groups) == snapshot
+    files.prefix(tmp_path, groups)
+    prefix = tmp_path / 'whiteouts'
+    assert prefix.stat().st_mode & 0o777 == 0o600
+    with tarfile.open(prefix, 'r:') as tar:
+        master, alias = tar.getmembers()
+        assert tar.offset == prefix.stat().st_size   # no end blocks before GNU tar's stream
+    assert master.ischr() and master.devmajor == master.devminor == master.size == master.mode == 0
+    assert master.name == str(first.relative_to(tmp_path))
+    assert (master.uid, master.gid, master.pax_headers['mtime']) == (os.getuid(), os.getgid(), '1234567890.123456789')
+    assert alias.islnk() and alias.linkname == master.name and alias.name == str(second.relative_to(tmp_path))
+    assert not first.exists() and not second.exists() and singleton.exists()
+    assert all(path.stat().st_mtime_ns == stamp for path, stamp in times.items())
+    assert (root / 'file').samefile(root / 'link')
+
+
+def test_link_groups_must_be_complete_and_stay_inside_staging(tmp_path, devices):
+    container = tmp_path / 'backup/container'
+    root = tree(container)
+    folder = root / 'folder'
+    folder.mkdir()
+    first = devices(folder / 'one')
+    outside = tmp_path / 'outside'
+    outside.hardlink_to(first)
+    with pytest.raises(files.Native):
+        files.manifest(container, snapshot=True, whiteouts={})
+    outside.rename(folder / 'two')
+    groups = {}
+    linked = files.manifest(container, whiteouts=groups)
+    folder.rename(outside)
+    folder.symlink_to(outside)
+    with pytest.raises(OSError):
+        files.prefix(tmp_path, groups)
+    assert first.samefile(outside / 'two')
+    folder.unlink()
+    outside.rename(folder)
+    (folder / 'two').unlink()
+    devices(folder / 'two')
+    assert files.manifest(container, whiteouts={}) != linked
 
 
 def test_large_attributes_need_a_native_export(tmp_path):
