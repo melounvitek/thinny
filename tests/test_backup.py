@@ -757,6 +757,17 @@ def test_during_an_unfinished_update_a_backup_records_the_release_it_goes_to(ser
     assert {json.loads(a["comment"])["release"][0] for a in nas.archives.values() if a.get("comment")} == {"v3"}
 
 
+def test_mixed_scheduled_backup_during_pool_repair_keeps_the_target_release(incremental, server, nas, incus):
+    update.UNFINISHED.write_text("v3 c3 @pool alice bob\n")
+    assert backup.create(incremental, server, scheduled=True) == 0
+    details = [json.loads(a["comment"]) for a in nas.archives.values() if a.get("comment")]
+    assert {d.get("format") for d in details} == {"files-v1", None}
+    assert all(d["release"] == ["v3", "c3"] for d in details)
+    with pytest.raises(CommandError, match="an update is unfinished"):
+        backup.restore(incremental, server, "alice")
+    assert not incus.ran("incus stop") and not backup.RESTORE.exists()
+
+
 def test_without_backups_the_nightly_update_goes_on(nas):
     assert backup.create(Settings(), Registry(), scheduled=True) == 0
     assert not nas.calls
@@ -1203,8 +1214,9 @@ def test_a_new_server_gets_the_old_ones_settings_and_instances_as_they_were(old_
     assert f"This server is back as it was in {old_server}." in capsys.readouterr().out
 
 
-def test_after_an_unfinished_update_every_instance_goes_to_its_release(server, nas, incus, tmp_path):
-    update.UNFINISHED.write_text("v3 c3 bob\n")   # alice may be at v3 already, so none may stay at v2
+@pytest.mark.parametrize("outstanding", ["bob", "@pool alice bob"])
+def test_after_an_unfinished_update_every_instance_goes_to_its_release(server, nas, incus, tmp_path, outstanding):
+    update.UNFINISHED.write_text(f"v3 c3 {outstanding}\n")   # alice may be at v3 already, so none may stay at v2
     host.write_release("w2", "d2", host.WEBUI_RELEASE_FILE)
     update.UNFINISHED_WEBUI.write_text("w3 d3\n")   # the same for WebUI
     backup.create(S, server)

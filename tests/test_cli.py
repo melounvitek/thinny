@@ -51,7 +51,14 @@ def test_an_interrupted_restore_takes_precedence_over_changes_and_doctor_fixes(s
     editor(monkeypatch, VALID.replace("m1", "m2"))
     assert cli.main(["config", "edit"]) == 0
     assert "m2" in site.read_text() and not calls   # allow corrections, defer apply to the restore
+    update.UNFINISHED.write_text("v2 c2 @pool bob alice\n")
+    assert cli.main(["update", "--scheduled"]) == 1 and not calls
+    assert "thinny backup restore --all" in capsys.readouterr().err
     monkeypatch.setattr(cli.backup, "restore_all", lambda *a: calls.append("resume"))
+    update.POOL_ACTIVE.touch()
+    assert cli.main(["backup", "restore", "--all"]) == 1 and not calls
+    assert "reboot" in capsys.readouterr().err
+    update.POOL_ACTIVE.unlink()
     assert cli.main(["backup", "restore", "--all"]) == 0 and calls == ["resume"]
     cli.backup.RESTORE.write_text("{}")
     assert cli.main(["doctor"]) == 1 and "restore.json" in capsys.readouterr().err
