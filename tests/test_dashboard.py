@@ -508,8 +508,13 @@ def test_it_leaves_out_the_instance_whose_hermes_an_update_is_changing(server, m
     assert asked(srv) == ["alice"]
     assert dashboard.USAGE_METRICS.read_text() == render.usage_metrics([("alice", "ChatGPT", "5h", 0.37),
                                                                         ("alice", "ChatGPT", "week", 0.12)], [])
-    update.UNFINISHED.write_text("v0.23.2 abc123\n")   # not on an instance yet
+    update.UNFINISHED.write_text("v0.23.2 abc123 @pool alice bob\n")
     srv.now = HOUR + 3600
+    srv.calls.clear()
+    cli.main(["metrics"])
+    assert asked(srv) == []
+    update.UNFINISHED.write_text("v0.23.2 abc123\n")   # not on an instance yet
+    srv.now = HOUR + 7200
     srv.calls.clear()
     cli.main(["metrics"])
     assert asked(srv) == ["alice", "bob"]

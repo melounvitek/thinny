@@ -3,6 +3,7 @@ import datetime as dt
 import json
 import re
 import subprocess
+import threading
 
 import pytest
 
@@ -52,6 +53,7 @@ class Server:
         if inst.name in self.broken:
             raise CommandError(f"{inst.name}: gateway not active, Webapp HTTP 000")
         self.calls.append(f"restart {inst.name}")
+        return True
 
     def as_user(self, name, cmd, **kw):
         if cmd[0] == "hermes":
@@ -71,6 +73,7 @@ def server(tmp_path, monkeypatch):
     monkeypatch.setattr(system, "LOG_FILE", tmp_path / "thinny.log")
     monkeypatch.setattr(update, "STATUS_FILE", tmp_path / "status.json")
     monkeypatch.setattr(update, "UNFINISHED", tmp_path / "update-unfinished")
+    monkeypatch.setattr(update, "POOL_ACTIVE", tmp_path / "pool-active")
     monkeypatch.setattr(update, "UNFINISHED_WEBUI", tmp_path / "update-unfinished-webui")
     monkeypatch.setattr(update, "REBOOT_REQUIRED", tmp_path / "reboot-required")
     monkeypatch.setattr(instances, "RESTART_PENDING", tmp_path / "restart-pending")
@@ -250,6 +253,280 @@ def test_every_instance_moves_to_the_exact_release_one_at_a_time(server):
     assert not (server.tmp / "update-unfinished").exists()
 
 
+@pytest.fixture
+def fleet(server, monkeypatch):
+    monkeypatch.setattr(update, "MEMINFO", server.tmp / "meminfo")
+    update.MEMINFO.write_text(f"MemAvailable:  {16 * 2**20} kB\n")
+    reg = registry()
+    reg.get("carol").state = "active"
+    reg.instances["dave"] = Instance("dave", 9123, "lan", state="active")
+    for name in reg.instances:
+        server.commits[name] = "c1"
+        group = instances.CGROUPS / f"lxc.payload.{name}"
+        group.mkdir(parents=True)
+        (group / "memory.max").write_text(str(4 * 2**30))
+        (group / "memory.current").write_text(str(2**30))
+    return dataclasses.replace(S, parallel_updates=True), reg
+
+
+def test_a_free_slot_refills_while_the_other_gateway_drains(server, fleet, monkeypatch):
+    s, reg = fleet
+    reg.get("bob").frontend = "webui"
+    canary, draining, refilled = threading.Event(), threading.Event(), threading.Event()
+    coordinator = threading.current_thread()
+    saved = []
+
+    def save(self):
+        assert threading.current_thread() is coordinator
+        saved.append(update.pool_repairs())
+
+    def packages(name, resume):
+        assert name in update.pool_repairs()
+        assert name == "alice" or canary.is_set()
+        assert not instances.RESTART_PENDING.exists()
+        if name == "dave":
+            assert update.pool_repairs() == ["bob", "dave"]
+            assert reg.get("carol").built_ins == render.BUILT_INS
+            refilled.set()
+
+    def restart(s, inst):
+        if inst.name == "alice":
+            assert update.pool_repairs() == ["alice"]
+            canary.set()
+        elif inst.name == "bob" and not draining.is_set():
+            draining.set()
+            assert refilled.wait(5)
+        elif inst.name == "carol":
+            assert draining.wait(5)
+        return server.restart(s, inst)
+
+    monkeypatch.setattr(Registry, "save", save)
+    monkeypatch.setattr(instances, "ensure_packages", packages)
+    monkeypatch.setattr(instances, "_gateway_up", restart)
+    assert update.run(s, reg) == 0
+    assert refilled.is_set() and len(saved) == 4
+    assert server.calls[-2:] == ["webui bob d2", "restart bob"]
+    assert not update.UNFINISHED.exists()
+
+
+@pytest.mark.parametrize("failures", [{"alice"}, {"bob"}, {"bob", "carol"}])
+def test_failure_stops_admissions_but_does_not_cancel_a_peer(server, fleet, monkeypatch, failures):
+    s, reg = fleet
+    pair = threading.Barrier(2, timeout=5)
+    server.stops_after_checkout = failures
+    failed = threading.Event()
+
+    def log(message):
+        system.log(message)
+        if "update failed" in message:
+            failed.set()
+
+    monkeypatch.setattr(update, "log", log)
+
+    def install(s, name, commit, enable):
+        if name in ("bob", "carol"):
+            pair.wait()
+        if name == "carol" and name not in failures:
+            assert failed.wait(5)
+        server.install_hermes(s, name, commit, enable)
+
+    monkeypatch.setattr(instances, "install_hermes", install)
+    assert update.run(s, reg) == 1
+    assert set(update.pool_repairs()) == failures
+    assert all(name in server.status()["detail"] for name in failures)
+    assert server.release == ("v1", "c1") and server.commits["dave"] == "c1"
+    if "alice" in failures:
+        assert server.commits["bob"] == "c1"
+    elif "carol" not in failures:
+        assert "restart carol" in server.calls and reg.get("carol").built_ins == render.BUILT_INS
+
+
+def test_prompt_refresh_failure_keeps_a_healthy_canary_but_stops_admission(server, fleet, monkeypatch):
+    s, reg = fleet
+    monkeypatch.setattr(instances, "_gateway_up", lambda s, inst: False)
+    assert update.run(s, reg) == 1
+    assert update.UNFINISHED.read_text().split() == ["v2", "c2", "@pool"]
+    assert "alice" in server.status()["detail"] and "prompt" in server.status()["detail"]
+    assert server.commits["bob"] == "c1"
+    monkeypatch.setattr(instances, "_gateway_up", server.restart)
+    server.calls.clear()
+    assert update.run(s, reg) == 0
+    assert "packages alice" not in server.calls
+
+
+@pytest.mark.parametrize("reason", ["manual", "resume", "low", "unlimited", "missing", "override", "boost"])
+def test_only_fresh_nights_with_room_for_both_boosts_overlap(server, fleet, monkeypatch, reason):
+    s, reg = fleet
+    if reason == "resume":
+        update.UNFINISHED.write_text("v2 c2 @pool bob\n")
+    if reason == "low":
+        # MemAvailable can include both instances' file cache. Don't count those bytes twice.
+        update.MEMINFO.write_text(f"MemAvailable: {14 * 2**20 - 1} kB\n")
+    if reason == "missing":
+        update.MEMINFO.unlink()
+    if reason in ("unlimited", "override"):
+        (instances.CGROUPS / "lxc.payload.carol/memory.max").write_text(
+            "max" if reason == "unlimited" else str(12 * 2**30))
+    if reason == "boost":
+        instances.MEMORY_PENDING.mkdir()
+        (instances.MEMORY_PENDING / "alice").write_text("unresolved")
+    coordinator = threading.current_thread()
+
+    def packages(name, resume):
+        if reason in ("manual", "resume"):
+            assert threading.current_thread() is coordinator
+        assert len(update.pool_repairs()) <= 1
+        server.calls.append(f"packages {name}")
+
+    monkeypatch.setattr(instances, "ensure_packages", packages)
+    assert update.run(s, reg, manual=reason == "manual") == 0
+    assert [c.split()[0] for c in server.calls] == ["packages", "account", "install", "restart"] * 4
+
+
+def test_a_failed_preflight_still_checkpoints_the_in_flight_update(server, fleet, monkeypatch):
+    s, reg = fleet
+    reg.get("carol").built_ins = render.BUILT_INS
+    server.commits["bob"] = "c2"
+    reg.get("bob").built_ins = "old"
+
+    def installed(name):
+        if name == "carol":
+            raise CommandError("carol: no checkout")
+        return server.commits[name]
+
+    monkeypatch.setattr(instances, "installed_commit", installed)
+    assert update.run(s, reg) == 1
+    assert "carol: no checkout" in server.status()["detail"]
+    assert "restart bob" in server.calls and "packages dave" not in server.calls
+    assert reg.get("bob").built_ins == render.BUILT_INS and not update.pool_repairs()
+
+
+def test_a_builtin_only_rollout_skips_current_instances_and_checks_the_first_needed_one(server, fleet):
+    s, reg = fleet
+    server.release = "v2", "c2"
+    server.commits = dict.fromkeys(reg.instances, "c2")
+    server.broken = {"carol"}
+    instances.mark_restart(["bob"])
+    assert update.run(s, reg) == 1
+    assert server.calls == ["restart bob", "packages carol", "account carol"]
+    assert update.pool_repairs() == ["carol"]
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "lost", "too_large", "failure"])
+def test_only_confirmed_command_exits_allow_same_boot_repair(server, fleet, monkeypatch, outcome):
+    s, reg = fleet
+    original = system.run_bytes
+
+    def execute(cmd, **kw):
+        assert cmd[:3] == ["incus", "exec", "bob"]
+        if outcome == "lost":
+            return 1, b"", b"connection closed"
+        # Run the real guest command locally, not Incus. Check the trace prefix stays intact.
+        start = cmd.index("--") + 1
+        assert cmd[start:start + 2] == system.INTERNAL
+        return original(cmd[start:], **kw)
+
+    def install(s, name, commit, enable):
+        assert update.POOL_ACTIVE.exists()
+        if name == "bob":
+            if outcome == "timeout":
+                system.in_container(name, ["sleep", "1"], timeout=0.01)
+            elif outcome == "too_large":
+                system.in_container(name, ["yes"])
+            else:
+                system.in_container(name, ["sh", "-c", "echo ordinary >&2; exit 1"])
+        server.install_hermes(s, name, commit, enable)
+
+    monkeypatch.setattr(system, "run_bytes", execute)
+    monkeypatch.setattr(instances, "install_hermes", install)
+    assert update.run(s, reg) == 1
+    assert update.pool_repairs() == ["bob"]
+    assert "printf" not in server.status()["detail"]  # report the original command, not the exit probe
+    if outcome == "failure":
+        assert "ordinary" in server.status()["detail"]
+        assert not update.POOL_ACTIVE.exists()
+    else:
+        assert update.POOL_ACTIVE.exists()
+        server.calls.clear()
+        assert update.run(s, reg, manual=True) == 1
+        assert not server.calls and "reboot" in server.status()["detail"]
+        update.POOL_ACTIVE.unlink()  # reboot
+    monkeypatch.setattr(instances, "install_hermes", server.install_hermes)
+    assert update.run(s, reg) == 0
+    assert not update.POOL_ACTIVE.exists()
+
+
+def test_even_a_swallowed_lost_guest_exit_prevents_publication(server, fleet, monkeypatch):
+    s, reg = fleet
+    server.commits.update(dict.fromkeys(reg.instances, "c2"))
+    for inst in reg.current():
+        inst.built_ins = render.BUILT_INS
+    update.UNFINISHED.write_text("v2 c2 @pool bob\n")
+    monkeypatch.setattr(system, "run_bytes", lambda *a, **kw: (1, b"", b"connection lost"))
+
+    def refresh(s, inst):
+        try:
+            system.as_user(inst.name, ["hermes", "sessions", "refresh-prompts"])
+        except CommandError:  # normally best effort
+            return False
+        return True
+
+    monkeypatch.setattr(instances, "_gateway_up", refresh)
+    assert update.run(s, reg) == 1
+    assert update.POOL_ACTIVE.exists() and not update.pool_repairs()
+    assert update.UNFINISHED.exists() and server.release == ("v1", "c1")
+    assert not server.pruned and not server.claude
+
+
+def test_a_boost_left_after_the_canary_keeps_the_rest_serial(server, fleet, monkeypatch):
+    s, reg = fleet
+    instances.MEMORY_PENDING.mkdir()
+
+    def install(s, name, commit, enable):
+        if name == "alice":
+            (instances.MEMORY_PENDING / name).touch()
+        assert update.pool_repairs() == [name]
+        server.install_hermes(s, name, commit, enable)
+
+    monkeypatch.setattr(instances, "install_hermes", install)
+    assert update.run(s, reg) == 0
+
+
+def test_a_failed_registry_write_does_not_forget_either_slot(server, fleet, monkeypatch):
+    s, reg = fleet
+    ready = threading.Barrier(2, timeout=5)
+
+    def restart(s, inst):
+        if inst.name in ("bob", "carol"):
+            ready.wait()
+        return server.restart(s, inst)
+
+    def save(self):
+        if "restart bob" in server.calls or "restart carol" in server.calls:
+            raise OSError("disk full")
+
+    monkeypatch.setattr(instances, "_gateway_up", restart)
+    monkeypatch.setattr(Registry, "save", save)
+    assert update.run(s, reg) == 1
+    assert update.pool_repairs() == ["bob", "carol"]
+    assert "restart bob" in server.calls and "restart carol" in server.calls
+    assert server.commits["dave"] == "c1" and server.release == ("v1", "c1")
+
+
+def test_a_hard_stop_during_serial_repair_keeps_the_retry_guard(server, fleet, monkeypatch):
+    s, reg = fleet
+    update.UNFINISHED.write_text("v2 c2 @pool bob alice\n")
+
+    def killed(*args, **kw):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(instances, "install_hermes", killed)
+    with pytest.raises(KeyboardInterrupt):
+        update.run(s, reg, manual=True)
+    assert update.pool_repairs() == ["bob", "alice"]
+    assert update.POOL_ACTIVE.exists()
+
+
 def test_nothing_to_update_before_the_first_instance(server):
     server.release = None
     assert update.run(S, Registry()) == 0
@@ -287,6 +564,38 @@ def test_an_interrupted_update_is_finished_without_github(server, monkeypatch):
     assert server.status()["detail"] == "finished the interrupted update to v2"
     assert server.calls == ["packages bob", "account bob", "install bob c2", "restart bob"]   # alice is done
     assert server.release == ("v2", "c2")
+
+
+@pytest.mark.parametrize("manual", [True, False])
+def test_a_pool_repair_keeps_both_names_until_each_is_healthy(server, manual):
+    reg = registry()
+    reg.get("carol").state = "active"
+    server.commits.update(alice="c2", bob="c2")  # moved before the interruption
+    update.UNFINISHED.write_text("v2 c2 @pool bob alice removed\n")
+    instances.mark_restart(["alice", "bob"])
+    server.broken.add("bob")
+    s = dataclasses.replace(S, auto_update=False)
+    assert update.run(s, reg, manual=manual) == 1
+    assert server.calls == ["packages bob", "account bob"]
+    assert update.UNFINISHED.read_text().split() == ["v2", "c2", "@pool", "bob", "alice"]
+    assert server.pruned == server.claude == ["carol"]
+
+    server.broken = {"alice"}
+    server.calls.clear()
+    assert update.run(s, reg, manual=manual) == 1
+    assert server.calls == ["packages bob", "account bob", "install bob c2", "restart bob",
+                            "packages alice", "account alice"]
+    assert update.UNFINISHED.read_text().split() == ["v2", "c2", "@pool", "alice"]
+    assert server.release == ("v1", "c1")
+
+    server.broken.clear()
+    server.calls.clear()
+    server.v3_age = 100
+    assert update.run(s, reg, manual=manual) == 0
+    assert server.calls == ["packages alice", "account alice", "install alice c2", "restart alice",
+                            "packages carol", "account carol", "install carol c2 enable", "restart carol"]
+    assert server.release == ("v2", "c2")
+    assert not update.UNFINISHED.exists() and not instances.RESTART_PENDING.exists()
 
 
 def test_a_resume_redoes_the_instance_it_stopped_at_although_its_checkout_moved(server):

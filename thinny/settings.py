@@ -39,6 +39,7 @@ class Settings:
     language_pack: str = ""
     model_guard_message: str = "Model {model} is not allowed on this server. Allowed: {allowed}."
     auto_update: bool = True
+    parallel_updates: bool = False
     update_time: str = "03:00"
     min_release_age_hours: float = 48
     container_cpu: int = 2
@@ -81,6 +82,7 @@ class Settings:
 # (section, key) in config.toml -> Settings field
 KEYS = {
     ("hermes", "auto_update"): "auto_update",
+    ("hermes", "parallel_updates"): "parallel_updates",
     ("hermes", "update_time"): "update_time",
     ("hermes", "min_release_age_hours"): "min_release_age_hours",
     ("policy", "model_provider"): "model_provider",

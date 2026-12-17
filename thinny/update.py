@@ -1,15 +1,19 @@
 """thinny update: thinny itself from its clone. With --all (nightly with --scheduled), then every instance's
-Hermes, one container at a time, to exactly the same release, then the same for WebUI."""
+Hermes to exactly the same release, then the same for WebUI."""
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import datetime as dt
 import json
 import os
+import threading
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 from . import host, instances, render, system
-from .registry import Registry
+from .registry import Instance, Registry
 from .settings import Settings
 from .system import STATE_DIR, CommandError, as_user, lock, log, write_file
 
@@ -18,13 +22,33 @@ INSTALLED = host.LIB / "commit"   # its commit, once install.sh set it up
 # Not the thinny lock: install.sh runs `thinny setup`, which takes that.
 SELF_UPDATE_LOCK = Path("/run/thinny-self-update.lock")
 STATUS_FILE = STATE_DIR / "update-status.json"
-# "<tag> <commit> [<instance being updated>]" while an update runs; a later run finishes the job.
+# First two fields are also used by backup/restore. Then one instance, or @pool and all outstanding names.
 UNFINISHED = STATE_DIR / "update-unfinished"
 # "<tag> <commit>" while a WebUI update runs: a later run finishes it, not one to an older release that is due.
 UNFINISHED_WEBUI = STATE_DIR / "update-unfinished-webui"
 REBOOT_REQUIRED = Path("/run/reboot-required")
+MEMINFO = Path("/proc/meminfo")
+POOL_ACTIVE = Path("/run/thinny-update-pool")
+POOL_WARNING = f"{POOL_ACTIVE}: a guest command may still be running; verify it has stopped or reboot before retrying"
 # Hermes's own pruning keeps every kind of session 90 days; scheduled jobs pile up gigabytes by then.
 CRON_SESSION_DAYS = 30
+
+
+def check_pool_idle() -> None:
+    if POOL_ACTIVE.exists():
+        raise CommandError(POOL_WARNING)
+
+
+def unfinished() -> list[str]:
+    try:
+        return UNFINISHED.read_text().split()
+    except FileNotFoundError:
+        return []
+
+
+def pool_repairs() -> list[str]:
+    fields = unfinished()
+    return fields[3:] if fields[2:3] == ["@pool"] else []
 
 
 def run(s: Settings, reg: Registry, *, dry_run: bool = False, manual: bool = False, now: bool = False) -> int:
@@ -34,20 +58,21 @@ def run(s: Settings, reg: Registry, *, dry_run: bool = False, manual: bool = Fal
         f"{' --dry-run' if dry_run else ''}")
     try:
         if not dry_run:
+            check_pool_idle()
             for name in reg.instances:
                 instances.restore_memory(name)   # even when no release is due
-        unfinished = UNFINISHED.read_text().split() if UNFINISHED.exists() else []
-        if unfinished and not dry_run:  # whatever its age, and without asking GitHub
-            tag, commit, *current = unfinished
+        interrupted = unfinished()
+        if interrupted and not dry_run:  # whatever its age, and without asking GitHub
+            tag, commit, *current = interrupted
             log(f"finishing the interrupted update to {tag}")
-            rollout(s, reg, tag, commit, *current)
+            rollout(s, reg, tag, commit, current)
             result, detail = "ok", f"finished the interrupted update to {tag}"
         else:
             result, detail, tag = due(s, dry_run=dry_run, manual=manual, now=now)
             if result == "due":
                 commit = host.commit_of(tag)
                 write_file(UNFINISHED, f"{tag} {commit}\n", 0o600)
-                rollout(s, reg, tag, commit)
+                rollout(s, reg, tag, commit, parallel=s.parallel_updates and not manual)
                 result, detail = "ok", f"updated to {tag}"
             elif result in ("up-to-date", "waiting") and \
                     any(inst.built_ins != render.BUILT_INS for inst in reg.current() if inst.state == "active"):
@@ -56,7 +81,7 @@ def run(s: Settings, reg: Registry, *, dry_run: bool = False, manual: bool = Fal
                 else:  # at the release all instances run
                     tag, commit = host.release()
                     write_file(UNFINISHED, f"{tag} {commit}\n", 0o600)
-                    rollout(s, reg, tag, commit)
+                    rollout(s, reg, tag, commit, parallel=s.parallel_updates and not manual)
                     result, detail = "ok", f"new built-ins at {tag}"
         webui_result, webui_detail = update_webui(s, reg, dry_run=dry_run, manual=manual, now=now)
         if webui_result:
@@ -67,9 +92,16 @@ def run(s: Settings, reg: Registry, *, dry_run: bool = False, manual: bool = Fal
             detail += "; the OS needs a reboot"
     except Exception as e:  # noqa: BLE001 - any failure must end as FAILED
         result, detail = "FAILED", str(e) or type(e).__name__
-    if not dry_run:
-        update_claude(reg)
-        prune_cron_sessions(reg)
+    if not dry_run and POOL_ACTIVE.exists():
+        if POOL_WARNING not in detail:
+            detail += f"; {POOL_WARNING}"
+        result = "FAILED"
+    elif not dry_run:
+        # Don't start Hermes (it can rebuild its own environment) on an incomplete pool installation.
+        skip = pool_repairs()
+        names = [i.name for i in reg.current() if i.state == "active" and i.name not in skip]
+        update_claude(names)
+        prune_cron_sessions(names)
     log(f"{result}: {detail}")
     if not dry_run:
         save_status(result, detail)
@@ -138,28 +170,167 @@ def due(s: Settings, *, dry_run: bool, manual: bool, now: bool, repo: str = host
     return "due", "", tag
 
 
-def rollout(s: Settings, reg: Registry, tag: str, commit: str, current: str = "") -> None:
-    """Every active instance to `commit` and the current built-ins, one at a time, each followed by a
-    checked restart. Stops at the first failure. A repeat starts with the instance it stopped at
-    (its checkout may be at the commit while the rest of its update is not), then skips the
-    instances already done. New instances get the release once all instances run it."""
-    active = [inst for inst in reg.current() if inst.state == "active"]
-    for inst in sorted(active, key=lambda inst: inst.name != current):  # the instance it stopped at first
-        if inst.name != current and inst.built_ins == render.BUILT_INS and instances.installed_commit(inst.name) == commit:
-            continue
-        log(f"{inst.name}: Hermes {tag}")
-        write_file(UNFINISHED, f"{tag} {commit} {inst.name}\n", 0o600)
-        instances.mark_restart([inst.name])
-        instances.ensure_packages(inst.name, "thinny update --all")  # a new Hermes may need packages the list gained since
-        instances.ensure_account(inst.name)   # and the groups new built-ins need
-        # Plugins are turned on only when the built-ins change, so a Hermes update keeps what users turned off.
-        instances.install_hermes(s, inst.name, commit, enable=inst.built_ins != render.BUILT_INS)
-        instances.restart_all(s, [inst], reg)  # with the restarts an interrupted run still owes
-        inst.built_ins = render.BUILT_INS
-        reg.save()
-    instances.restart_all(s, [], reg)
+def install(s: Settings, inst: Instance, tag: str, commit: str) -> None:
+    log(f"{inst.name}: Hermes {tag}")
+    instances.ensure_packages(inst.name, "thinny update --all")
+    instances.ensure_account(inst.name)
+    # Only new built-ins turn plugins on again: keep what users turned off.
+    instances.install_hermes(s, inst.name, commit, enable=inst.built_ins != render.BUILT_INS)
+
+
+def checkpoint(tag: str, commit: str, names: list[str]) -> None:
+    write_file(UNFINISHED, " ".join([tag, commit, "@pool", *names]) + "\n", 0o600)
+
+
+def room_for_pair(s: Settings, running: str, candidate: str) -> bool:
+    """Budget both live limits including overrides and possible boosts, with 2 GiB left for the host."""
+    try:
+        needed = 2 * 2**30
+        for name in (running, candidate):
+            group = instances.CGROUPS / f"lxc.payload.{name}"
+            # Don't subtract memory.current: its file cache may already count towards MemAvailable.
+            needed += max(int((group / "memory.max").read_text()), s.container_update_memory_mb * 2**20)
+        for line in MEMINFO.read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024 >= needed
+    except (OSError, ValueError, IndexError):  # also an unlimited container (memory.max is 'max')
+        pass
+    return False
+
+
+def parallel_rollout(s: Settings, reg: Registry, tag: str, commit: str, active: list[Instance]) -> None:
+    """Only the coordinator admits work and checkpoints it. Never queue beyond the free slots."""
+    instances.restart_all(s, [], reg)  # inherited obligations before the canary, never sweep a busy peer
+    stop = threading.Event()
+    failures = []
+    outstanding = []
+    running = {}
+    canary = True
+    serial = any(instances.MEMORY_PENDING.glob("*"))
+
+    def update_one(inst: Instance) -> bool:
+        try:
+            install(s, inst, tag, commit)
+            log(f"restarting {inst.name} (port {inst.port})")
+            refreshed = instances._gateway_up(s, inst)
+            if not refreshed:
+                stop.set()
+            return refreshed
+        except BaseException:
+            stop.set()
+            raise
+
+    todo = (inst for inst in active if inst.built_ins != render.BUILT_INS
+            or instances.installed_commit(inst.name) != commit)
+    with ThreadPoolExecutor(2) as workers:
+        candidate = None
+        while True:
+            while not stop.is_set() and len(running) < (1 if canary or serial else 2):
+                try:
+                    candidate = candidate or next(todo, None)
+                except Exception as e:  # probing a checkout failed; still collect the other slot
+                    failures.append(str(e) or type(e).__name__)
+                    stop.set()
+                    break
+                if candidate is None or stop.is_set():
+                    break
+                if running and not room_for_pair(s, outstanding[0], candidate.name):
+                    log("not enough memory confirmed for two updates; continuing one at a time")
+                    serial = True
+                    break
+                checkpoint(tag, commit, [*outstanding, candidate.name])
+                if stop.is_set():  # a peer failed during the memory check or checkpoint
+                    checkpoint(tag, commit, outstanding)
+                    break
+                outstanding.append(candidate.name)
+                running[workers.submit(contextvars.copy_context().run, update_one, candidate)] = candidate
+                candidate = None
+            if not running:
+                break
+            done, _ = wait(running, return_when=FIRST_COMPLETED)
+            for future in done:
+                inst = running.pop(future)
+                try:
+                    refreshed = future.result()
+                except Exception as e:
+                    failures.append(f"{inst.name}: {e}")
+                    log(f"{inst.name}: update failed: {e}")
+                    continue
+                inst.built_ins = render.BUILT_INS
+                reg.save()
+                outstanding.remove(inst.name)
+                checkpoint(tag, commit, outstanding)
+                log(f"  ok {inst.name}")
+                if not refreshed:
+                    failures.append(f"{inst.name}: prompt refresh failed")
+                if (instances.MEMORY_PENDING / inst.name).exists():
+                    serial = True
+                canary = False
+    if failures:
+        raise CommandError("; ".join(failures))
+
+
+@contextlib.contextmanager
+def guard_pool():
+    """Leave a same-boot interlock on a hard stop, Ctrl+C or a lost guest command, including on repair."""
+    write_file(POOL_ACTIVE, "", 0o600)
+    unknown = threading.Event()
+    token = system.guest_exit_unknown.set(unknown)
+    try:
+        yield
+    except Exception:
+        if not unknown.is_set():
+            POOL_ACTIVE.unlink()
+        raise
+    else:
+        if unknown.is_set():
+            raise CommandError(POOL_WARNING)
+        POOL_ACTIVE.unlink()
+    finally:
+        system.guest_exit_unknown.reset(token)
+
+
+def rollout(s: Settings, reg: Registry, tag: str, commit: str, current: list[str] | None = None,
+            *, parallel: bool = False) -> None:
+    """Repair interrupted installations first, even if the checkout already moved. Only publish the
+    release once every active instance is healthy and all owed restarts have finished."""
+    active = {i.name: i for i in reg.current() if i.state == "active"}
+    guarded = parallel or (current or [])[:1] == ["@pool"]
+    with guard_pool() if guarded else contextlib.nullcontext():
+        if parallel:
+            parallel_rollout(s, reg, tag, commit, list(active.values()))
+        else:
+            serial_rollout(s, reg, tag, commit, active, current or [])
+        instances.restart_all(s, [], reg)
     host.write_release(tag, commit)
     UNFINISHED.unlink(missing_ok=True)
+
+
+def serial_rollout(s: Settings, reg: Registry, tag: str, commit: str, active: dict[str, Instance],
+                   current: list[str]) -> None:
+    pool = current[:1] == ["@pool"]
+    repairs = [name for name in current if name in active]
+    for name in [*repairs, *(n for n in active if n not in repairs)]:
+        inst = active[name]
+        if name not in repairs and inst.built_ins == render.BUILT_INS and instances.installed_commit(name) == commit:
+            continue
+        if pool:
+            if name not in repairs:
+                repairs.append(name)
+            checkpoint(tag, commit, repairs)
+        else:
+            write_file(UNFINISHED, f"{tag} {commit} {name}\n", 0o600)
+            instances.mark_restart([name])
+        install(s, inst, tag, commit)
+        if pool:   # restart_all could start an unfinished peer
+            instances.start_or_restart_gateway(s, inst)
+        else:
+            instances.restart_all(s, [inst], reg)
+        inst.built_ins = render.BUILT_INS
+        reg.save()
+        if pool:
+            repairs.remove(name)
+            checkpoint(tag, commit, repairs)
 
 
 def update_webui(s: Settings, reg: Registry, *, dry_run: bool, manual: bool, now: bool) -> tuple[str, str]:
@@ -191,24 +362,20 @@ def update_webui(s: Settings, reg: Registry, *, dry_run: bool, manual: bool, now
     return "ok", f"updated to {tag}"
 
 
-def update_claude(reg: Registry) -> None:
-    """Claude Code for every instance, whatever happened to Hermes: the Claude subscription plugin turns its
-    self-update off. A failure is only logged."""
-    for inst in reg.current():
-        if inst.state == "active":
-            try:
-                as_user(inst.name, ["claude", "update"], timeout=600)
-            except CommandError as e:
-                log(f"{inst.name}: Claude Code not updated: {e}")
+def update_claude(names: list[str]) -> None:
+    """The Claude subscription plugin turns Claude Code's self-update off. A failure is only logged."""
+    for name in names:
+        try:
+            as_user(name, ["claude", "update"], timeout=600)
+        except CommandError as e:
+            log(f"{name}: Claude Code not updated: {e}")
 
 
-def prune_cron_sessions(reg: Registry) -> None:
-    """Delete every instance's ended scheduled-job sessions older than CRON_SESSION_DAYS, whatever happened to
-    Hermes. A failure is only logged."""
-    for inst in reg.current():
-        if inst.state == "active":
-            try:
-                as_user(inst.name, ["hermes", "sessions", "prune", "--source", "cron",
-                                    "--older-than", str(CRON_SESSION_DAYS), "--yes"], timeout=1800)
-            except CommandError as e:
-                log(f"{inst.name}: old cron sessions not deleted: {e}")
+def prune_cron_sessions(names: list[str]) -> None:
+    """Delete ended scheduled-job sessions older than CRON_SESSION_DAYS. A failure is only logged."""
+    for name in names:
+        try:
+            as_user(name, ["hermes", "sessions", "prune", "--source", "cron",
+                           "--older-than", str(CRON_SESSION_DAYS), "--yes"], timeout=1800)
+        except CommandError as e:
+            log(f"{name}: old cron sessions not deleted: {e}")

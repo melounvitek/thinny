@@ -37,6 +37,8 @@ def test_example_parses_once_filled_in():
     s = parse(text)
     assert s.model_lock is False
     defaults = parse(site())
+    assert not s.parallel_updates and not defaults.parallel_updates
+    assert parse(site(hermes__parallel_updates=True)).parallel_updates
     assert s.container_memory_mb == defaults.container_memory_mb == 4096
     assert s.container_update_memory_mb == defaults.container_update_memory_mb == 6144
     assert s.port_range == (9120, 9199)

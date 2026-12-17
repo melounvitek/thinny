@@ -558,24 +558,24 @@ def install_hermes(s: Settings, name: str, commit: str, enable: bool) -> None:
 
 
 def _install_hermes(s: Settings, name: str, commit: str, enable: bool) -> None:
-    with step("  official installer"):
+    with step(f"{name}: official installer"):
         write_user_file(name, "/tmp/hermes-install.sh", host.installer())
         as_user(name, ["bash", "/tmp/hermes-install.sh", "--channel", "stable", "--commit", commit,
                        "--non-interactive"], timeout=3600)
         hide_update_offer(name)   # the installer can replace the checkout
-    with step("  building the Webapp"):
+    with step(f"{name}: building the Webapp"):
         hermes(name, ["webapp", "--build-only"], timeout=3600)  # the installer does not build it
-    with step("  Claude Code"):
+    with step(f"{name}: Claude Code"):
         as_user(name, ["bash", "-c", f"set -o pipefail; command -v claude >/dev/null || curl -fsSL {CLAUDE_INSTALLER} | bash"],
                 timeout=900)
         as_user(name, ["claude", "--version"], timeout=60)
     # The phone plugin's Python packages, as an extra Hermes keeps through every rebuild of its
     # environment. A plugin's own packages follow the instance's own list of plugins that are on, from
     # which Hermes drops the plugins the model lock turns on whenever it saves its config.
-    with step("  phone plugin packages"):
+    with step(f"{name}: phone plugin packages"):
         hermes(name, ["pm", "install", "--extra", "piper"], timeout=1800)
     plugins = ([(s.language_pack,)] if s.language_pack else []) + [args for _, args in render.PLUGINS]
-    with step("  plugins"):
+    with step(f"{name}: plugins"):
         for args in plugins:
             if "--ref" not in args:   # a catalog plugin: at the commit this release pins, not the live catalog's latest
                 catalog = str(home(name) / "hermes-agent/plugin-catalog" / f"{args[0]}.yaml")
@@ -841,7 +841,8 @@ def start_or_restart_gateway(s: Settings, inst: Instance) -> None:
     _set_pending([n for n in _pending() if n != inst.name])
 
 
-def _gateway_up(s: Settings, inst: Instance) -> None:
+def _gateway_up(s: Settings, inst: Instance) -> bool:
+    """Check this gateway without touching shared restart state. False only for a failed prompt refresh."""
     unit = home(inst.name).parent / ".config/systemd/user/hermes-gateway.service"
     if as_user(inst.name, ["test", "-e", str(unit)], check=False).returncode == 0:
         hermes(inst.name, ["gateway", "restart", "--yes"], timeout=RESTART_TIMEOUT)
@@ -856,6 +857,8 @@ def _gateway_up(s: Settings, inst: Instance) -> None:
         hermes(inst.name, ["sessions", "refresh-prompts"], timeout=120)
     except CommandError as e:
         log(f"{inst.name}: chats going on keep their prompts: {e}")
+        return False
+    return True
 
 
 def _pending() -> list[str]:

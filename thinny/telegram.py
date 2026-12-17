@@ -12,7 +12,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import instances
+from . import instances, update
 from .registry import Registry, RegistryError
 from .settings import Settings, secret
 from .system import CommandError, lock
@@ -65,6 +65,7 @@ def connect(s: Settings, name: str) -> None:
             raise CommandError(f"stopped waiting; to wait again: thinny instance telegram {name}") from None
         token = api(manager, "getManagedBotToken", user_id=bot["id"])
         with lock():
+            update.check_pool_idle()
             inst = _active(name)   # again: it may have changed during the wait
             instances.mark_restart([name])
             instances.set_env(name, {"TELEGRAM_BOT_TOKEN": token, "TELEGRAM_ALLOWED_USERS": str(user["id"]),
