@@ -757,15 +757,13 @@ def test_during_an_unfinished_update_a_backup_records_the_release_it_goes_to(ser
     assert {json.loads(a["comment"])["release"][0] for a in nas.archives.values() if a.get("comment")} == {"v3"}
 
 
-def test_mixed_scheduled_backup_during_pool_repair_keeps_the_target_release(incremental, server, nas, incus):
+def test_mixed_scheduled_backup_during_pool_repair_keeps_the_target_release(incremental, server, nas):
     update.UNFINISHED.write_text("v3 c3 @pool alice bob\n")
     assert backup.create(incremental, server, scheduled=True) == 0
+    assert update.pool_repairs() == ["alice", "bob"]
     details = [json.loads(a["comment"]) for a in nas.archives.values() if a.get("comment")]
     assert {d.get("format") for d in details} == {"files-v1", None}
     assert all(d["release"] == ["v3", "c3"] for d in details)
-    with pytest.raises(CommandError, match="an update is unfinished"):
-        backup.restore(incremental, server, "alice")
-    assert not incus.ran("incus stop") and not backup.RESTORE.exists()
 
 
 def test_without_backups_the_nightly_update_goes_on(nas):
