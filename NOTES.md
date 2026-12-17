@@ -919,6 +919,21 @@ These are compatibility checks, not paired speed comparisons. The same repositor
 archives and the first mixed run included cleanup. The 24.04 single restore took 641.65 s including its
 safety copy, rollback 479.28 s.
 
+Cross-OS recovery at `c88bb8f` **[tested]** on the three stock stacks above, with borg repositories on
+separate VMs, `thinny backup init` and two small disabled Debian containers, one with a FIFO. After
+removing the source disks, fresh hosts restored native and mixed runs in all six directions. Each mixed
+run restored after pruning and compaction left just that run's three archives. Ubuntu 24.04 and Debian 13
+both wrote a new backup after restoring from the other, and the original OS restored the new data.
+Five `borg check --verify-data` runs passed.
+
+- The sparse allocation checks above apply only to those fixtures. With `--sparse`, borg skips whole
+  zero chunks, not every hole. A 16 MiB file with data at both ends went from 8 KiB to 16 MiB by
+  `st_blocks` on file restore, with identical contents. On Debian 13, three sparse files totalling
+  112 MiB went from 84 KiB to 96 MiB by `st_blocks`, but btrfs stored only 3 MiB after compression.
+- A 3.25 GiB sparse file taking 4 KiB backed up successfully, but the server lacked staging space by
+  thinny's estimate. Both restore commands refused before changing the registry, containers or pools.
+  The check covers server space, not the instance's pool. We didn't test exhausting the pool.
+
 ## 2. Rejected options (and why)
 
 - Docker: docker group = root.

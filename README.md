@@ -915,6 +915,9 @@ try a restore on a spare server before relying on it.
   last 10% of the disk. Counting sparse files at full size can refuse a restore that would fit. The
   estimate doesn't guarantee space, especially with concurrent writes or shared extents. A retry removes
   the unfinished extraction first. The safety copy before a single restore is still a native export.
+- Leave room on the instance's disk too. A `files-v1` restore preserves sparse file contents but may
+  write out empty regions that share a borg chunk with data. Compression helps, but the restored files
+  can take more space.
 - To go back to native backups, set `incremental = false`. No repository conversion is needed. **Don't
   downgrade thinny** while you need file backups: older versions can't identify them and could delete
   the instance before failing to import. Keep this version or newer for recovery. A whole-server restore
