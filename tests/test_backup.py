@@ -939,13 +939,40 @@ def test_restore_budgets_the_uncompressed_tree_upload_and_pool_before_stopping(s
     assert not incus.ran('incus stop') and not backup.RESTORE.exists()
 
 
+@pytest.mark.parametrize('change', [
+    {'tree': {}}, {'tree': {'whiteouts': 0}}, {'tree': {'whiteouts': True}}, {'tree': {'whiteouts': 3}},
+    {'tree': {'entries': '2'}}, {'tree': {'bytes': -1}}, {'tree': {'sha256': None}}, {'index': 'short'},
+    {'format': 'files-v1'}, {'disk_gb': -1}, {'built_ins': []}, {'release': ['only one']},
+])
+def test_bad_whiteout_metadata_is_refused_before_stopping(server, nas, incus, monkeypatch, tmp_path, change):
+    backup.create(S, server)
+    archive = nas.archives[f'{runs(nas)[0]}.instance.alice']
+    tree = {'entries': 2, 'bytes': 0, 'sha256': 'a' * 64, 'whiteouts': 1}
+    details = json.loads(archive['comment']) | {'format': 'files-v2', 'tree': tree, 'index': 'b' * 64}
+    if 'tree' in change:
+        if not change['tree']:
+            del tree['whiteouts']
+        tree.update(change['tree'])
+    else:
+        details.update(change)
+    archive['comment'] = json.dumps(details)
+    ubuntu_host(monkeypatch)
+    monkeypatch.setattr(backup.instances, 'SERVER_DISK', str(tmp_path))
+    with pytest.raises(CommandError, match='invalid'):
+        backup.restore(S, server, 'alice')
+    assert not incus.ran('incus stop') and not backup.RESTORE.exists()
+
+
+@pytest.mark.parametrize('version', ['files-v1', 'files-v2'])
 @pytest.mark.parametrize('bad', ['extract', 'index', 'tar', 'import'])
-def test_an_incomplete_tree_stays_isolated_and_retry_starts_over(server, nas, incus, monkeypatch, tmp_path, bad):
+def test_an_incomplete_tree_stays_isolated_and_retry_starts_over(server, nas, incus, monkeypatch, tmp_path, bad, version):
     server.save()
     backup.create(S, server)
     archive = nas.archives[f'{runs(nas)[0]}.instance.alice']
-    tree = {'entries': 2, 'bytes': 4, 'sha256': 'a' * 64}
-    archive['comment'] = json.dumps(json.loads(archive['comment']) | {'format': 'files-v1', 'tree': tree,
+    tree = {'entries': 4, 'bytes': 4, 'sha256': 'a' * 64}
+    if version == 'files-v2':
+        tree['whiteouts'] = 2
+    archive['comment'] = json.dumps(json.loads(archive['comment']) | {'format': version, 'tree': tree,
                                                                     'index': hashlib.sha256(b'index').hexdigest()})
     ubuntu_host(monkeypatch)
     monkeypatch.setattr(backup.instances, 'SERVER_DISK', str(tmp_path))
@@ -967,17 +994,25 @@ def test_an_incomplete_tree_stays_isolated_and_retry_starts_over(server, nas, in
                 index.write_bytes(b'index')
             return '', '', 0
         if cmd[0] == 'bash':
+            assert ('cat whiteouts &&' in cmd[4]) == (version == 'files-v2')
             result = original(['bash', f'{runs(nas)[0]}.instance.alice', *cmd[-2:]], env)
             if bad == 'tar':
                 return '', 'producer failed', 1   # even though Incus accepted it
             return result
         return original(cmd, env, cwd)
 
-    def manifest(folder):
+    def manifest(folder, *, whiteouts=None):
+        assert (whiteouts is not None) == (version == 'files-v2')
+        if whiteouts is not None:
+            whiteouts[123] = ['linked group']
         if bad == ('extract' if folder in extracted else 'import'):
             return tree | {'entries': 1}
         return tree
 
+    def prefix(root, groups):
+        assert bad not in ('extract', 'index') and groups == {123: ['linked group']}
+
+    monkeypatch.setattr(backup.backup_files, 'prefix', prefix)
     monkeypatch.setattr(backup.backup_files, 'manifest', manifest)
     nas.answer = answer
     with pytest.raises(CommandError, match='incomplete|wrong Incus index|producer failed|do not match'):
