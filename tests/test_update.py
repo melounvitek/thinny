@@ -255,6 +255,7 @@ def test_every_instance_moves_to_the_exact_release_one_at_a_time(server):
 
 @pytest.fixture
 def fleet(server, monkeypatch):
+    monkeypatch.setattr(update.os, "sched_getaffinity", lambda pid: set(range(8)), raising=False)
     monkeypatch.setattr(update, "MEMINFO", server.tmp / "meminfo")
     update.MEMINFO.write_text(f"MemAvailable:  {16 * 2**20} kB\n")
     reg = registry()
@@ -267,6 +268,53 @@ def fleet(server, monkeypatch):
         (group / "memory.max").write_text(str(4 * 2**30))
         (group / "memory.current").write_text(str(2**30))
     return dataclasses.replace(S, parallel_updates=True), reg
+
+
+@pytest.mark.parametrize("cpus, expected", [("missing", 1), ("error", 1), (7, 1), (8, 2), (12, 3), (16, 4)])
+def test_update_limit_uses_four_available_cpus_per_worker(monkeypatch, cpus, expected):
+    def affinity(pid):
+        assert pid == 0
+        if cpus == "error":
+            raise OSError
+        return set(range(cpus))
+
+    if cpus == "missing":
+        monkeypatch.delattr(update.os, "sched_getaffinity", raising=False)
+    else:
+        monkeypatch.setattr(update.os, "sched_getaffinity", affinity, raising=False)
+    assert update.worker_limit() == expected
+
+
+def test_memory_budget_covers_all_live_limits_or_boosts_and_the_host(fleet):
+    s, _ = fleet
+    s = dataclasses.replace(s, container_update_memory_mb=5120)
+    (instances.CGROUPS / "lxc.payload.carol/memory.max").write_text(str(8 * 2**30))
+    (instances.CGROUPS / "lxc.payload.dave/memory.max").write_text(str(7 * 2**30))
+    needed = (2 + 5 + 8 + 7) * 2**20
+    update.MEMINFO.write_text(f"MemAvailable: {needed} kB\n")
+    assert update.room_for_updates(s, ["bob", "carol", "dave"])
+    update.MEMINFO.write_text(f"MemAvailable: {needed - 1} kB\n")
+    assert not update.room_for_updates(s, ["bob", "carol", "dave"])
+
+
+@pytest.mark.parametrize("value", [None, "max", "", "bad", "-1", "0", "1_2"])
+def test_unknown_peer_limit_prevents_overlap(fleet, value):
+    s, _ = fleet
+    limit = instances.CGROUPS / "lxc.payload.carol/memory.max"
+    if value is None:
+        limit.unlink()
+    else:
+        limit.write_text(value)
+    update.MEMINFO.write_text(f"MemAvailable: {32 * 2**20} kB\n")
+    assert not update.room_for_updates(s, ["bob", "carol", "dave"])
+
+
+@pytest.mark.parametrize("value", ["MemFree: 99999999 kB", "MemAvailable:", "MemAvailable: bad kB",
+                                   "MemAvailable: 99999999", "MemAvailable: 99999999 B"])
+def test_bad_available_memory_prevents_overlap(fleet, value):
+    s, _ = fleet
+    update.MEMINFO.write_text(value)
+    assert not update.room_for_updates(s, ["bob", "carol"])
 
 
 def test_a_free_slot_refills_while_the_other_gateway_drains(server, fleet, monkeypatch):

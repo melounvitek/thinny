@@ -182,18 +182,28 @@ def checkpoint(tag: str, commit: str, names: list[str]) -> None:
     write_file(UNFINISHED, " ".join([tag, commit, "@pool", *names]) + "\n", 0o600)
 
 
-def room_for_pair(s: Settings, running: str, candidate: str) -> bool:
-    """Budget both live limits including overrides and possible boosts, with 2 GiB left for the host."""
+def worker_limit() -> int:
+    try:
+        return max(1, len(os.sched_getaffinity(0)) // 4)
+    except (AttributeError, OSError):
+        return 1
+
+
+def room_for_updates(s: Settings, names: list[str]) -> bool:
+    """Budget every live limit including overrides and possible boosts, with 2 GiB left for the host."""
     try:
         needed = 2 * 2**30
-        for name in (running, candidate):
-            group = instances.CGROUPS / f"lxc.payload.{name}"
+        for name in names:
+            limit = (instances.CGROUPS / f"lxc.payload.{name}/memory.max").read_text().strip()
+            if not limit.isdecimal() or int(limit) == 0:  # includes unlimited ('max')
+                return False
             # Don't subtract memory.current: its file cache may already count towards MemAvailable.
-            needed += max(int((group / "memory.max").read_text()), s.container_update_memory_mb * 2**20)
+            needed += max(int(limit), s.container_update_memory_mb * 2**20)
         for line in MEMINFO.read_text().splitlines():
             if line.startswith("MemAvailable:"):
-                return int(line.split()[1]) * 1024 >= needed
-    except (OSError, ValueError, IndexError):  # also an unlimited container (memory.max is 'max')
+                _, available, unit = line.split()
+                return unit == "kB" and available.isdecimal() and int(available) * 1024 >= needed
+    except (OSError, ValueError):
         pass
     return False
 
@@ -234,7 +244,7 @@ def parallel_rollout(s: Settings, reg: Registry, tag: str, commit: str, active: 
                     break
                 if candidate is None or stop.is_set():
                     break
-                if running and not room_for_pair(s, outstanding[0], candidate.name):
+                if running and not room_for_updates(s, [*outstanding, candidate.name]):
                     log("not enough memory confirmed for two updates; continuing one at a time")
                     serial = True
                     break
