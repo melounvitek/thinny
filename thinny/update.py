@@ -216,7 +216,13 @@ def parallel_rollout(s: Settings, reg: Registry, tag: str, commit: str, active: 
     outstanding = []
     running = {}
     canary = True
-    serial = any(instances.MEMORY_PENDING.glob("*"))
+    limit = worker_limit()
+    log(f"CPU limit: up to {limit} simultaneous Hermes updates after the first healthy instance")
+    serial = threading.Event()
+    if any(instances.MEMORY_PENDING.glob("*")):
+        log("pending memory override; updating one at a time")
+        serial.set()
+    warned = False
 
     def update_one(inst: Instance) -> bool:
         try:
@@ -225,6 +231,9 @@ def parallel_rollout(s: Settings, reg: Registry, tag: str, commit: str, active: 
             refreshed = instances._gateway_up(s, inst)
             if not refreshed:
                 stop.set()
+            if (instances.MEMORY_PENDING / inst.name).exists():
+                serial.set()
+                log(f"{inst.name}: memory still raised; remaining updates one at a time")
             return refreshed
         except BaseException:
             stop.set()
@@ -232,24 +241,26 @@ def parallel_rollout(s: Settings, reg: Registry, tag: str, commit: str, active: 
 
     todo = (inst for inst in active if inst.built_ins != render.BUILT_INS
             or instances.installed_commit(inst.name) != commit)
-    with ThreadPoolExecutor(2) as workers:
+    with ThreadPoolExecutor(limit) as workers:
         candidate = None
         while True:
-            while not stop.is_set() and len(running) < (1 if canary or serial else 2):
+            while not stop.is_set() and len(running) < (1 if canary or serial.is_set() else limit):
                 try:
                     candidate = candidate or next(todo, None)
-                except Exception as e:  # probing a checkout failed; still collect the other slot
+                except Exception as e:  # probing a checkout failed; still collect running updates
                     failures.append(str(e) or type(e).__name__)
                     stop.set()
                     break
                 if candidate is None or stop.is_set():
                     break
-                if running and not room_for_updates(s, [*outstanding, candidate.name]):
-                    log("not enough memory confirmed for two updates; continuing one at a time")
-                    serial = True
+                names = [*outstanding, candidate.name]
+                if running and not room_for_updates(s, names):
+                    if not warned:
+                        log(f"{candidate.name}: can't confirm memory for {len(names)} updates; rechecking after completion")
+                        warned = True
                     break
-                checkpoint(tag, commit, [*outstanding, candidate.name])
-                if stop.is_set():  # a peer failed during the memory check or checkpoint
+                checkpoint(tag, commit, names)
+                if stop.is_set() or (running and serial.is_set()):  # a peer finished during admission
                     checkpoint(tag, commit, outstanding)
                     break
                 outstanding.append(candidate.name)
@@ -273,8 +284,6 @@ def parallel_rollout(s: Settings, reg: Registry, tag: str, commit: str, active: 
                 log(f"  ok {inst.name}")
                 if not refreshed:
                     failures.append(f"{inst.name}: prompt refresh failed")
-                if (instances.MEMORY_PENDING / inst.name).exists():
-                    serial = True
                 canary = False
     if failures:
         raise CommandError("; ".join(failures))

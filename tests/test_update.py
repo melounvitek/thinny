@@ -357,6 +357,67 @@ def test_a_free_slot_refills_while_the_other_gateway_drains(server, fleet, monke
     assert not update.UNFINISHED.exists()
 
 
+@pytest.fixture
+def large_fleet(server, fleet, monkeypatch):
+    s, reg = fleet
+    monkeypatch.setattr(update.os, "sched_getaffinity", lambda pid: set(range(12)))
+    update.MEMINFO.write_text(f"MemAvailable: {32 * 2**20} kB\n")
+    for port, name in enumerate(("erin", "fred", "gina"), 9124):
+        reg.instances[name] = Instance(name, port, "lan", state="active")
+        server.commits[name] = "c1"
+        group = instances.CGROUPS / f"lxc.payload.{name}"
+        group.mkdir()
+        (group / "memory.max").write_text(str(4 * 2**30))
+    return s, reg
+
+
+@pytest.mark.parametrize("scenario, waves", [
+    ("refill", ["bob", "carol dave erin", "carol dave fred", "carol dave gina", "carol dave", "carol"]),
+    ("pressure", ["bob", "carol dave erin", "carol dave", "carol fred gina", "carol fred", "carol"]),
+    ("unknown", ["bob", "carol dave", "carol", "erin", "fred gina", "fred"]),
+    ("leftover", ["bob", "carol dave erin", "carol dave", "carol", "fred", "gina"]),
+])
+def test_refill_in_port_order_only_as_resources_allow(server, large_fleet, monkeypatch, scenario, waves):
+    s, reg = large_fleet
+    server.commits["alice"] = "c2"  # bob is the canary
+    instances.MEMORY_PENDING.mkdir()
+    if scenario == "unknown":
+        (instances.CGROUPS / "lxc.payload.erin/memory.max").write_text("max")
+    started = {name: threading.Event() for name in reg.instances}
+    finish = {name: threading.Event() for name in reg.instances}
+    wait = update.wait
+    observed = []
+
+    def install(s, name, commit, enable):
+        assert name in update.pool_repairs()
+        assert name == "bob" or "restart bob" in server.calls
+        marker = instances.MEMORY_PENDING / name
+        marker.touch()
+        started[name].set()
+        assert finish[name].wait(5)
+        if scenario != "leftover" or name != "erin":
+            marker.unlink()
+        if scenario == "pressure" and name in ("erin", "dave"):
+            gib = 14 if name == "erin" else 20
+            update.MEMINFO.write_text(f"MemAvailable: {gib * 2**20} kB\n")
+        server.install_hermes(s, name, commit, enable)
+
+    def finish_last(running, return_when):
+        # Freeze the whole wave at installation until the coordinator waits for a slot.
+        names = update.pool_repairs()
+        assert server.release == ("v1", "c1") and update.POOL_ACTIVE.exists()
+        assert len(names) == len(running) and all(started[name].wait(5) for name in names)
+        observed.append(" ".join(names))
+        finish[names[-1]].set()
+        return wait(running, return_when=return_when)
+
+    monkeypatch.setattr(update, "wait", finish_last)
+    monkeypatch.setattr(instances, "install_hermes", install)
+    assert update.run(s, reg) == 0
+    assert observed == waves
+    assert server.release == ("v2", "c2") and not update.UNFINISHED.exists()
+
+
 @pytest.mark.parametrize("failures", [{"alice"}, {"bob"}, {"bob", "carol"}])
 def test_failure_stops_admissions_but_does_not_cancel_a_peer(server, fleet, monkeypatch, failures):
     s, reg = fleet
