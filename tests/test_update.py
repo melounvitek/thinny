@@ -255,6 +255,7 @@ def test_every_instance_moves_to_the_exact_release_one_at_a_time(server):
 
 @pytest.fixture
 def fleet(server, monkeypatch):
+    monkeypatch.setattr(update.os, "sched_getaffinity", lambda pid: set(range(8)), raising=False)
     monkeypatch.setattr(update, "MEMINFO", server.tmp / "meminfo")
     update.MEMINFO.write_text(f"MemAvailable:  {16 * 2**20} kB\n")
     reg = registry()
@@ -267,6 +268,53 @@ def fleet(server, monkeypatch):
         (group / "memory.max").write_text(str(4 * 2**30))
         (group / "memory.current").write_text(str(2**30))
     return dataclasses.replace(S, parallel_updates=True), reg
+
+
+@pytest.mark.parametrize("cpus, expected", [("missing", 1), ("error", 1), (7, 1), (8, 2), (12, 3), (16, 4)])
+def test_update_limit_uses_four_available_cpus_per_worker(monkeypatch, cpus, expected):
+    def affinity(pid):
+        assert pid == 0
+        if cpus == "error":
+            raise OSError
+        return set(range(cpus))
+
+    if cpus == "missing":
+        monkeypatch.delattr(update.os, "sched_getaffinity", raising=False)
+    else:
+        monkeypatch.setattr(update.os, "sched_getaffinity", affinity, raising=False)
+    assert update.worker_limit() == expected
+
+
+def test_memory_budget_covers_all_live_limits_or_boosts_and_the_host(fleet):
+    s, _ = fleet
+    s = dataclasses.replace(s, container_update_memory_mb=5120)
+    (instances.CGROUPS / "lxc.payload.carol/memory.max").write_text(str(8 * 2**30))
+    (instances.CGROUPS / "lxc.payload.dave/memory.max").write_text(str(7 * 2**30))
+    needed = (2 + 5 + 8 + 7) * 2**20
+    update.MEMINFO.write_text(f"MemAvailable: {needed} kB\n")
+    assert update.room_for_updates(s, ["bob", "carol", "dave"])
+    update.MEMINFO.write_text(f"MemAvailable: {needed - 1} kB\n")
+    assert not update.room_for_updates(s, ["bob", "carol", "dave"])
+
+
+@pytest.mark.parametrize("value", [None, "max", "", "bad", "-1", "0", "1_2"])
+def test_unknown_peer_limit_prevents_overlap(fleet, value):
+    s, _ = fleet
+    limit = instances.CGROUPS / "lxc.payload.carol/memory.max"
+    if value is None:
+        limit.unlink()
+    else:
+        limit.write_text(value)
+    update.MEMINFO.write_text(f"MemAvailable: {32 * 2**20} kB\n")
+    assert not update.room_for_updates(s, ["bob", "carol", "dave"])
+
+
+@pytest.mark.parametrize("value", ["MemFree: 99999999 kB", "MemAvailable:", "MemAvailable: bad kB",
+                                   "MemAvailable: 99999999", "MemAvailable: 99999999 B"])
+def test_bad_available_memory_prevents_overlap(fleet, value):
+    s, _ = fleet
+    update.MEMINFO.write_text(value)
+    assert not update.room_for_updates(s, ["bob", "carol"])
 
 
 def test_a_free_slot_refills_while_the_other_gateway_drains(server, fleet, monkeypatch):
@@ -309,6 +357,67 @@ def test_a_free_slot_refills_while_the_other_gateway_drains(server, fleet, monke
     assert not update.UNFINISHED.exists()
 
 
+@pytest.fixture
+def large_fleet(server, fleet, monkeypatch):
+    s, reg = fleet
+    monkeypatch.setattr(update.os, "sched_getaffinity", lambda pid: set(range(12)))
+    update.MEMINFO.write_text(f"MemAvailable: {32 * 2**20} kB\n")
+    for port, name in enumerate(("erin", "fred", "gina"), 9124):
+        reg.instances[name] = Instance(name, port, "lan", state="active")
+        server.commits[name] = "c1"
+        group = instances.CGROUPS / f"lxc.payload.{name}"
+        group.mkdir()
+        (group / "memory.max").write_text(str(4 * 2**30))
+    return s, reg
+
+
+@pytest.mark.parametrize("scenario, waves", [
+    ("refill", ["bob", "carol dave erin", "carol dave fred", "carol dave gina", "carol dave", "carol"]),
+    ("pressure", ["bob", "carol dave erin", "carol dave", "carol fred gina", "carol fred", "carol"]),
+    ("unknown", ["bob", "carol dave", "carol", "erin", "fred gina", "fred"]),
+    ("leftover", ["bob", "carol dave erin", "carol dave", "carol", "fred", "gina"]),
+])
+def test_refill_in_port_order_only_as_resources_allow(server, large_fleet, monkeypatch, scenario, waves):
+    s, reg = large_fleet
+    server.commits["alice"] = "c2"  # bob is the canary
+    instances.MEMORY_PENDING.mkdir()
+    if scenario == "unknown":
+        (instances.CGROUPS / "lxc.payload.erin/memory.max").write_text("max")
+    started = {name: threading.Event() for name in reg.instances}
+    finish = {name: threading.Event() for name in reg.instances}
+    wait = update.wait
+    observed = []
+
+    def install(s, name, commit, enable):
+        assert name in update.pool_repairs()
+        assert name == "bob" or "restart bob" in server.calls
+        marker = instances.MEMORY_PENDING / name
+        marker.touch()
+        started[name].set()
+        assert finish[name].wait(5)
+        if scenario != "leftover" or name != "erin":
+            marker.unlink()
+        if scenario == "pressure" and name in ("erin", "dave"):
+            gib = 14 if name == "erin" else 20
+            update.MEMINFO.write_text(f"MemAvailable: {gib * 2**20} kB\n")
+        server.install_hermes(s, name, commit, enable)
+
+    def finish_last(running, return_when):
+        # Freeze the whole wave at installation until the coordinator waits for a slot.
+        names = update.pool_repairs()
+        assert server.release == ("v1", "c1") and update.POOL_ACTIVE.exists()
+        assert len(names) == len(running) and all(started[name].wait(5) for name in names)
+        observed.append(" ".join(names))
+        finish[names[-1]].set()
+        return wait(running, return_when=return_when)
+
+    monkeypatch.setattr(update, "wait", finish_last)
+    monkeypatch.setattr(instances, "install_hermes", install)
+    assert update.run(s, reg) == 0
+    assert observed == waves
+    assert server.release == ("v2", "c2") and not update.UNFINISHED.exists()
+
+
 @pytest.mark.parametrize("failures", [{"alice"}, {"bob"}, {"bob", "carol"}])
 def test_failure_stops_admissions_but_does_not_cancel_a_peer(server, fleet, monkeypatch, failures):
     s, reg = fleet
@@ -341,6 +450,105 @@ def test_failure_stops_admissions_but_does_not_cancel_a_peer(server, fleet, monk
         assert "restart carol" in server.calls and reg.get("carol").built_ins == render.BUILT_INS
 
 
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_three_in_flight_are_drained_or_repaired_before_publication(server, large_fleet, monkeypatch, interrupt):
+    s, reg = large_fleet
+    wave = ["bob", "carol", "dave"]
+    together = threading.Barrier(3, timeout=5)
+    failed = threading.Event()
+    wait = update.wait
+
+    def install(s, name, commit, enable):
+        if name in wave:
+            together.wait()
+            assert update.pool_repairs() == wave
+            if name == "carol" and not interrupt:
+                assert failed.wait(5)
+        server.install_hermes(s, name, commit, enable)
+
+    def log(message):
+        system.log(message)
+        if "update failed" in message:
+            failed.set()
+
+    def stop_before_collecting(running, return_when):
+        if len(running) == 3:
+            wait(running)
+            raise KeyboardInterrupt
+        return wait(running, return_when=return_when)
+
+    with monkeypatch.context() as m:
+        m.setattr(instances, "install_hermes", install)
+        m.setattr(update, "log", log)
+        if interrupt:
+            m.setattr(update, "wait", stop_before_collecting)
+            with pytest.raises(KeyboardInterrupt):
+                update.run(s, reg)
+            assert update.POOL_ACTIVE.exists() and update.run(s, reg) == 1
+            update.POOL_ACTIVE.unlink()  # reboot
+            repairs = wave
+        else:
+            server.stops_after_checkout = {"bob", "dave"}
+            assert update.run(s, reg) == 1
+            assert not update.POOL_ACTIVE.exists() and "restart carol" in server.calls
+            assert all(name in server.status()["detail"] for name in server.stops_after_checkout)
+            server.stops_after_checkout.clear()
+            repairs = ["bob", "dave"]
+    assert update.unfinished() == ["v2", "c2", "@pool", *repairs]
+    assert server.release == ("v1", "c1") and "packages erin" not in server.calls
+    assert all(server.commits[name] == "c2" for name in wave)
+
+    server.v3_age = 80
+    server.calls.clear()
+    monkeypatch.setattr(update, "parallel_rollout", lambda *args: pytest.fail("parallel repair"))
+    assert update.run(s, reg) == 0
+    assert [c for c in server.calls if c.startswith("restart")] == [
+        f"restart {name}" for name in [*repairs, "erin", "fred", "gina"]]
+    assert server.release == ("v2", "c2") and not update.UNFINISHED.exists() and not update.POOL_ACTIVE.exists()
+
+
+@pytest.mark.parametrize("outcome", ["prompt", "boost"])
+def test_peer_finishing_during_checkpoint_can_veto_the_third_start(server, large_fleet, monkeypatch, outcome):
+    s, reg = large_fleet
+    checkpoint = update.checkpoint
+    submit = update.ThreadPoolExecutor.submit
+    futures = {}
+    checkpointing = threading.Event()
+
+    def track(self, fn, *args):
+        future = submit(self, fn, *args)
+        futures[args[-1].name] = future
+        return future
+
+    def record(tag, commit, names):
+        checkpoint(tag, commit, names)
+        if names == ["bob", "carol", "dave"]:
+            checkpointing.set()
+            futures["bob"].result(timeout=5)
+
+    def restart(s, inst):
+        if inst.name == "bob":
+            assert checkpointing.wait(5)
+            if outcome == "prompt":
+                return False
+            instances.MEMORY_PENDING.mkdir()
+            (instances.MEMORY_PENDING / inst.name).touch()
+        if inst.name == "dave":
+            assert update.pool_repairs() == ["dave"]
+        return server.restart(s, inst)
+
+    monkeypatch.setattr(update.ThreadPoolExecutor, "submit", track)
+    monkeypatch.setattr(update, "checkpoint", record)
+    monkeypatch.setattr(instances, "_gateway_up", restart)
+    if outcome == "prompt":
+        assert update.run(s, reg) == 1
+        assert update.unfinished() == ["v2", "c2", "@pool"]
+        assert list(futures) == ["alice", "bob", "carol"] and server.release == ("v1", "c1")
+    else:
+        assert update.run(s, reg) == 0
+        assert list(futures) == list(reg.instances)
+
+
 def test_prompt_refresh_failure_keeps_a_healthy_canary_but_stops_admission(server, fleet, monkeypatch):
     s, reg = fleet
     monkeypatch.setattr(instances, "_gateway_up", lambda s, inst: False)
@@ -354,9 +562,11 @@ def test_prompt_refresh_failure_keeps_a_healthy_canary_but_stops_admission(serve
     assert "packages alice" not in server.calls
 
 
-@pytest.mark.parametrize("reason", ["manual", "resume", "low", "unlimited", "missing", "override", "boost"])
+@pytest.mark.parametrize("reason", ["manual", "disabled", "resume", "low", "unlimited", "missing", "override", "boost"])
 def test_only_fresh_nights_with_room_for_both_boosts_overlap(server, fleet, monkeypatch, reason):
     s, reg = fleet
+    if reason == "disabled":
+        s = S
     if reason == "resume":
         update.UNFINISHED.write_text("v2 c2 @pool bob\n")
     if reason == "low":
@@ -373,7 +583,7 @@ def test_only_fresh_nights_with_room_for_both_boosts_overlap(server, fleet, monk
     coordinator = threading.current_thread()
 
     def packages(name, resume):
-        if reason in ("manual", "resume"):
+        if reason in ("manual", "disabled", "resume"):
             assert threading.current_thread() is coordinator
         assert len(update.pool_repairs()) <= 1
         server.calls.append(f"packages {name}")

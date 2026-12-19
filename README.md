@@ -787,19 +787,26 @@ thinny update --all --dry-run   # only report what --all would do to Hermes, Web
   from the nightly run.
 - The update never reboots the server.
 
-### Two instances at a time
+### Parallel Hermes updates
 
-Set `parallel_updates = true` under `[hermes]` only if two instances can be disrupted at once.
-It applies to step 2 of a **new nightly rollout**. The first instance that needs work (in port
-order) must finish alone. After that, each time an instance finishes installing, restarting
-(including WebUI), passing its checks and refreshing prompts, another can start, even while its
-neighbour waits for a reply. The backup still has to succeed first when enabled. Manual updates,
-repairs and separate WebUI releases stay serial.
+**Already using `parallel_updates = true` under `[hermes]`? More than two instances can now be
+interrupted at once.** Leave it off (the default) if you need one-at-a-time restarts or can't spare
+CPU and disk I/O for simultaneous builds alongside normal use.
 
-Allow CPU, disk and RAM for two builds alongside normal use. Before overlapping them, thinny checks
-that available memory covers both containers' full live or temporary installation limits, whichever
-are higher, plus 2 GiB for the host. Unknown limits, insufficient room or a memory
-boost left over from an earlier install mean updating one at a time. This is a check, not a reservation.
+This applies only to step 2 of a **new nightly rollout**, after a successful backup when enabled.
+Manual updates, repairs and separate WebUI releases stay serial. The first instance needing work
+(in port order) must finish alone. Each update includes installation, restart (including WebUI),
+health checks and prompt refresh. As each finishes, another can start even while a neighbour is
+waiting for a reply.
+
+- thinny allows one update per four CPUs available to the updater, rounding down. Below eight CPUs
+  or if it can't determine CPU affinity, it updates one at a time.
+- Before each additional start, available RAM must cover the full limits of **all** updates in
+  progress and the next instance, plus 2 GiB for the host. For each, thinny counts the higher of
+  its live limit and `container.update_memory_mb`. This is a check, not a reservation.
+- If memory is short or a limit is unknown or unlimited, thinny waits for a completion and checks
+  again, without skipping ahead. With nothing running it starts the next instance alone. A memory
+  boost left over at the start or after an update keeps the rest of the rollout serial.
 
 On failure thinny stops starting new updates and lets those already started finish. A slow failure can
 be detected after several others have finished. Even a failed prompt refresh stops new starts, but
