@@ -5,7 +5,7 @@
 
 [hermes]
 auto_update = true              # false: the nightly job leaves thinny as it is and only reports a new release
-parallel_updates = false        # after one healthy instance, update up to two at once (README, Updates)
+parallel_updates = false        # nightly, by CPU and RAM; may interrupt more than two at once (README, Updates)
 update_time = "03:00"           # nightly backup (when on) and update; allow time for the OS to reboot first
 min_release_age_hours = 48      # install a stable release only once it is this old
 
