@@ -186,6 +186,22 @@ Debian 13, kernel 6.12, Incus 6.0.4 (`incus-base`), Hermes v0.23.0 -> v0.23.1. A
     updater with both workers' checkouts already at v1.0.2. The interlock blocked same-boot retries.
     After reboot, single restore was still refused. The scheduled backup recorded the pinned tag
     and commit in both formats; serial repair reinstalled both workers, then updated the fourth.
+- Adaptive nightly updates (2026-12-19): separate overlays of one powered-off Debian 13 KVM guest
+  (12 CPUs in the updater's affinity, 21 GiB, Incus 6.0.4). Four Debian 13 Webapp instances, 4 CPUs
+  each, synthetic data, no provider logins. Normal limit 4 GiB, temporarily **5 GiB during installation**:
+  three updates needed 17 GiB available (about 18 GiB sampled at admission), vs 20 GiB with the default
+  6 GiB boost. Ran `update.run` through maintenance, not backup or self-update, with
+  `min_release_age_hours = 175` for v1.0.1 → v1.0.2. Adaptive first (`ba65f9b`): after the checked canary
+  all three official installers overlapped for 104 s; the logs show no overlap of their Webapp build
+  steps at one-second resolution. Previous pair limit (`78c6380`): 99 s of
+  installer overlap, then the last installer. Canary success to last healthy instance: 3:12 vs 6:44;
+  total 6:28 vs 14:45. One pair, not a speed estimate: the canary installer alone took 1:34 vs 6:07.
+  - Sampled every 0.5 s: boosted containers together reached 15 vs 10 GiB (`memory.current` including
+    cache), guest `MemAvailable` fell to 7,667 vs 10,955 MiB, peak one-minute load 6.52 vs 3.85,
+    average CPU steal below 0.1% in both. All hit the cap, no OOM kills, all back at 4 GiB, new
+    gateway invocation IDs, HTTP 200 and both built-ins enabled.
+  - With synthetic installs, 7 and 8 CPUs allowed one and two at once; 12 CPUs with 7 and 11 GiB
+    update limits allowed two and one. Two failures among three left just those two for serial repair.
 - Policy: a read-only `/etc/hermes` disk (`shift=true`) was honoured ("9 managed settings
   were not saved"); model-guard mounted read-only into `hermes-agent/plugins/` plus a
   `.git/info/exclude` line was enabled. Managed `plugins.enabled` replaces the instance's
