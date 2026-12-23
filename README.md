@@ -13,7 +13,7 @@ Status: in development. Design notes: [`NOTES.md`](NOTES.md). Website, in Czech:
   process and disk limits. A firewall lets it reach the internet but not mail servers on port 25,
   and nothing else. Its users have `sudo` in it.
 - **One central policy** from `config.toml`, mounted read-only as each container's `/etc/hermes`
-  (Hermes "managed scope"): approvals, the agent's terminal in its container by default, Hermes not borrowing
+  (Hermes "managed scope"): approvals (default: off), the agent's terminal in its container by default, Hermes not borrowing
   Claude Code's or Codex CLI's sign-ins on its own (it could log them out), and no messages to
   users on Telegram, email or the phone whenever Hermes restarts, such as at the nightly update or
   a reboot. It also tells the agent that it runs on a server its users reach from their own
@@ -50,6 +50,11 @@ Status: in development. Design notes: [`NOTES.md`](NOTES.md). Website, in Czech:
   [Dashboard](#dashboard)).
 
 ## Security
+
+**Hermes skips approval by default for all tools**, not just the browser or scheduled jobs.
+Even in a chat, a malicious instruction on a page can lead the agent to run commands, delete
+files or send data without asking. To enable approvals, set `approvals = "smart"` or `"manual"`
+under `[policy]` (see [Settings](#settings)).
 
 **Protected:** instances from each other. Each container has its own uid range, filesystem,
 network namespace and processes. It cannot reach other containers, the host's services,
@@ -248,6 +253,11 @@ thinny config apply   # apply after editing the file another way
 Without root, `thinny config edit` keeps your `VISUAL` or `EDITOR` through sudo; `sudo thinny config
 edit` drops them. Avoid `sudo -E`: it also keeps your `HOME`, where Incus then leaves root-owned files.
 
+`policy.approvals` sets Hermes's `approvals.mode` for every instance. New installations start
+with `"off"`. **On upgrade**, if your `config.toml` omits this key, the mode changes from
+`"smart"` to `"off"` when thinny next applies the policy, including during automatic updates.
+Set `"smart"` or `"manual"` explicitly before upgrading to keep approvals enabled.
+
 Applying restarts gateways one by one where needed. `policy.language`, `port_range` and the
 `[webapp]` look apply only to instances added afterwards; `webapp.frontend` is what `instance add`
 suggests. `webapp.redesign` reaches every instance, and when it changes, it replaces what users chose in
@@ -351,7 +361,7 @@ thinny instance restart --group sales   # instead of names: resize, login, model
   and an OpenAI API key for speech recognition, then starts Asterisk in the container. With
   `policy.language = "cs"` the phone speaks Czech. Every new instance gets a faster Piper voice
   (`tts.piper.length_scale` 0.65).
-- On a call, a command that needs approval is described and answered on the keypad: `1` allows it
+- With approvals enabled, callers can answer a command approval on the keypad: `1` allows it
   once, `2` refuses it. A group turns that off with `approvals = "deny"` under
   `[plugins.entries.hermes-3310.settings]`.
 - If the line does not register, a stateless firewall at the hosting provider (such as a netcup
@@ -458,7 +468,7 @@ thinny instance restart --group sales   # also resize, login, model, lock, unloc
   ```
 
 - They join each member's policy, so its users cannot change them. thinny's own policy
-  (approvals and the model lock) wins over them, and `webapp` is thinny's. A group's
+  (`approvals.mode` and the model lock) wins over them, and `webapp` is thinny's. A group's
   `agent.environment_hint` follows thinny's own. A list, such as
   `plugins.enabled`, replaces the instance's own.
 - Joining a group removes the instance's own values of those settings, and leaving it does not
