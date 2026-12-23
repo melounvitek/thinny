@@ -35,8 +35,8 @@ rootless Podman); it still holds unless a later subsection says otherwise.
   and look for `cua-driver` on the host instead of in the sandbox, breaking the Bot Screen
   **[proto, src]**. thinny now defaults to `"off"` because Hermes v1.0.8 can block `browser_exec`
   in unattended cron jobs. This skips approvals for all tools, including in interactive sessions.
-  Keep `bot_desktop.placement` at `terminal` by default so the browser and
-  computer_use stay with the terminal backend unless the admin selects `gateway` **[static]**.
+  In v1.0.8 `computer_use` still starts its own `cua-driver` on the gateway with approvals off,
+  taking precedence over the worker even with `bot_desktop.placement = "terminal"` **[src]**.
 - There is no built-in model allowlist for the main agent **[src]**. model-guard's `pre_llm_call`
   hook blocks any turn whose model is not in `allowed-models.txt` (fail closed when empty)
   **[proto]**. The hook gets the model but not the provider or effort, and does not see a

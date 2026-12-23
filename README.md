@@ -13,10 +13,11 @@ Status: in development. Design notes: [`NOTES.md`](NOTES.md). Website, in Czech:
   process and disk limits. A firewall lets it reach the internet but not mail servers on port 25,
   and nothing else. Its users have `sudo` in it.
 - **One central policy** from `config.toml`, mounted read-only as each container's `/etc/hermes`
-  (Hermes "managed scope"): approvals (default: off), the agent's terminal in its container by default, Hermes not borrowing
-  Claude Code's or Codex CLI's sign-ins on its own (it could log them out), and no messages to
-  users on Telegram, email or the phone whenever Hermes restarts, such as at the nightly update or
-  a reboot. It also tells the agent that it runs on a server its users reach from their own
+  (Hermes "managed scope"): by default, approvals are off and the terminal runs in the container.
+  The policy also stops Hermes from borrowing Claude Code's or Codex CLI's sign-ins on its own
+  (it could log them out) and from messaging
+  users on Telegram, email or the phone at each restart, such as a nightly update or a reboot.
+  It also tells the agent that it runs on a server its users reach from their own
   devices, so it does not offer to open things in their browser. The optional **model
   lock** (`policy.model_lock`) also pins the provider, model, reasoning effort and plugins, and
   allows only `allowed_models`; one instance can have its own lock, or none (`thinny instance lock`
@@ -256,7 +257,9 @@ edit` drops them. Avoid `sudo -E`: it also keeps your `HOME`, where Incus then l
 `policy.approvals` sets Hermes's `approvals.mode` for every instance. New installations start
 with `"off"`. **On upgrade**, if your `config.toml` omits this key, the mode changes from
 `"smart"` to `"off"` when thinny next applies the policy, including during automatic updates.
-Set `"smart"` or `"manual"` explicitly before upgrading to keep approvals enabled.
+Explicit settings stay in effect. Earlier installations normally have `approvals = "smart"`
+from the old template. Set it to `"off"` to skip approvals for unattended `browser_exec` calls
+and all other tools.
 
 Applying restarts gateways one by one where needed. `policy.language`, `port_range` and the
 `[webapp]` look apply only to instances added afterwards; `webapp.frontend` is what `instance add`
@@ -519,19 +522,24 @@ Removing the backend setting restores the group's backend or `local`. `thinny do
 whether Hermes lists the plugin as enabled, not whether it can connect. Check the worker's
 identity from an agent chat, not the Webapp's interactive terminal, which stays in the container.
 
-- The plugin must run inside Hermes (`plugins.isolation = "in_process"`, the default). Check
-  that it keeps command approvals (`skip_container_guards = False`) and what it copies to the
-  worker. Keep keys out of group and instance files.
+- The plugin must run inside Hermes (`plugins.isolation = "in_process"`, the default). If you
+  enable approvals, check that it keeps them (`skip_container_guards = False`). Check what it
+  copies to the worker. Keep keys out of group and instance files.
 - Give the instance its own SSH and network access. The agent and the instance's users get that
   access too. The worker's files, processes and network are outside thinny's limits, monitoring
   and backups. Removing the settings does not revoke credentials or stop remote jobs.
 - File tools and `execute_code` follow the terminal. The email gateway and its Himalaya account
   stay in the container. The browser's Python harness also runs there.
 
-By default, Bot Screen, Chromium and `computer_use` follow the terminal (`placement = "terminal"`).
+By default, Bot Screen and Chromium follow the terminal (`placement = "terminal"`).
 On a worker they need a streaming backend (`supports_streams` and `exec_prefix`) and desktop
-software. If the worker lacks these, Hermes refuses to start the desktop. To run it in the
-instance's container instead, add this to the instance or group file:
+software. If the worker lacks these, Hermes refuses to start the desktop.
+
+**For `computer_use` on the worker's screen**, set `policy.approvals` to `"smart"` or `"manual"`.
+With `"off"`, Hermes v1.0.8 looks for `cua-driver` in the instance's container instead of on the
+worker, even with `placement = "terminal"`.
+
+To run the desktop in the instance's container instead, add this to the instance or group file:
 
 ```toml
 [bot_desktop]
