@@ -481,7 +481,7 @@ def test_instance_settings_override_just_one_members_policy_until_cleared(server
         incus.containers[name] = {"state": "RUNNING", "devices": {}}
         host.write_policy(dataclasses.replace(s, hermes=sales), name)
     worker = {"terminal": {"backend": "worker_ssh"}, "plugins": {"enabled": ["worker-ssh"]},
-              "approvals": {"mode": "off"}}
+              "approvals": {"mode": "manual"}}
     changed = dataclasses.replace(s, overrides={"alice": worker})
     apply.apply(changed)
     apply.apply(changed)

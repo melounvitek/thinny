@@ -136,6 +136,7 @@ def test_init_writes_the_answers_into_the_commented_example(new_server, monkeypa
     assert (s.model_provider, s.model, s.language, s.language_pack, s.network_interface) == \
         ("openai-codex", "", language, f"hermes-lang-{language}", "enp1s0")
     assert (s.access_default, s.lan_address, s.tunnel_port) == ("url", "", 8080)
+    assert 'approvals = "off"' in new_server.read_text()
     assert "# with model_lock: where new chats start" in new_server.read_text()
     assert new_server.stat().st_mode & 0o777 == 0o600   # it may hold the Telegram manager bot's token
     assert "one tunnel at http://127.0.0.1:8080" in capsys.readouterr().out

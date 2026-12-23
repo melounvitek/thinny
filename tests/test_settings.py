@@ -37,6 +37,7 @@ def test_example_parses_once_filled_in():
     s = parse(text)
     assert s.model_lock is False
     defaults = parse(site())
+    assert s.approvals == defaults.approvals == "off"
     assert not s.parallel_updates and not defaults.parallel_updates
     assert not s.backup_incremental and not defaults.backup_incremental
     assert parse(site(hermes__parallel_updates=True)).parallel_updates
@@ -77,7 +78,8 @@ def test_model_lock_is_off_by_default_and_then_needs_no_model():
     ({"access__default": "vpn"}, "access.default"),
     ({"webapp__frontend": "open-webui"}, "webapp.frontend must be webapp or webui"),
     ({"network__blocked_networks": ["office"]}, "not a network"),
-    ({"policy__approvals": "off"}, "manual or smart"),
+    ({"policy__approvals": "auto"}, "off, smart or manual"),
+    ({"policy__approvals": False}, "approvals must be str"),
     ({"policy__model": "m3", "policy__model_lock": True}, "one of policy.allowed_models"),
     ({"policy__allowed_models": None, "policy__model_lock": True}, "one of policy.allowed_models"),
     ({"policy__model_lock": "yes"}, "model_lock must be bool"),

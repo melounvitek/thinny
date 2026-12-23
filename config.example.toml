@@ -18,7 +18,7 @@ model_lock = false              # true: every instance uses model_provider, reas
                                 # only, and the plugins the policy turns on (but instances with their own
                                 # lock or unlock: thinny instance lock / unlock, and WebUI instances)
 allowed_models = []             # with model_lock: the model-guard plugin blocks every other model
-approvals = "smart"             # manual | smart (never off: every command would run unasked)
+approvals = "off"               # off | smart | manual. Off skips approval for all tools, even outside cron.
 language = "en"                 # Hermes UI language (display.language) for new instances
 language_pack = ""              # catalog plugin for that language, e.g. "hermes-lang-cs"
 model_guard_message = "Model {model} is not allowed on this server. Allowed: {allowed}."  # with model_lock

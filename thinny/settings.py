@@ -34,7 +34,7 @@ class Settings:
     model_lock: bool = False
     model_provider: str = "openai-codex"
     reasoning_effort: str = "high"
-    approvals: str = "smart"
+    approvals: str = "off"
     language: str = "en"
     language_pack: str = ""
     model_guard_message: str = "Model {model} is not allowed on this server. Allowed: {allowed}."
@@ -285,8 +285,8 @@ def _validate(s: Settings, source: str) -> None:
             fail("set policy.allowed_models to real model ids")
     if s.model_lock and s.model not in s.allowed_models:   # so it is required
         fail("with policy.model_lock, set policy.model to one of policy.allowed_models")
-    if s.approvals not in ("manual", "smart"):
-        fail("policy.approvals must be manual or smart (off runs every command and computer_use unasked)")
+    if s.approvals not in ("off", "smart", "manual"):
+        fail("policy.approvals must be off, smart or manual")
     if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", s.update_time):
         fail("hermes.update_time must be HH:MM")
     if len(s.port_range) != 2 or not 1024 <= s.port_range[0] < s.port_range[1] <= 65535:
