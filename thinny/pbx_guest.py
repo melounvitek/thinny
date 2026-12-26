@@ -64,6 +64,12 @@ def configure(data):
                "-keyout", key, "-out", cert)
     config = {k: data[k] for k in ("bind", "port", "instances")}
     config.update(cert=str(cert), key=str(key), audiosocket_port=9094)
+    # Only setup sets or clears the identity. Route and token changes need no host secrets.
+    caller_id = data.get("caller_id")
+    if caller_id is None and (HOME / "pbx.json").exists():
+        caller_id = json.loads((HOME / "pbx.json").read_text()).get("caller_id")
+    if caller_id:
+        config["caller_id"] = caller_id
     # The host includes labels only for instances that share a caller.
     if any("menu_label" in route for route in config["instances"].values()):
         config["menu_voice"] = menu_voice()

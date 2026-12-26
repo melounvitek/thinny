@@ -137,6 +137,18 @@ def test_setup_needs_private_credentials_before_changing_anything(server, incus)
     assert not incus.calls
 
 
+@pytest.mark.parametrize("value", ["", "1", "0" * 18, "１２", "+0012", "00-12", "0012\nTHINNY_PBX_CALLER_ID=34"])
+def test_setup_rejects_invalid_caller_id_before_changing_anything(server, incus, capsys, value):
+    reg, deployments = server
+    with settings.SECRETS_ENV.open("a") as f:
+        f.write(f"THINNY_PBX_CALLER_ID={value}\n")
+    with pytest.raises(settings.SettingsError, match="THINNY_PBX_CALLER_ID") as error:
+        pbx.setup(S, reg)
+    assert not incus.calls and not deployments
+    if len(value) > 1:
+        assert value not in str(error.value) + repr(capsys.readouterr())
+
+
 def test_deployment_uses_the_installer_and_starts_only_after_check(tmp_path, monkeypatch):
     home = tmp_path / "pbx"
     home.mkdir()
@@ -168,7 +180,7 @@ def test_deployment_uses_the_installer_and_starts_only_after_check(tmp_path, mon
     assert 'SIP_PASSWORD="test-secret"' in (home / ".env").read_text()
     config = json.loads((home / "pbx.json").read_text())
     assert config["bind"] == "10.78.1.1" and config["instances"] == data["instances"]
-    assert "token" not in str(config) and "SIP" not in str(config)
+    assert "token" not in str(config) and "SIP" not in str(config) and "caller_id" not in config
     for path in ("tokens.env", "pbx.json", ".env"):
         assert (home / path).stat().st_mode & 0o777 == 0o600
     assert "User=pbx" in pbx_guest.UNIT.read_text() and "UMask=0077" in pbx_guest.UNIT.read_text()
@@ -248,6 +260,44 @@ def clients(server, incus):
         instances.add(S, reg, name, "local", shared_pbx=name != "offline")
     incus.calls.clear()
     return reg, deployments
+
+
+def test_only_setup_changes_the_private_line_identity(clients, incus, tmp_path, monkeypatch, capsys):
+    reg, deployments = clients
+    monkeypatch.setattr(pbx_guest, "HOME", tmp_path)
+    monkeypatch.setattr(pbx_guest, "UNIT", tmp_path / "pbx.service")
+    monkeypatch.setattr(pbx_guest.subprocess, "check_output", lambda *a, **kw: "abc")
+    monkeypatch.setattr(pbx_guest, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0))
+    monkeypatch.setattr(pbx_guest, "as_pbx", pbx_guest.run)
+    (tmp_path / "cert.pem").write_text("certificate")
+    (tmp_path / "key.pem").write_text("private")
+    policy = tmp_path / "pbx.json"
+    credentials = settings.SECRETS_ENV.read_text()
+    caller_id = "00" + "7" * 15
+    settings.SECRETS_ENV.write_text(credentials + f"THINNY_PBX_CALLER_ID = {caller_id} \n")
+    pbx.setup(S, reg)
+    settings.SECRETS_ENV.unlink()
+    pbx.connect(S, reg, "alice", ALICE)
+    assert caller_id not in str(incus.containers["alice"])
+    pbx.rotate(S, reg, "alice")
+    pbx.disconnect(S, reg, "alice")
+    for data in deployments[1:]:
+        pbx_guest.configure(data)
+        assert json.loads(policy.read_text())["caller_id"] == caller_id
+    assert caller_id not in (tmp_path / ".env").read_text() + (tmp_path / "tokens.env").read_text()
+    assert caller_id not in repr(incus.calls) + repr(capsys.readouterr()) + system.LOG_FILE.read_text()
+
+    # An environment-only setup without access to the file is not a request to clear the identity.
+    monkeypatch.setenv("THINNY_PBX_SIP_USER", "test-user")
+    monkeypatch.setenv("THINNY_PBX_SIP_PASSWORD", "test-password")
+    pbx.setup(S, reg)
+    pbx_guest.configure(deployments[-1])
+    assert json.loads(policy.read_text())["caller_id"] == caller_id
+    settings.SECRETS_ENV.write_text(credentials)
+    settings.SECRETS_ENV.chmod(0o600)
+    pbx.setup(S, reg)
+    pbx_guest.configure(deployments[-1])
+    assert "caller_id" not in json.loads(policy.read_text())
 
 
 def test_two_gateways_only_receive_their_own_token_pin_and_public_cert(clients, incus, capsys):
@@ -505,6 +555,8 @@ def test_real_3310_config_tls_and_asterisk_render_only(clients, tmp_path, monkey
     reg, deployments = clients
     pbx.connect(S, reg, "alice", ALICE, menu_label="Vítek")
     pbx.connect(S, reg, "bob-b", SHARING if menu else BOB, menu_label="Ivet")
+    if not menu:
+        monkeypatch.setenv("THINNY_PBX_CALLER_ID", "00")
     pbx.setup(S, reg)
     root = Path(os.environ["THINNY_3310_CHECKOUT"]).resolve()
     home = tmp_path / "private"
@@ -533,11 +585,24 @@ def test_real_3310_config_tls_and_asterisk_render_only(clients, tmp_path, monkey
                     home / "cert.pem"], check=True)
     tokens = dict(line.split("=", 1) for line in (home / "tokens.env").read_text().splitlines())
     as_user(*pbx_guest.SERVER, home / "pbx.json", "--check", tokens=tokens)
+    # Render a request away from any outgoing spool, using the broker's checked policy.
+    as_user(sys.executable, "-c", """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from asterisk_io import write_call_file
+from pbx_config import load_config
+config = load_config(Path('pbx.json'))
+write_call_file(Path('preview.call'), 'preview', config.homes['alice'], config.caller_id)
+""", root, tokens=tokens)
+    preview = (home / "preview.call").read_text().splitlines()
+    assert f"Channel: Local/{ALICE['PHONE_HOME_NUMBER']}@hermes-callout/n" in preview
+    assert [line for line in preview if "__CALLER_ID=" in line] == ([] if menu else ["Setvar: __CALLER_ID=00"])
     asterisk = home / "phone/asterisk"
     assert "bind=10.78.1.1:5071" in (asterisk / "pjsip.conf").read_text()
     assert "127.0.0.1:9094" in (asterisk / "extensions.conf").read_text()
     original = (home / "pbx.json").read_text()
-    deployments[-1]["sip"] = None  # route change, not setup
+    pbx.deploy(reg)  # route change, not setup
     # The same international number on two instances is valid; a second meaning for its
     # domestic alias, or two spellings in one allow-list, must not replace the live policy.
     for invalid in (["777000111"], ["420777000111", "+420777000111"]):

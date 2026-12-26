@@ -460,6 +460,10 @@ Do not register this SIP account anywhere else.
    ([Prerequisites](#prerequisites)); **do not** publish or forward any ports to the PBX.
 2. In `thinny config edit --secrets`, set `THINNY_PBX_SIP_USER` and `THINNY_PBX_SIP_PASSWORD`.
    Use the plain values, one per line. Only root should read `/etc/thinny/secrets.env` (0600).
+   To keep a standalone line's outbound `SIP_CALLER_ID`, copy its value to `THINNY_PBX_CALLER_ID`
+   here, not on a gateway. Use 2–17 ASCII digits exactly as dialled, including leading zeros.
+   This optional identity applies to the whole line, not to the destination each instance calls.
+   To clear it, remove the line from `secrets.env` and run `thinny pbx setup` again.
 3. Run these on the host:
 
 ```sh
@@ -521,7 +525,7 @@ thinny pbx disconnect alice  # revoke route and token; keep the instance and its
 ```
 
 - **Route, token and certificate changes interrupt calls on the shared line.** Use a quiet time.
-  Run `thinny pbx setup` after changing SIP credentials, after updating the 3310 pin on clients
+  Run `thinny pbx setup` after changing SIP credentials or caller ID, after updating the 3310 pin on clients
   (`thinny update --all`), and monthly: it replaces the one-year certificate in the last 30 days
   and distributes only its public part. `thinny doctor` and `thinny pbx status` flag a version
   mismatch or upcoming expiry. Unchanged settings do not restart healthy gateways.
