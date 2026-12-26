@@ -64,9 +64,10 @@ def test_an_interrupted_restore_takes_precedence_over_changes_and_doctor_fixes(s
     assert cli.main(["doctor"]) == 1 and "restore.json" in capsys.readouterr().err
 
 
-def test_pool_repair_precedes_a_self_update_that_would_run_setup(server):
+@pytest.mark.parametrize("repairs", ["@pool bob alice", "alice"])
+def test_repair_precedes_a_self_update_that_would_run_setup(server, repairs):
     _, calls = server
-    update.UNFINISHED.write_text("v2 c2 @pool bob alice\n")
+    update.UNFINISHED.write_text(f"v2 c2 {repairs}\n")
     assert cli.main(["update", "--scheduled"]) == 0
     assert "thinny" not in calls and calls[-1][0] == "update"
     assert cli.main(["update"]) == 1  # thinny only: don't run setup or silently start a rollout

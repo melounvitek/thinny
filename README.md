@@ -865,7 +865,9 @@ Every night at `hermes.update_time`, after the [backup](#backups) when it is on,
 
 1. Updates itself: it pulls the clone it was installed from (`git pull --ff-only`) and, on a new
    commit, runs its `install.sh`, which also applies `config.toml`. If that fails, the run stops
-   there. A private clone needs read access without a password, such as a deploy key.
+   there. If a Hermes install needs repair, thinny defers its own update so setup won't restart
+  the gateway before the repair. A private clone needs read access without a password, such as a
+  deploy key.
 2. Installs the latest stable Hermes release that is at least `min_release_age_hours` old (a newer
    one waits for its turn without holding it back; never one out before the release the instances
    run, while GitHub lists that one), with the
