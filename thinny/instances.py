@@ -820,16 +820,44 @@ def available_models(name: str) -> dict[str, list[str]]:
     raise CommandError(f"could not get the models {name} can use from Hermes ({printable(error)})")
 
 
+# The query behind `hermes webapp --status`: the gateway checks for a missing or stale build even
+# behind sign-in. Skip the CLI launcher, which can install dependencies after an interrupted update.
+WEBAPP_STATUS = r'''
+import sys
+from pathlib import Path
+home = Path(sys.argv[1])
+sys.path.insert(0, str(home / "hermes-agent"))
+from hermes_cli.webapp_launcher import _control
+
+reply = _control(home, "webapp-status")
+if reply.get("ok"):
+    print(reply["result"]["state"])
+'''
+
+
+def webapp_problem(name: str) -> str:
+    res = hermes_python(name, WEBAPP_STATUS, check=False, timeout=30)
+    state = res.stdout.strip() if not res.returncode else ""
+    if state == "serving":
+        return ""
+    if state == "unavailable":
+        return "Webapp unavailable (check for a missing or stale build)"
+    return "Hermes did not confirm the Webapp is serving"
+
+
 def check_gateway(s: Settings, inst: Instance, timeout: float = 180) -> None:
-    """Gateway active, Webapp answering, model-guard enabled with the model lock; raise otherwise."""
+    """Gateway active, frontend ready, model-guard enabled with the model lock; raise otherwise."""
     deadline = time.time() + timeout
     while True:
         active = gateway_active(inst.name)
         code = http_status(f"http://127.0.0.1:{inst.port}/")
-        if active and code[0] in "23":
+        answers = active and code[0] in "23"
+        problem = webapp_problem(inst.name) if answers and inst.frontend == "webapp" else ""
+        if answers and not problem:
             break
         if time.time() > deadline:
-            raise CommandError(f"{inst.name}: gateway {'active' if active else 'not active'}, Webapp HTTP {code}")
+            raise CommandError(f"{inst.name}: gateway {'active' if active else 'not active'}, Webapp HTTP {code}"
+                               + (f", {problem}" if problem else ""))
         time.sleep(1)
     if not settings_for(s, inst).model_lock:
         return

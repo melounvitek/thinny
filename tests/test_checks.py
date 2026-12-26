@@ -168,6 +168,21 @@ def test_doctor_checks_the_worker_plugin_only_for_members(monkeypatch, status):
         assert "hermes plugins enable" not in checks.built_ins(locked, alice)[0][2]
 
 
+@pytest.mark.parametrize("unfinished, hint", [
+    ([], "hermes webapp --build-only"), (["v2", "c2", "alice"], "thinny update --all"),
+])
+def test_doctor_fails_a_webapp_that_only_answers_with_the_login_redirect(monkeypatch, unfinished, hint):
+    alice = Instance("alice", 9120, "local", state="active")
+    monkeypatch.setattr(system, "gateway_active", lambda name: True)
+    monkeypatch.setattr(system, "http_status", lambda url: "302")
+    monkeypatch.setattr(instances, "webapp_settings", lambda name: {})
+    monkeypatch.setattr(instances, "webapp_problem", lambda name: "Webapp unavailable")
+    monkeypatch.setattr(checks.update, "unfinished", lambda: unfinished)
+    failure, = [result for result in checks.webapp(S, alice) if result[0] == "FAIL"]
+    assert failure[1] == "alice: Webapp unavailable (HTTP 302)"
+    assert hint in failure[2]
+
+
 @pytest.mark.parametrize("auth, commit, expected", [
     ({"password_auth_enabled": True}, "d1", [("OK", "alice: WebUI asks for a password"), ("OK", "alice: WebUI w1")]),
     ({"password_auth_enabled": False}, "d1", [("FAIL", "alice: WebUI does not ask for a password"),
@@ -525,6 +540,7 @@ def test_doctor_shows_what_a_container_said_without_control_characters(monkeypat
     monkeypatch.setattr(host, "ufw_lacks_forward", lambda: False)
     monkeypatch.setattr(system, "gateway_active", lambda name: True)
     monkeypatch.setattr(system, "http_status", lambda url: "302")
+    monkeypatch.setattr(instances, "webapp_problem", lambda name: "")
     monkeypatch.setattr(instances, "webapp_settings", lambda name: {"public_url": "https://\u202eevil.example/\x1b[1A"})
     reg = Registry({"alice": Instance("alice", 9120, "local", url="http://127.0.0.1:9120/", state="active")})
     assert checks.run(S, reg) == 1

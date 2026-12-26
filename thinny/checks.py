@@ -420,8 +420,14 @@ def webapp(s: Settings, inst: Instance):
     yield (ok(f"{inst.name}: gateway active") if system.gateway_active(inst.name)
            else fail(f"{inst.name}: gateway not active", fix))
     code = system.http_status(url)
-    yield (ok(f"{inst.name}: {frontend} answers (HTTP {code})") if code[0] in "23"
-           else fail(f"{inst.name}: {frontend} does not answer at {url} (HTTP {code})", fix))
+    if code[0] not in "23":
+        yield fail(f"{inst.name}: {frontend} does not answer at {url} (HTTP {code})", fix)
+    elif inst.frontend == "webapp" and (problem := instances.webapp_problem(inst.name)):
+        fix = ("thinny update --all" if update.unfinished() else
+               f"if missing or stale: incus exec {inst.name} -- runuser -l {inst.name} -c 'hermes webapp --build-only'")
+        yield fail(f"{inst.name}: {problem} (HTTP {code})", fix)
+    else:
+        yield ok(f"{inst.name}: {frontend} answers (HTTP {code})")
     if inst.frontend == "webui":
         if code[0] in "23":   # its users are root in their container
             status = system.run(["curl", "-s", "-m", "5", url + "api/auth/status"], check=False, timeout=15).stdout

@@ -322,8 +322,9 @@ def main(argv: list[str] | None = None) -> int:
             dashboard.renew_key()
         # Before the lock: the install.sh of a new thinny runs `thinny setup`.
         if command == "update" and not a.dry_run and (s.auto_update or not a.scheduled):
-            # setup may restart a gateway whose new checkout hasn't finished installing.
-            if update.POOL_ACTIVE.exists() or update.pool_repairs():
+            # Even a serial update can owe a restart that won't pass until the installer rebuilds
+            # the Webapp. Don't let setup retry that restart before the repair.
+            if update.POOL_ACTIVE.exists() or any(name != "@pool" for name in update.unfinished()[2:]):
                 if not (a.all or a.scheduled):
                     update.check_pool_idle()
                     raise CommandError("finish the interrupted update with thinny update --all first")
