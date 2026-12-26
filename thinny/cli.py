@@ -126,6 +126,7 @@ def main(argv: list[str] | None = None) -> int:
     add.add_argument("name")
     add.add_argument("--access", help="lan | tailscale | url=<URL> | local (default: asked)")
     add.add_argument("--frontend", choices=settings.FRONTENDS, help="(default: asked)")
+    add.add_argument("--shared-pbx", action="store_true", help="skip local SIP and Docker; connect with thinny pbx connect")
     add.add_argument("--group", help="whose Hermes settings it gets (default: none)")
     grp = inst.add_parser("group", help="groups: instances with the Hermes settings of a group's file")
     grp = grp.add_subparsers(dest="group_action", required=True, metavar="action")
@@ -348,9 +349,10 @@ def main(argv: list[str] | None = None) -> int:
                 if asking and not s.model_lock:  # else the lock decides
                     provider = ask_provider(f"Which model provider will {a.name} use?", s.model_provider)
                     s = dataclasses.replace(s, model_provider=provider)
-                phone = ask_phone(a.name) if asking else None
+                shared = a.shared_pbx or (a.name in reg.instances and reg.get(a.name).shared_pbx)
+                phone = ask_phone(a.name) if asking and not shared else None
                 instances.add(s, reg, a.name, access, url, frontend=frontend, phone=phone, group=a.group, cpu=a.cpu,
-                              memory_mb=a.memory_mb, disk_gb=a.disk_gb)
+                              memory_mb=a.memory_mb, disk_gb=a.disk_gb, shared_pbx=shared)
             elif command == "instance group":   # set
                 if a.group != "none":
                     check_group(s, a.group)

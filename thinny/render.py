@@ -31,7 +31,7 @@ PRIVATE_V4 = ("0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.25
 # System packages in every instance's container: the lists of the official image's Dockerfile (the
 # shared libraries of Hermes's pinned Chromium, build tools for Python packages) and of its Bot
 # Screen variant, which the native installer does not install. Follow upstream's Dockerfile.
-PACKAGES = (
+BASE_PACKAGES = (
     "sudo", "curl", "ca-certificates", "git", "xz-utils", "unattended-upgrades",
     "python3", "python-is-python3", "gcc", "g++", "make", "cmake", "python3-dev", "python3-venv", "libffi-dev",
     "libolm-dev", "libatomic1", "procps", "openssh-client", "tmux",
@@ -41,9 +41,10 @@ PACKAGES = (
     "tigervnc-standalone-server", "xfce4-panel", "xfwm4", "xfdesktop4", "xfce4-settings", "xfce4-terminal",
     "dbus-x11", "x11-xserver-utils", "x11-utils", "x11-xkb-utils", "xauth", "fonts-dejavu-core", "libxi6",
     "chromium",
-    # The phone plugin's Asterisk runs in Docker, and its install script needs envsubst.
-    "docker.io", "docker-cli", "gettext-base",
 )
+# A local Asterisk runs in Docker, and its install script needs envsubst.
+ASTERISK_PACKAGES = ("docker.io", "docker-cli", "gettext-base")
+PACKAGES = BASE_PACKAGES + ASTERISK_PACKAGES
 # Plugins every instance gets: (installed name, `hermes plugins install` arguments).
 PLUGINS = (
     # A Claude subscription as model provider, through the Claude Code CLI; pinned by each release's catalog.

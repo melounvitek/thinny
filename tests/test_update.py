@@ -93,8 +93,8 @@ def server(tmp_path, monkeypatch):
                         lambda name, webui=False: (srv.webui_commits if webui else srv.commits)[name])
     monkeypatch.setattr(instances, "install_hermes", srv.install_hermes)
     monkeypatch.setattr(instances, "install_webui", srv.install_webui)
-    monkeypatch.setattr(instances, "ensure_packages", lambda name, resume: srv.calls.append(f"packages {name}"))
-    monkeypatch.setattr(instances, "ensure_account", lambda name: srv.calls.append(f"account {name}"))
+    monkeypatch.setattr(instances, "ensure_packages", lambda name, resume, packages: srv.calls.append(f"packages {name}"))
+    monkeypatch.setattr(instances, "ensure_account", lambda name, docker: srv.calls.append(f"account {name}"))
     monkeypatch.setattr(instances, "_gateway_up", srv.restart)
     monkeypatch.setattr(update, "as_user", srv.as_user)
     monkeypatch.setattr(Registry, "save", lambda self, path=None: None)
@@ -328,7 +328,7 @@ def test_a_free_slot_refills_while_the_other_gateway_drains(server, fleet, monke
         assert threading.current_thread() is coordinator
         saved.append(update.pool_repairs())
 
-    def packages(name, resume):
+    def packages(name, resume, packages):
         assert name in update.pool_repairs()
         assert name == "alice" or canary.is_set()
         assert not instances.RESTART_PENDING.exists()
@@ -582,7 +582,7 @@ def test_only_fresh_nights_with_room_for_both_boosts_overlap(server, fleet, monk
         (instances.MEMORY_PENDING / "alice").write_text("unresolved")
     coordinator = threading.current_thread()
 
-    def packages(name, resume):
+    def packages(name, resume, packages):
         if reason in ("manual", "disabled", "resume"):
             assert threading.current_thread() is coordinator
         assert len(update.pool_repairs()) <= 1

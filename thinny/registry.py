@@ -40,6 +40,7 @@ class Instance:
     group: str = ""                 # the group whose Hermes settings its policy pins
     mailbox: str = ""               # the address of its mailbox, which thinny created and deletes with it,
     own_mailbox: bool = False       # unless the admin did (email.provider custom)
+    shared_pbx: bool = False        # skip local telephony packages, even before connecting or after disconnecting
     redesign: bool | None = None    # the webapp.redesign thinny last set in its Webapp; None: none yet
 
 

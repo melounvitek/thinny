@@ -419,7 +419,12 @@ def ensure_trace(name: str) -> None:
     ensure_device(name, "trace", "disk", f"source={path}", f"path={trace.IN_CONTAINER}", *READ_ONLY, "required=false")
 
 
-def ensure_packages(name: str, resume: str) -> None:
+def ensure_system(inst: Instance, resume: str) -> None:
+    ensure_packages(inst.name, resume, render.BASE_PACKAGES if inst.shared_pbx else render.PACKAGES)
+    ensure_account(inst.name, docker=not inst.shared_pbx)
+
+
+def ensure_packages(name: str, resume: str, packages: tuple[str, ...] = render.PACKAGES) -> None:
     """`resume`: the thinny command that goes on where this one stopped."""
     # Without a network apt does not fail, it retries for a very long time: find out first.
     for _ in range(3):
@@ -436,17 +441,18 @@ def ensure_packages(name: str, resume: str) -> None:
                            "let it through? See README, Prerequisites.")
     in_container(name, ["sh", "-c", 'export DEBIAN_FRONTEND=noninteractive && apt-get update -q --error-on=any && '
                         'apt-get install -y -q --no-install-recommends "$@" && apt-get clean',
-                        "sh", *render.PACKAGES], timeout=3600)
+                        "sh", *packages], timeout=3600)
 
 
-def ensure_account(name: str) -> None:
+def ensure_account(name: str, *, docker: bool) -> None:
     """The instance's account in its container: passwordless sudo, user manager kept running."""
     if in_container(name, ["id", "-u", name], check=False).returncode != 0:
         in_container(name, ["useradd", "--create-home", "--shell", "/bin/bash", "--uid", str(INSTANCE_UID),
                             "--groups", "sudo", name])
     # Docker's group means root in the container, which sudo gives them anyway. Added before their user
     # manager starts: it keeps the groups it started with.
-    in_container(name, ["usermod", "--append", "--groups", "docker", name])
+    if docker:
+        in_container(name, ["usermod", "--append", "--groups", "docker", name])
     in_container(name, ["sh", "-c", "cat > /etc/sudoers.d/thinny && chmod 440 /etc/sudoers.d/thinny"],
                  input=f"{name} ALL=(ALL) NOPASSWD:ALL\n")
     in_container(name, ["loginctl", "enable-linger", name])
@@ -896,7 +902,8 @@ def restart_all(s: Settings, instances: list[Instance], reg: Registry) -> None:
 
 def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = "", *, frontend: str | None = None,
         cpu: int | None = None, memory_mb: int | None = None, disk_gb: int | None = None,
-        phone: dict[str, str] | None = None, group: str | None = None, just_imported: bool = False) -> None:
+        phone: dict[str, str] | None = None, group: str | None = None, just_imported: bool = False,
+        shared_pbx: bool = False) -> None:
     """Add an instance, or finish one whose add stopped. `frontend`: None keeps the one it has (a new instance:
     the server's). `phone`: the settings of a phone line to connect. `group`: None keeps the one it has (a new
     instance: none). `just_imported`: it was moved here a moment ago, with the Hermes release this server runs."""
@@ -909,6 +916,9 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
     else:
         inst = reg.add(name, access, s.port_range)
         inst.frontend = s.frontend
+    inst.shared_pbx = inst.shared_pbx or shared_pbx
+    if inst.shared_pbx and phone:
+        raise CommandError("a shared PBX client cannot have a local SIP line")
     inst.access, inst.url = access, url if access == "url" else ""
     inst.frontend = frontend or inst.frontend
     inst.group = inst.group if group is None else group
@@ -921,8 +931,7 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
         ensure_container(s, inst, disk_gb)
         set_limits(name, cpu, memory_mb, disk_gb)
     with step(f"{name}: system packages"):
-        ensure_packages(name, f"thinny instance add {name}")
-        ensure_account(name)
+        ensure_system(inst, f"thinny instance add {name}")
     tag, commit = host.release() or host.first_release()
     # A resumed add repeats it: it may have stopped halfway, or an update here changed the release. A moved
     # instance gets it like an update: only new built-ins are turned on.
@@ -973,6 +982,8 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
     print(f"  Password: {password}   (shown once; reset with: thinny instance reset-password {name})" if password
           else "  Password: unchanged (reset with: thinny instance reset-password " + name + ")")
     _print_access_hint(s, inst)
+    if inst.shared_pbx:
+        print(f"Connect the shared phone line with: thinny pbx connect {name}")
     if inst.moved:
         print(f"Next: if {name} did not use {s.model_provider} before, sign it in: "
               f"thinny instance login {name}")
