@@ -309,7 +309,6 @@ def firewall(interface: str, blocked_networks: list[str], reg: Registry | None =
                     f'\t\tiifname "{PBX}" oifname "{nic}" ip saddr {PBX_IP} ip daddr {inst.address} '
                     f'tcp sport {PBX_PORT} ct state established accept',
                 ]
-        exceptions.append(f'\t\toifname "{PBX}" tcp dport {PBX_PORT} drop')
         nat.append(f'\t\toifname "{interface}" ip saddr {PBX_IP} masquerade')
     nets = [ipaddress.ip_network(n) for n in [*PRIVATE_V4, *blocked_networks]]
     v4 = ipaddress.collapse_addresses(n for n in nets if n.version == 4)  # nft refuses overlaps

@@ -38,6 +38,8 @@ def write(path, text):
 
 
 def configure(data):
+    # Membership can change between a thinny update and the next PBX setup.
+    revision = subprocess.check_output(["git", "-C", ROOT, "rev-parse", "HEAD"], text=True).strip()
     cert, key = HOME / "cert.pem", HOME / "key.pem"
     # Only setup distributes a renewed certificate to every gateway.
     if data.get("sip") and (not key.exists() or run("openssl", "x509", "-in", cert, "-checkend", "2592000",
@@ -79,7 +81,7 @@ WantedBy=multi-user.target
     # Leave the restart owed on disk across interruptions, including a failed daemon-reload.
     pending = HOME / "restart"
     for path, text in ((UNIT, unit), (HOME / "tokens.env", tokens), (HOME / "pbx.json", policy),
-                       (HOME / "version", data["pin"] + "\n" + cert.read_text())):
+                       (HOME / "version", revision + "\n" + cert.read_text())):
         if not path.exists() or path.read_text() != text:
             pending.touch()
             write(path, text)
@@ -95,13 +97,13 @@ WantedBy=multi-user.target
     if data.get("sip"):
         sip = "".join(f"{name}={json.dumps(value, ensure_ascii=False)}\n" for name, value in data["sip"].items())
         env, installed = HOME / ".env", HOME / "asterisk-version"
-        if (not installed.exists() or installed.read_text() != data["pin"] or not env.exists() or env.read_text() != sip
+        if (not installed.exists() or installed.read_text() != revision or not env.exists() or env.read_text() != sip
                 or run("docker", "exec", ASTERISK, "true", check=False).returncode):
             installed.unlink(missing_ok=True)
             write(env, sip)
             as_pbx(ROOT / "install-asterisk.sh", "--shared", "--bind-ip", config["bind"], "--name", ASTERISK,
                    "--sip-port", "5071", "--rtp-range", "16202-16402", "--audiosocket-port", "9094", docker=True)
-            write(installed, data["pin"])
+            write(installed, revision)
     return cert.read_text()
 
 

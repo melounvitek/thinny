@@ -299,6 +299,8 @@ def main(argv: list[str] | None = None) -> int:
             return checks.run(s, Registry.load())
         if command == "status":
             return checks.status(s, Registry.load())
+        if command == "pbx status":
+            return pbx.status(Registry.load())
         if command == "backup list":
             backup.list_backups(s)
             return 0
@@ -347,8 +349,6 @@ def main(argv: list[str] | None = None) -> int:
                 pbx.rotate(s, reg, a.name)
             elif command == "pbx setup":
                 pbx.setup(s, reg)
-            elif command == "pbx status":
-                return pbx.status(reg)
             elif command == "config apply":
                 apply.apply(s)
             elif command == "update":

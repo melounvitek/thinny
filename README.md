@@ -500,10 +500,12 @@ thinny pbx disconnect alice  # revoke route and token; keep the instance and its
 - **Route, token and certificate changes interrupt calls on the shared line.** Use a quiet time.
   Run `thinny pbx setup` after changing SIP credentials, after updating the 3310 pin on clients
   (`thinny update --all`), and monthly: it replaces the one-year certificate in the last 30 days
-  and distributes only its public part. Unchanged settings do not restart healthy gateways.
+  and distributes only its public part. `thinny doctor` and `thinny pbx status` flag a version
+  mismatch or upcoming expiry. Unchanged settings do not restart healthy gateways.
 - Keep the host registry (`/var/lib/thinny/instances.json`), PBX home (`/var/lib/hermes-3310-pbx`
   inside `thinny-pbx`), instance `.env` files and backups private. They contain credentials.
-  `instance disable` revokes the route. Disconnect before moving or restoring one instance;
+  `instance disable` revokes the route. If the PBX was offline, run `thinny pbx setup` before
+  using it again. Disconnect before moving or restoring one instance;
   reconnect afterwards. After `backup restore --all`, review the restored enrollments and secrets,
   retire the old PBX, then run `thinny pbx setup` to rebuild it. The PBX container itself is not
   in the backups. Rotate tokens restored from an old backup.

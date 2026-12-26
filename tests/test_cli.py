@@ -399,6 +399,12 @@ def test_a_shared_client_does_not_ask_for_sip(server, terminal, monkeypatch, inc
     assert not incus.ran("docker.io")
 
 
+def test_pbx_status_does_not_wait_for_the_mutation_lock(server, monkeypatch):
+    monkeypatch.setattr(cli.pbx, "status", lambda reg: 0)
+    with system.lock():
+        assert cli.main(["pbx", "status"]) == 0
+
+
 def test_pbx_connect_never_asks_for_sip(server, terminal, monkeypatch):
     choices = []
     monkeypatch.setattr(cli.pbx, "connect", lambda s, reg, name, phone: choices.append((name, phone)))

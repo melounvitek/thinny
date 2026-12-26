@@ -1016,18 +1016,9 @@ def ensure_phone_client(name: str) -> None:
     client = home(name) / "plugins/hermes-3310/pbx_client.py"
     if as_user(name, ["test", "-f", str(client)], check=False).returncode:
         raise CommandError(f"{name}: update the 3310 plugin first with thinny update --all")
-    hermes_python(name, '''
-import subprocess, sys, tempfile
-try:
-    import websockets
-    if not 14 <= int(websockets.__version__.split('.')[0]) < 17:
-        raise ImportError
-except ImportError:
-    # Hermes's managed venv need not have pip. Debian's python3-venv supplies it.
-    with tempfile.TemporaryDirectory() as tmp:
-        subprocess.run(['python3', '-m', 'venv', tmp], check=True)
-        subprocess.run([tmp + '/bin/pip', '--python', sys.executable, 'install', 'websockets>=14,<17'], check=True)
-''')
+    check = "import websockets; raise SystemExit(not 14 <= int(websockets.__version__.split('.')[0]) < 17)"
+    if hermes_python(name, check, check=False).returncode:
+        raise CommandError(f"{name}: shared PBX needs websockets>=14,<17 in Hermes; run thinny update --all")
 
 
 def configure_voice(s: Settings, name: str) -> None:
@@ -1297,7 +1288,10 @@ def disable(s: Settings, reg: Registry, name: str) -> None:
     if inst.state == "removed":
         raise RegistryError(f"{name} is removed")
     if inst.pbx:
-        pbx.disconnect(s, reg, name, disabling=True)
+        try:
+            pbx.disconnect(s, reg, name, disabling=True)
+        except CommandError:
+            log(f"{name}: could not finish revoking the shared line; retry thinny pbx disconnect {name}")
     if container_state(name) is not None:
         stop(name)
     inst.state = "disabled"

@@ -50,7 +50,7 @@ def test_only_enrolled_gateways_can_open_tls_and_only_the_pbx_can_reply(tmp_path
         assert (f'iifname "thinny-pbx" oifname "thinny-{port}" ip saddr 10.78.1.1 ip daddr {ip} '
                 'tcp sport 9443 ct state established accept') in allowed
     assert forward.index(allowed[-1]) < forward.index('iifname "thinny-*" oifname != "eth0" drop')
-    assert 'oifname "thinny-pbx" tcp dport 9443 drop' in forward
+    assert 'oifname "thinny-*" ct state != { established, related } drop' in forward
     assert render.firewall("eth0", [], Registry()) == render.firewall("eth0", [])
 
 
@@ -88,6 +88,8 @@ def server(tmp_path, monkeypatch, incus):
             return "public certificate\n", 0
         if cmd[-1].endswith("/phone/asterisk/pjsip.conf") and "test" in cmd:
             return "", int(cmd[-1] not in incus.containers[cmd[2]]["files"])
+        if cmd[:3] == ["incus", "exec", render.PBX] and "head" in cmd:
+            return pbx.PIN + "\n", 0
         if cmd[-3:] == ["asterisk", "-rx", "pjsip show registrations"]:
             return "sip-reg/sip:sip.odorik.cz sip-auth Registered (exp. 290s)\n", 0
         return original(cmd, input)
@@ -145,11 +147,13 @@ def test_deployment_uses_the_installer_and_starts_only_after_check(tmp_path, mon
     def run(*cmd, **kw):
         calls.append(" ".join(map(str, cmd)))
         return subprocess.CompletedProcess(cmd, 0, "", "")
+    revision = "abc"
+    monkeypatch.setattr(pbx_guest.subprocess, "check_output", lambda *a, **kw: revision + "\n")
     monkeypatch.setattr(pbx_guest, "run", run)
     monkeypatch.setattr(pbx_guest, "as_pbx", run)
     data = {"sip": {"SIP_USER": "123456", "SIP_PASSWORD": "test-secret"}, "bind": "10.78.1.1",
             "port": 9443, "instances": {"alice": {"allowed_callers": ["420777000111"]}},
-            "tokens": {"PBX_TOKEN_alice": "a" * 64}, "pin": "abc"}
+            "tokens": {"PBX_TOKEN_alice": "a" * 64}}
     (home / "cert.pem").write_text("certificate")
     (home / "key.pem").write_text("private")
     pbx_guest.configure(data)
@@ -176,6 +180,10 @@ def test_deployment_uses_the_installer_and_starts_only_after_check(tmp_path, mon
     calls.clear()
     pbx_guest.configure(data)
     assert not any("openssl" in c for c in calls)
+    # A membership change before setup must not mark the new version as running.
+    revision = "def"
+    pbx_guest.configure(data)
+    assert "systemctl restart hermes-3310-pbx" in calls
     data.update(instances={}, tokens={})
     pbx_guest.configure(data)
     assert "systemctl disable --now hermes-3310-pbx" in calls and not (home / "tokens.env").read_text()
@@ -240,9 +248,8 @@ def test_reapply_repairs_drift_without_rotating_or_restarting_healthy_gateways(c
     assert deployments[-1]["tokens"] == deployments[-2]["tokens"]
 
 
-@pytest.mark.parametrize("caller,home", [("00420777000111", ""), ("777000111", ""), ("+420777000111", ""),
-                                        ("+123;+456", ""), ("", ""), ("420777000555", "00420777000222")])
-def test_bad_or_ambiguous_routes_never_reach_a_gateway_or_the_pbx(clients, caller, home):
+@pytest.mark.parametrize("caller,home", [("+123;+456", ""), ("", ""), ("420777000555", "00420777000222")])
+def test_malformed_routes_never_reach_a_gateway_or_the_pbx(clients, caller, home):
     reg, deployments = clients
     pbx.connect(S, reg, "alice", ALICE)
     with pytest.raises(CommandError):
@@ -290,6 +297,67 @@ def test_rotation_disconnect_and_disable_revoke_even_with_mixed_clients(clients,
     assert not deployments[-1]["tokens"] and not deployments[-1]["instances"]
     assert "tcp dport 9443 accept" not in host.FIREWALL_FILE.read_text()
     assert not reg.get("bob-b").pbx
+
+
+def test_one_broken_client_cannot_block_certificate_renewal_for_another(clients, incus):
+    reg, _ = clients
+    pbx.connect(S, reg, "alice", ALICE)
+    pbx.connect(S, reg, "bob-b", BOB)
+    instances.set_env("alice", {"SIP_USER": "x"})
+    ca = instances.env_values("bob-b")["PHONE_PBX_CA_FILE"]
+    incus.containers["bob-b"]["files"][ca] = "old"
+    with pytest.raises(CommandError, match="alice"):
+        pbx.setup(S, reg)
+    assert incus.containers["bob-b"]["files"][ca] == "public certificate\n"
+
+
+@pytest.mark.parametrize("problem", ["stopped", "missing", "failed"])
+def test_revocation_and_disabling_do_not_require_a_healthy_pbx(clients, incus, monkeypatch, problem):
+    reg, deployments = clients
+    pbx.connect(S, reg, "alice", ALICE)
+    if problem == "stopped":
+        incus.containers[render.PBX]["state"] = "STOPPED"
+    elif problem == "missing":
+        del incus.containers[render.PBX]
+    else:
+        monkeypatch.setattr(pbx, "in_container", lambda *a, **kw: subprocess.CompletedProcess([], 1, "", ""))
+    instances.disable(S, reg, "alice")
+    assert not reg.get("alice").pbx and reg.get("alice").state == "disabled"
+    assert incus.containers["alice"]["state"] == "STOPPED"
+    assert "thinny-9120" not in host.FIREWALL_FILE.read_text()
+    assert len(deployments) == 2
+
+
+def test_a_failed_revoke_blocks_the_nic_and_retries_the_server_policy(clients, incus, monkeypatch):
+    reg, deployments = clients
+    pbx.connect(S, reg, "alice", ALICE)
+    with monkeypatch.context() as patch:
+        patch.setattr(pbx, "in_container", lambda *a, **kw: subprocess.CompletedProcess([], 1, "", ""))
+        with pytest.raises(CommandError):
+            pbx.disconnect(S, reg, "alice")
+        assert not reg.get("alice").pbx and "thinny-9120" not in host.FIREWALL_FILE.read_text()
+    pbx.disconnect(S, reg, "alice")
+    assert not deployments[-1]["tokens"] and "PHONE_PBX_TOKEN" not in instances.env_values("alice")
+
+
+@pytest.mark.parametrize("problem", ["version", "certificate"])
+def test_status_and_doctor_warn_before_an_outdated_runtime_or_expiring_certificate_breaks_calls(
+        server, incus, monkeypatch, capsys, problem):
+    reg, _ = server
+    pbx.setup(S, reg)
+    original = incus.answer
+
+    def answer(cmd, input=None):
+        if "head" in cmd and problem == "version":
+            return "older\n", 0
+        if "-checkend" in cmd and problem == "certificate":
+            return "", 1
+        return original(cmd, input)
+    monkeypatch.setattr(incus, "answer", answer)
+    capsys.readouterr()
+    assert pbx.status(reg) == 1
+    assert problem in capsys.readouterr().out
+    assert any(problem in message and fix == "thinny pbx setup" for _, message, fix in checks.shared_pbx(S, reg))
 
 
 def test_a_failed_voice_setup_can_be_retried_without_reissuing_a_secret(clients, monkeypatch, incus):
@@ -357,3 +425,10 @@ def test_real_3310_config_tls_and_asterisk_render_only(clients, tmp_path, monkey
     asterisk = home / "phone/asterisk"
     assert "bind=10.78.1.1:5071" in (asterisk / "pjsip.conf").read_text()
     assert "127.0.0.1:9094" in (asterisk / "extensions.conf").read_text()
+    original = (home / "pbx.json").read_text()
+    deployments[-1]["sip"] = None  # route change, not setup
+    for duplicate in ("00420777000111", "777000111", "+420777000111"):
+        deployments[-1]["instances"]["bob-b"]["allowed_callers"] = [duplicate]
+        with pytest.raises(subprocess.CalledProcessError):
+            pbx_guest.configure(deployments[-1])
+        assert (home / "pbx.json").read_text() == original
