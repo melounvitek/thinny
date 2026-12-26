@@ -11,7 +11,7 @@ Status: in development. Design notes: [`NOTES.md`](NOTES.md). Website, in Czech:
 
 - **Isolated instances:** one container each (Debian 13 with systemd), with CPU, memory,
   process and disk limits. A firewall lets it reach the internet but not mail servers on port 25,
-  and nothing else. Its users have `sudo` in it.
+  plus the private [shared PBX](#shared-pbx) TLS port only for instances enrolled in it. Its users have `sudo` in it.
 - **One central policy** from `config.toml`, mounted read-only as each container's `/etc/hermes`
   (Hermes "managed scope"): by default, approvals are off and the terminal runs in the container.
   The policy also stops Hermes from borrowing Claude Code's or Codex CLI's sign-ins on its own
@@ -30,7 +30,7 @@ Status: in development. Design notes: [`NOTES.md`](NOTES.md). Website, in Czech:
   instance to another thinny server (experimental; see [Instances](#instances)).
 - **Built into every instance:** [Claude Code](https://code.claude.com/) with the Claude
   subscription plugin, and the [hermes-3310](https://github.com/melounvitek/hermes-3310) phone
-  plugin with Docker.
+  plugin. Docker for local phone lines is omitted with `instance add --shared-pbx`.
 - **Telegram with one link:** each instance's user creates a bot of their own that only they can
   write to (optional, see [Telegram](#telegram)).
 - **A mailbox per instance**, at any provider, or created for you at Purelymail, that the people you
@@ -59,7 +59,8 @@ under `[policy]` (see [Settings](#settings)).
 
 **Protected:** instances from each other. Each container has its own uid range, filesystem,
 network namespace and processes. It cannot reach other containers, the host's services,
-private networks or the tailnet, and cannot change the shared policy. It cannot send mail straight
+private networks or the tailnet, except the optional shared line's TLS endpoint for enrolled instances.
+It cannot change the shared policy. It cannot send mail straight
 to mail servers on port 25 either, so spam sent that way cannot get the server's address blocked.
 
 **Not protected:**
@@ -363,7 +364,7 @@ thinny instance restart --group sales   # instead of names: resize, login, model
   (Odorik's server by default), the PIN, the numbers that may call, the number Hermes calls back
   and an OpenAI API key for speech recognition, then starts Asterisk in the container. With
   `policy.language = "cs"` the phone speaks Czech. Every new instance gets a faster Piper voice
-  (`tts.piper.length_scale` 0.65).
+  (`tts.piper.length_scale` 0.65). For several instances on **one** line, see [Shared PBX](#shared-pbx).
 - With approvals enabled, callers can answer a command approval on the keypad: `1` allows it
   once, `2` refuses it. A group turns that off with `approvals = "deny"` under
   `[plugins.entries.hermes-3310.settings]`.
@@ -448,6 +449,67 @@ thinny instance restart --group sales   # instead of names: resize, login, model
   host key (`sudo ssh admin@new-server true`). sudo hides your SSH agent: thinny uses root's key
   unless you run `sudo --preserve-env=SSH_AUTH_SOCK thinny instance move ...`.
 - A moved instance arrives in no [group](#groups). Its [instance settings](#instance-settings) stay on the old server.
+
+## Shared PBX
+
+Optional. Keep using `instance add` as before for a standalone line or no phone. To share **one**
+Odorik registration, give each caller number to exactly one instance. Standalone lines on other
+accounts can run alongside it. Do not register this SIP account anywhere else.
+
+1. Reserve `10.78.1.1` and the Incus name `thinny-pbx`. Allow the usual `thinny-*` forwarding
+   ([Prerequisites](#prerequisites)); **do not** publish or forward any ports to the PBX.
+2. In `thinny config edit --secrets`, set `THINNY_PBX_SIP_USER` and `THINNY_PBX_SIP_PASSWORD`.
+   Use the plain values, one per line. Only root should read `/etc/thinny/secrets.env` (0600).
+3. Run these on the host:
+
+```sh
+thinny pbx setup                       # installs or reconciles the private PBX
+thinny pbx status                      # SIP registration, service and enrolled names
+thinny instance add alice --shared-pbx # new client: no Docker, local Asterisk or SIP prompts
+thinny pbx connect alice               # asks for PIN, callers, outbound number and speech key
+thinny pbx connect bob                 # or enroll an existing instance without a local line
+```
+
+`setup` provisions an unprivileged Debian 13 container (2 CPUs, 2 GiB RAM, 8 GiB disk) with its
+own routed NIC, not an instance or a Webapp. The pinned **hermes-3310** installer runs Asterisk in
+Docker **inside that container**. It registers outbound to `sip.odorik.cz`. Registration can take
+a minute. The 3310 service is idle until the first client enrolls. `status` reports the server,
+not whether a gateway has connected: check its log for `phone: connected to shared PBX`.
+`instance list` marks enrolled instances `shared`. Enrolling an existing instance never removes
+software already there; thinny refuses a local SIP configuration rather than migrating it.
+
+Use international caller numbers without spaces, comma-separated. `+`, `00` and a bare country
+code are equivalent. Odorik can present Czech numbers without `420`; ambiguous routes are refused.
+The outbound number must be one of the callers, digits as dialled (default `00` and the first
+number). Enter `-` for inbound only. 3310 enforces the destination and six outbound attempts per
+instance per hour. A broker restart resets the counter; set a provider spending limit too. Unknown
+or offline callers are hung up, but the provider may bill them.
+
+Only enrolled NICs can connect to `wss://10.78.1.1:9443/phone`. They verify the PBX's own certificate
+and get separate random tokens, not SIP credentials, AudioSocket access or shared files. The PIN,
+speech key, approvals, schedules and missed messages stay with each gateway. Trust the PBX with
+call audio and keypad tones; the telephone network is not encrypted. A lost connection ends the
+call; the gateway reconnects without falling back to a local line.
+
+```sh
+thinny pbx connect alice     # change numbers or PIN; does not rotate the token
+thinny pbx rotate alice      # revoke just this token and install a new one
+thinny pbx disconnect alice  # revoke route and token; keep the instance and its speech key
+```
+
+- **Route, token and certificate changes interrupt calls on the shared line.** Use a quiet time.
+  Run `thinny pbx setup` after changing SIP credentials, after updating the 3310 pin on clients
+  (`thinny update --all`), and monthly: it replaces the one-year certificate in the last 30 days
+  and distributes only its public part. Unchanged settings do not restart healthy gateways.
+- Keep the host registry (`/var/lib/thinny/instances.json`), PBX home (`/var/lib/hermes-3310-pbx`
+  inside `thinny-pbx`), instance `.env` files and backups private. They contain credentials.
+  `instance disable` revokes the route. Disconnect before moving or restoring one instance;
+  reconnect afterwards. After `backup restore --all`, review the restored enrollments and secrets,
+  retire the old PBX, then run `thinny pbx setup` to rebuild it. The PBX container itself is not
+  in the backups. Rotate tokens restored from an old backup.
+- For the protocol and operational limits, see [3310 shared mode](https://github.com/melounvitek/hermes-3310/blob/main/SHARED_PBX.md).
+  To check the deployment contract offline with `openssl`, `envsubst` and `websockets>=14,<17`, run
+  `THINNY_3310_CHECKOUT=/path/to/trusted/checkout python3 -m pytest tests/test_pbx.py`.
 
 ## Groups
 
@@ -1210,7 +1272,7 @@ thinny uninstall
 ```
 
 It lists the instances and asks you to type the server's hostname. Then it deletes the Purelymail
-mailboxes thinny created, with their mail (naming any it could not), every instance's container with
+mailboxes thinny created, with their mail (naming any it could not), the optional shared PBX, every instance's container with
 all its data, and everything thinny set up: the nightly timer, the access trace, `tailscale serve`
 of the instances' ports, thinny's Caddyfile (Caddy is disabled), the dashboard's settings, the Incus
 profile and the instances' storage pools, the firewall table and its check, `/etc/thinny`,
