@@ -50,7 +50,7 @@ PLUGINS = (
     # A Claude subscription as model provider, through the Claude Code CLI; pinned by each release's catalog.
     ("claude-subscription-directsdk-experimental", ("claude-subscription-directsdk",)),
     # Calls over a phone line. Not in the catalog, so pinned here.
-    ("hermes-3310", ("https://github.com/melounvitek/hermes-3310", "--ref", "1e5cb0ce8ef18a7270ee97665193ccb111497716")),
+    ("hermes-3310", ("https://github.com/melounvitek/hermes-3310", "--ref", "09190afb55ea0943ee5001cf5b9ded020cea5d78")),
 )
 # Changes with PACKAGES and PLUGINS; the next update gives them to every instance that has an older set.
 BUILT_INS = hashlib.sha256(repr((PACKAGES, PLUGINS)).encode()).hexdigest()[:12]

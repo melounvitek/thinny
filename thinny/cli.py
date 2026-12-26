@@ -119,6 +119,8 @@ def main(argv: list[str] | None = None) -> int:
                               ("disconnect", "revoke an instance's shared line"),
                               ("rotate", "replace an instance's shared PBX token")):
         line.add_parser(action, help=help_text).add_argument("name")
+    line.choices["connect"].add_argument("--menu-label", help="public name spoken before the PIN for shared callers "
+                                        "(default: keep the current label)")
     line.add_parser("setup", help="provision or reconcile the shared PBX in its own Incus container")
     line.add_parser("status", help="shared PBX service, SIP registration and enrolled instances")
     inst = sub.add_parser("instance", help="instances, one container each")
@@ -342,7 +344,7 @@ def main(argv: list[str] | None = None) -> int:
             elif command == "pbx connect":
                 if not sys.stdin.isatty():
                     raise CommandError("need a terminal for the PIN and speech key")
-                pbx.connect(s, reg, a.name, ask_voice(shared=True))
+                pbx.connect(s, reg, a.name, ask_voice(shared=True), menu_label=a.menu_label)
             elif command == "pbx disconnect":
                 pbx.disconnect(s, reg, a.name)
             elif command == "pbx rotate":

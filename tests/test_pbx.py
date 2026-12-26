@@ -189,10 +189,55 @@ def test_deployment_uses_the_installer_and_starts_only_after_check(tmp_path, mon
     assert "systemctl disable --now hermes-3310-pbx" in calls and not (home / "tokens.env").read_text()
 
 
+def test_guest_provisions_local_speech_before_check_only_for_a_menu(tmp_path, monkeypatch):
+    monkeypatch.setattr(pbx_guest, "HOME", tmp_path)
+    monkeypatch.setattr(pbx_guest, "UNIT", tmp_path / "pbx.service")
+    monkeypatch.setattr(pbx_guest.subprocess, "check_output", lambda *a, **kw: "abc")
+    (tmp_path / "cert.pem").write_text("certificate")
+    voice = tmp_path / "voices/cs_CZ-jirka-medium.onnx"
+    calls = []
+
+    def run(*cmd, **kw):
+        calls.append(" ".join(map(str, cmd)))
+        if "piper.download_voices" in cmd:
+            assert not kw.get("tokens") and not kw.get("docker")
+            folder = Path(cmd[cmd.index("--download-dir") + 1])
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / voice.name).write_bytes(next(downloads))
+            (folder / (voice.name + ".json")).write_text("{}")
+        if "-c" in cmd and Path(cmd[-1]).read_bytes() == b"truncated":
+            raise subprocess.CalledProcessError(1, cmd)
+        if "--check" in cmd and "menu_voice" in json.loads(Path(cmd[-2]).read_text()):
+            assert voice.exists() and voice.with_suffix(".onnx.json").exists()
+
+    monkeypatch.setattr(pbx_guest, "run", run)
+    monkeypatch.setattr(pbx_guest, "as_pbx", run)
+    data = {"bind": render.PBX_IP, "port": 9443, "instances": {"alice": {"allowed_callers": ["420777000111"]}},
+            "tokens": {"PBX_TOKEN_alice": "a" * 64}}
+    pbx_guest.configure(data)
+    assert not any("piper" in cmd for cmd in calls)
+    calls.clear()
+    data["instances"]["alice"]["menu_label"] = "Vítek"
+    data["instances"]["bob"] = {"allowed_callers": ["420777000111"], "menu_label": "Ivet"}
+    data["tokens"]["PBX_TOKEN_bob"] = "b" * 64
+    downloads = iter((b"truncated", b"model"))
+    with pytest.raises(subprocess.CalledProcessError):
+        pbx_guest.configure(data)
+    assert not voice.exists() and "menu_voice" not in json.loads((tmp_path / "pbx.json").read_text())
+    pbx_guest.configure(data)
+    assert json.loads((tmp_path / "pbx.json").read_text())["menu_voice"] == str(voice)
+    assert any("pip install" in cmd and "piper-tts>=1.3,<2" in cmd and "numpy" in cmd for cmd in calls)
+    assert "systemctl restart hermes-3310-pbx" in calls
+    calls.clear()
+    pbx_guest.configure(data)
+    assert not any("download_voices" in cmd or "restart" in cmd for cmd in calls)
+
+
 ALICE = {"PHONE_PIN": "432100", "PHONE_ALLOWED_CALLERS": "+420777000111,00420777000222",
          "PHONE_HOME_NUMBER": "00420777000111", "VOICE_TOOLS_OPENAI_KEY": "voice-test-key"}
 BOB = {"PHONE_PIN": "123400", "PHONE_ALLOWED_CALLERS": "420777000333", "PHONE_HOME_NUMBER": "",
        "VOICE_TOOLS_OPENAI_KEY": "voice-bob"}
+SHARING = BOB | {"PHONE_ALLOWED_CALLERS": "00420777000111,420777000333", "PHONE_HOME_NUMBER": "420777000111"}
 
 
 @pytest.fixture
@@ -233,6 +278,64 @@ def test_two_gateways_only_receive_their_own_token_pin_and_public_cert(clients, 
     assert not any(secret in report for secret in [*server["tokens"].values(), "voice-test-key", "432100"])
 
 
+def test_sharing_a_caller_keeps_outbound_numbers_and_credentials_independent(clients):
+    reg, deployments = clients
+    pbx.connect(S, reg, "bob-b", SHARING, menu_label="Vítek")
+    bob = instances.env_values("bob-b")
+    pbx.connect(S, reg, "alice", ALICE, menu_label="Ivet")
+    pbx.connect(S, reg, "bob-b", SHARING)  # changing other settings keeps the public label
+    pbx.setup(S, reg)
+    server = deployments[-1]
+    assert {name: route["menu_label"] for name, route in server["instances"].items()} == {
+        "alice": "Ivet", "bob-b": "Vítek"}
+    assert not any(label in str(instances.env_values(name)) for name in ("alice", "bob-b")
+                   for label in ("Ivet", "Vítek"))
+    for name, local in (("alice", ALICE), ("bob-b", SHARING)):
+        route = server["instances"][name]
+        env = instances.env_values(name)
+        assert route["allowed_callers"][0] == "420777000111"
+        assert route["home_number"] == env["PHONE_HOME_NUMBER"] == local["PHONE_HOME_NUMBER"]
+        assert env["PHONE_PIN"] == local["PHONE_PIN"]
+    assert len(set(server["tokens"].values())) == 2
+    pbx.disconnect(S, reg, "alice")
+    assert deployments[-1]["instances"] == {"bob-b": {"allowed_callers": ["420777000111", "420777000333"],
+                                                      "home_number": "420777000111"}}
+    assert instances.env_values("bob-b") == bob
+
+
+@pytest.mark.parametrize("label", [None, "", " Vítek", "Víte-k1", "Víte  k", "Vít\nek", "a" * 41, "VÍTEK A"])
+def test_only_distinct_public_names_can_be_spoken_before_the_pin(clients, label):
+    reg, deployments = clients
+    pbx.connect(S, reg, "alice", ALICE, menu_label="Vítek-A")
+    pbx.connect(S, reg, "bob-b", BOB)  # disjoint routes need no labels
+    original = reg.get("bob-b").pbx.copy()
+    with pytest.raises(CommandError, match="menu.label"):
+        pbx.connect(S, reg, "bob-b", SHARING, menu_label=label)
+    assert reg.get("bob-b").pbx == original and len(deployments) == 3
+    assert instances.env_values("bob-b")["PHONE_ALLOWED_CALLERS"] == BOB["PHONE_ALLOWED_CALLERS"]
+
+
+def test_a_menu_needs_an_explicit_label_on_the_previous_gateway_too(clients):
+    reg, _ = clients
+    pbx.connect(S, reg, "alice", ALICE)
+    with pytest.raises(CommandError, match="alice.*--menu-label"):
+        pbx.connect(S, reg, "bob-b", SHARING, menu_label="Bob")
+    assert not reg.get("bob-b").pbx
+
+
+def test_the_limit_is_nine_choices_per_number_not_per_pbx(server):
+    reg, deployments = server
+    for letter in "abcdefghij":
+        inst = reg.add(f"client-{letter}", "local", S.port_range)
+        inst.state = "active"
+        inst.pbx = {"allowed_callers": ["420777000111"], "menu_label": f"Test {letter}", "token": letter * 64}
+    with pytest.raises(CommandError, match="nine"):
+        pbx.deploy(reg)
+    inst.pbx["allowed_callers"] = ["420777000222"]
+    pbx.deploy(reg)
+    assert len(deployments[-1]["instances"]) == 10
+
+
 def test_reapply_repairs_drift_without_rotating_or_restarting_healthy_gateways(clients, incus):
     reg, deployments = clients
     pbx.connect(S, reg, "alice", ALICE)
@@ -248,7 +351,8 @@ def test_reapply_repairs_drift_without_rotating_or_restarting_healthy_gateways(c
     assert deployments[-1]["tokens"] == deployments[-2]["tokens"]
 
 
-@pytest.mark.parametrize("caller,home", [("+123;+456", ""), ("", ""), ("420777000555", "00420777000222")])
+@pytest.mark.parametrize("caller,home", [("+123;+456", ""), ("", ""), ("420777000555", "00420777000222"),
+                                        ("+420777000111,00420777000111", "")])
 def test_malformed_routes_never_reach_a_gateway_or_the_pbx(clients, caller, home):
     reg, deployments = clients
     pbx.connect(S, reg, "alice", ALICE)
@@ -385,7 +489,7 @@ def test_a_previous_local_asterisk_is_not_silently_adopted(clients, incus):
 def test_server_failure_never_enrolls_or_discloses_a_token(clients, incus, monkeypatch):
     reg, _ = clients
     monkeypatch.setattr(pbx, "in_container", lambda *a, **k: subprocess.CompletedProcess([], 1, k.get("input"), ""))
-    with pytest.raises(CommandError) as failure:
+    with pytest.raises(CommandError, match="menu voice") as failure:
         pbx.connect(S, reg, "alice", ALICE)
     assert not reg.get("alice").pbx and "PBX_TOKEN" not in str(failure.value)
     assert "PHONE_PBX_TOKEN" not in instances.env_values("alice")
@@ -393,11 +497,14 @@ def test_server_failure_never_enrolls_or_discloses_a_token(clients, incus, monke
 
 
 @pytest.mark.skipif(not os.getenv("THINNY_3310_CHECKOUT"), reason="needs a local shared-PBX 3310 checkout")
-def test_real_3310_config_tls_and_asterisk_render_only(clients, tmp_path, monkeypatch):
+@pytest.mark.parametrize("menu", [False, True])
+def test_real_3310_config_tls_and_asterisk_render_only(clients, tmp_path, monkeypatch, menu):
     """Use a trusted checkout, openssl, envsubst and websockets. No Incus, daemon, provider or phone."""
+    if menu and not os.getenv("THINNY_PBX_VOICES"):
+        pytest.skip("needs local Czech Piper model and dependencies")
     reg, deployments = clients
-    pbx.connect(S, reg, "alice", ALICE)
-    pbx.connect(S, reg, "bob-b", BOB)
+    pbx.connect(S, reg, "alice", ALICE, menu_label="Vítek")
+    pbx.connect(S, reg, "bob-b", SHARING if menu else BOB, menu_label="Ivet")
     pbx.setup(S, reg)
     root = Path(os.environ["THINNY_3310_CHECKOUT"]).resolve()
     home = tmp_path / "private"
@@ -409,7 +516,11 @@ def test_real_3310_config_tls_and_asterisk_render_only(clients, tmp_path, monkey
     env = {"PATH": os.environ["PATH"], "HOME": str(home), "HERMES_HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1",
            "PYTHONPATH": os.getenv("PYTHONPATH", "")}
 
+    if menu:
+        (home / "voices").symlink_to(Path(os.environ["THINNY_PBX_VOICES"]).resolve())
+
     def as_user(*cmd, tokens=None, docker=False):
+        assert "piper.download_voices" not in cmd  # offline only
         if docker:
             assert cmd[0] == root / "install-asterisk.sh"
             cmd = (*cmd, "--render-only")
@@ -427,8 +538,12 @@ def test_real_3310_config_tls_and_asterisk_render_only(clients, tmp_path, monkey
     assert "127.0.0.1:9094" in (asterisk / "extensions.conf").read_text()
     original = (home / "pbx.json").read_text()
     deployments[-1]["sip"] = None  # route change, not setup
-    for duplicate in ("00420777000111", "777000111", "+420777000111"):
-        deployments[-1]["instances"]["bob-b"]["allowed_callers"] = [duplicate]
+    # The same international number on two instances is valid; a second meaning for its
+    # domestic alias, or two spellings in one allow-list, must not replace the live policy.
+    for invalid in (["777000111"], ["420777000111", "+420777000111"]):
+        route = deployments[-1]["instances"]["bob-b"]
+        route.pop("home_number", None)
+        route["allowed_callers"] = invalid
         with pytest.raises(subprocess.CalledProcessError):
             pbx_guest.configure(deployments[-1])
         assert (home / "pbx.json").read_text() == original
