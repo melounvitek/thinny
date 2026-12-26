@@ -267,6 +267,8 @@ class Incus:
             res = subprocess.run([sys.executable, "-I", "-c", cmd[4], c.get("hermes_home", "/nonexistent")],
                                  capture_output=True, text=True)
             return res.stdout, res.returncode
+        elif cmd[:2] == ["sh", "-c"] and instances.WEBAPP_STATUS in cmd:
+            return c.get("webapp_status", "serving\n"), 0
         elif cmd[:2] == ["sh", "-c"] and instances.WRITE_UI in cmd:   # its ui-preferences.json, merged per key
             values, seed = json.loads(input)
             ui = c.setdefault("ui", {})
@@ -906,6 +908,43 @@ def test_usage_shows_each_instances_turns_and_tokens_of_the_last_7_days(incus, c
     ]
     assert instances.activity("alice") == {"5h": (2, 2_700_000), "week": (3, 3_700_000)}
     hermes.close()
+
+
+def test_a_sign_in_redirect_does_not_make_an_unavailable_webapp_ready(incus):
+    alice = registry().get("alice")
+    incus.containers["alice"] = {"state": "RUNNING", "webapp_status": "unavailable\n"}
+    with pytest.raises(CommandError, match="HTTP 302.*Webapp.*unavailable"):
+        instances.check_gateway(S, alice, timeout=0)
+
+    incus.calls.clear()
+    alice.frontend = "webui"   # the gateway does not serve this frontend
+    instances.check_gateway(S, alice, timeout=0)
+    assert not incus.ran("webapp-status")
+
+
+def test_the_probe_only_asks_for_status_and_does_not_repeat_private_output(tmp_path, monkeypatch):
+    cli = tmp_path / "hermes-agent/hermes_cli"
+    cli.mkdir(parents=True)
+    (cli / "webapp_launcher.py").write_text('''
+def _control(home, verb):
+    assert verb == "webapp-status"
+    return {"ok": True, "result": {"state": (home / "state").read_text(), "reason": "private"}}
+''')
+    monkeypatch.setattr(instances, "hermes_python_cmd", lambda name, script: [sys.executable, "-I", "-c", script,
+                                                                              str(tmp_path)])
+    assert "did not confirm" in instances.webapp_problem("alice")   # the query failed
+    (tmp_path / "state").write_text("private")
+    assert "private" not in instances.webapp_problem("alice")
+    (tmp_path / "state").write_text("serving")
+    assert not instances.webapp_problem("alice")
+
+
+def test_a_webapp_can_still_be_starting_when_it_first_answers(incus, monkeypatch):
+    alice = registry().get("alice")
+    container = incus.containers["alice"] = {"state": "RUNNING", "webapp_status": "starting\n"}
+    monkeypatch.setattr(time, "sleep", lambda seconds: container.update(webapp_status="serving\n"))
+    instances.check_gateway(S, alice, timeout=2)
+    assert container["webapp_status"] == "serving\n"
 
 
 def test_with_the_model_lock_the_policy_sets_the_model_and_the_guard_must_be_on(incus):
