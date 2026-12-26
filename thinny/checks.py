@@ -277,7 +277,7 @@ def timer(unit: str) -> tuple[str, dt.datetime | None]:
 
 def firewall(s: Settings, reg: Registry):
     listed = system.run(["nft", "list", "table", "inet", "thinny"], check=False).stdout
-    rendered = render.firewall(s.network_interface, list(s.blocked_networks))
+    rendered = render.firewall(s.network_interface, list(s.blocked_networks), reg)
     yield (ok("firewall table inet thinny loaded as config.toml says")
            if table_parts(listed) == table_parts(rendered)
            else fail("firewall table inet thinny is missing or not as config.toml says: containers may reach "

@@ -45,7 +45,7 @@ def test_the_profile_follows_the_settings(commands):
 
 def test_the_firewall_is_checked_then_loaded(commands):
     calls, _ = commands
-    host.firewall(S)
+    host.firewall(S, Registry())
     path = host.FIREWALL_FILE
     assert 'oifname "ens3" ip saddr 10.78.0.0/24 masquerade' in path.read_text()
     assert [c for c, _ in calls] == [f"nft -c -f {path}", f"nft -f {path}"]

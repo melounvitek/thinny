@@ -10,7 +10,7 @@ import ipaddress
 import json
 import os
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 REGISTRY = Path("/var/lib/thinny/instances.json")
@@ -40,6 +40,7 @@ class Instance:
     group: str = ""                 # the group whose Hermes settings its policy pins
     mailbox: str = ""               # the address of its mailbox, which thinny created and deletes with it,
     own_mailbox: bool = False       # unless the admin did (email.provider custom)
+    pbx: dict = field(default_factory=dict, repr=False)   # shared line's route and token; never the PIN
     shared_pbx: bool = False        # skip local telephony packages, even before connecting or after disconnecting
     redesign: bool | None = None    # the webapp.redesign thinny last set in its Webapp; None: none yet
 
@@ -52,8 +53,9 @@ def validate_name(name: str) -> None:
 
 
 class Registry:
-    def __init__(self, instances: dict[str, Instance] | None = None):
+    def __init__(self, instances: dict[str, Instance] | None = None, pbx_id: str = ""):
         self.instances = instances or {}
+        self.pbx_id = pbx_id   # matches user.thinny.pbx on the dedicated Incus container
 
     @classmethod
     def load(cls, path: Path = REGISTRY) -> Registry:
@@ -61,7 +63,8 @@ class Registry:
             data = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return cls()
-        return cls({name: Instance(name=name, **fields) for name, fields in data["instances"].items()})
+        return cls({name: Instance(name=name, **fields) for name, fields in data["instances"].items()},
+                   data.get("pbx_id", ""))
 
     def save(self, path: Path = REGISTRY) -> None:
         # Any account may read the update status next to it (extras/nightly-watch), not list the directory.
@@ -69,6 +72,8 @@ class Registry:
         path.parent.chmod(0o711)
         data = {"instances": {inst.name: {k: v for k, v in asdict(inst).items() if k != "name"}
                               for inst in sorted(self.instances.values(), key=lambda inst: inst.port)}}
+        if self.pbx_id:
+            data["pbx_id"] = self.pbx_id
         tmp = path.with_name(path.name + ".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:

@@ -32,7 +32,7 @@ def apply(s: Settings) -> None:
     active = [inst for inst in reg.current() if inst.state == "active"]
     for inst in reg.current():
         instances.settings_for(s, inst)   # refuses a member of a missing group before anything changes
-    host.firewall(s)  # before anything could start a container
+    host.firewall(s, reg)  # before anything could start a container
     host.install_units(s)
     host.ensure_profile(s)
     dashboard.apply(s, reg)   # before the instances: a question, if any, comes early
