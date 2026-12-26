@@ -201,6 +201,37 @@ def test_deployment_uses_the_installer_and_starts_only_after_check(tmp_path, mon
     assert "systemctl disable --now hermes-3310-pbx" in calls and not (home / "tokens.env").read_text()
 
 
+def test_only_setup_migrates_a_valid_local_leaf_and_keeps_both_ips_on_renewal(tmp_path, monkeypatch):
+    monkeypatch.setattr(pbx_guest, "HOME", tmp_path)
+    monkeypatch.setattr(pbx_guest, "UNIT", tmp_path / "pbx.service")
+    monkeypatch.setattr(pbx_guest.subprocess, "check_output", lambda *a, **kw: "abc")
+    expiring = False
+
+    def run(*cmd, **kw):
+        if "-checkend" in cmd and expiring:
+            return subprocess.CompletedProcess(cmd, 1)
+        if cmd[0] == "openssl":
+            return subprocess.run(cmd, check=kw.get("check", True), capture_output=True)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(pbx_guest, "run", run)
+    monkeypatch.setattr(pbx_guest, "as_pbx", run)
+    data = {"bind": render.PBX_IP, "port": 9443, "instances": {}, "tokens": {}, "sip": {"SIP_USER": "test"}}
+    cert = tmp_path / "cert.pem"
+    local = pbx_guest.configure(data)
+    verify = ["openssl", "verify", "-CAfile", cert, "-verify_ip"]
+    assert run(*verify, "127.0.0.1", cert, check=False).returncode
+    assert pbx_guest.configure(data | {"sip": None, "remote": True}) == local
+    data["remote"] = True
+    dual = pbx_guest.configure(data)
+    assert dual != local and pbx_guest.configure(data) == dual
+    expiring = True
+    assert pbx_guest.configure(data) != dual
+    for ip in (render.PBX_IP, "127.0.0.1"):
+        run(*verify, ip, cert)
+    assert "PRIVATE" not in cert.read_text()
+
+
 def test_guest_provisions_local_speech_before_check_only_for_a_menu(tmp_path, monkeypatch):
     monkeypatch.setattr(pbx_guest, "HOME", tmp_path)
     monkeypatch.setattr(pbx_guest, "UNIT", tmp_path / "pbx.service")
@@ -489,6 +520,28 @@ def test_rotation_disconnect_and_disable_revoke_even_with_mixed_clients(clients,
     assert not deployments[-1]["tokens"] and not deployments[-1]["instances"]
     assert "tcp dport 9443 accept" not in host.FIREWALL_FILE.read_text()
     assert not reg.get("bob-b").pbx
+
+
+def test_setup_migrates_all_local_gateways_and_names_remote_trust_refreshes(clients, incus, monkeypatch, capsys):
+    reg, deployments = clients
+    pbx.connect(S, reg, "alice", ALICE)
+    pbx.connect(S, reg, "bob-b", BOB)
+    assert not deployments[-1].get("remote")
+    original = incus.answer
+
+    def renewed(cmd, input=None):
+        result = original(cmd, input)
+        return ("new certificate\n", 0) if cmd[-1] == pbx.INSTALLER and "-I" in cmd else result
+
+    monkeypatch.setattr(incus, "answer", renewed)
+    pbx.setup(S, reg, allow_remote=True)
+    assert deployments[-1]["remote"]
+    for name in ("alice", "bob-b"):
+        assert incus.containers[name]["files"][instances.env_values(name)["PHONE_PBX_CA_FILE"]] == "new certificate\n"
+    reg.remotes["jb-hermes"] = {"allowed_callers": ["123"], "token": "a" * 64, "trust": "previous"}
+    pbx.setup(S, reg)
+    assert deployments[-1]["remote"]
+    assert "refresh" in capsys.readouterr().err.split("jb-hermes")[-2]
 
 
 def test_one_broken_client_cannot_block_certificate_renewal_for_another(clients, incus):

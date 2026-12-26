@@ -57,11 +57,18 @@ def configure(data):
     revision = subprocess.check_output(["git", "-C", ROOT, "rev-parse", "HEAD"], text=True).strip()
     cert, key = HOME / "cert.pem", HOME / "key.pem"
     # Only setup distributes a renewed certificate to every gateway.
-    if data.get("sip") and (not key.exists() or run("openssl", "x509", "-in", cert, "-checkend", "2592000",
-                                                   "-noout", check=False).returncode):
+    ips = [data["bind"], "127.0.0.1"] if data.get("remote") else [data["bind"]]
+    new_cert, new_key = HOME / "cert.new", HOME / "key.new"
+    if data.get("sip") and (not key.exists() or new_cert.exists()
+                            or run("openssl", "x509", "-in", cert, "-checkend", "2592000", "-noout", check=False).returncode
+                            or data.get("remote") and any(run("openssl", "verify", "-CAfile", cert, "-verify_ip", ip,
+                                                             cert, check=False).returncode for ip in ips)):
+        san = ",".join(f"IP:{ip}" for ip in ips)
         as_pbx("openssl", "req", "-x509", "-newkey", "rsa:3072", "-nodes", "-days", "365", "-subj", "/CN=thinny-pbx",
-               "-addext", f"subjectAltName=IP:{data['bind']}", "-addext", "basicConstraints=critical,CA:FALSE",
-               "-keyout", key, "-out", cert)
+               "-addext", f"subjectAltName={san}", "-addext", "basicConstraints=critical,CA:FALSE",
+               "-keyout", new_key, "-out", new_cert)
+        new_key.replace(key)
+        new_cert.replace(cert)  # cert.new left between replacements forces another renewal on retry
     config = {k: data[k] for k in ("bind", "port", "instances")}
     config.update(cert=str(cert), key=str(key), audiosocket_port=9094)
     # Only setup sets or clears the identity. Route and token changes need no host secrets.

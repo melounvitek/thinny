@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import secrets
@@ -26,7 +27,7 @@ def owned(reg: Registry) -> str | None:
     return state
 
 
-def deploy(reg: Registry, sip: dict | None = None, caller_id: str | None = None) -> str:
+def deploy(reg: Registry, sip: dict | None = None, caller_id: str | None = None, *, allow_remote: bool = False) -> str:
     """The checked server config; only its public certificate comes back."""
     routes, tokens, callers = {}, {}, {}
     locals_ = {i.name: i.pbx for i in reg.current() if i.state == "active" and i.pbx}
@@ -53,6 +54,8 @@ def deploy(reg: Registry, sip: dict | None = None, caller_id: str | None = None)
             labels.add(key)
             routes[name]["menu_label"] = label
     data = {"bind": PBX_IP, "port": PBX_PORT, "instances": routes, "tokens": tokens, "sip": sip, "caller_id": caller_id}
+    if allow_remote or reg.remotes:
+        data["remote"] = True
     result = in_container(PBX, ["python3", "-I", INSTALLER], input=json.dumps(data), check=False, timeout=1800)
     if result.returncode or not result.stdout:
         raise CommandError("shared PBX configuration failed; check routes, menu voice download, TLS, 3310 pin and "
@@ -60,7 +63,7 @@ def deploy(reg: Registry, sip: dict | None = None, caller_id: str | None = None)
     return result.stdout
 
 
-def setup(s: Settings, reg: Registry) -> None:
+def setup(s: Settings, reg: Registry, *, allow_remote: bool = False) -> None:
     if settings.SECRETS_ENV.exists() and settings.SECRETS_ENV.stat().st_mode & 0o077:
         raise CommandError(f"chmod 600 {settings.SECRETS_ENV} first")
     sip = {"SIP_SERVER": "sip.odorik.cz"}
@@ -114,7 +117,11 @@ def setup(s: Settings, reg: Registry) -> None:
             mv "$5.new" "$5"
         ''', "sh", str(pbx_guest.HOME), str(pbx_guest.ROOT), REPO, PIN, INSTALLER],
                      input=Path(pbx_guest.__file__).read_text(), timeout=1800)
-        cert = deploy(reg, sip, caller_id)
+        cert = deploy(reg, sip, caller_id, allow_remote=allow_remote)
+    trust = hashlib.sha256(cert.encode()).hexdigest()
+    stale = [name for name, policy in reg.remotes.items() if policy.get("trust") != trust]
+    if stale:
+        system.log("Remote admins must refresh PBX trust (thinny pbx export): " + ", ".join(stale))
     failed = []
     for inst in reg.current():
         if inst.state == "active" and inst.pbx:

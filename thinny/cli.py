@@ -121,7 +121,9 @@ def main(argv: list[str] | None = None) -> int:
         line.add_parser(action, help=help_text).add_argument("name")
     line.choices["connect"].add_argument("--menu-label", help="public name spoken before the PIN for shared callers "
                                         "(default: keep the current label)")
-    line.add_parser("setup", help="provision or reconcile the shared PBX in its own Incus container")
+    setup = line.add_parser("setup", help="provision or reconcile the shared PBX in its own Incus container")
+    setup.add_argument("--allow-remote", action="store_true", help="prepare the loopback TLS certificate and resync "
+                       "local gateways before inviting a remote; does not by itself publish a port")
     line.add_parser("status", help="shared PBX service, SIP registration and enrolled instances")
     inst = sub.add_parser("instance", help="instances, one container each")
     inst = inst.add_subparsers(dest="action", required=True, metavar="action")
@@ -351,7 +353,7 @@ def main(argv: list[str] | None = None) -> int:
             elif command == "pbx rotate":
                 pbx.rotate(s, reg, a.name)
             elif command == "pbx setup":
-                pbx.setup(s, reg)
+                pbx.setup(s, reg, allow_remote=a.allow_remote)
             elif command == "config apply":
                 apply.apply(s)
             elif command == "update":
