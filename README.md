@@ -896,6 +896,10 @@ thinny update --all --dry-run   # only report what --all would do to Hermes, Web
   backup restore --all` on a new server brings back as it was, at its release.
 - A gateway restart waits for a reply in progress, but cuts off scheduled jobs. Keep them away
   from the nightly run.
+- For the built-in Webapp, a restart and `thinny doctor` also ask the gateway whether it serves
+  the Webapp. The sign-in redirect alone can work with a missing or stale build. This check
+  doesn't sign in or test individual assets. After an interrupted update, run `thinny update --all`
+  to finish it; a restart alone won't rebuild the Webapp.
 - The update never reboots the server.
 
 ### Parallel Hermes updates

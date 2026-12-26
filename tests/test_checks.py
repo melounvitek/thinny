@@ -168,6 +168,16 @@ def test_doctor_checks_the_worker_plugin_only_for_members(monkeypatch, status):
         assert "hermes plugins enable" not in checks.built_ins(locked, alice)[0][2]
 
 
+def test_doctor_fails_a_webapp_that_only_answers_with_the_login_redirect(monkeypatch):
+    alice = Instance("alice", 9120, "local", state="active")
+    monkeypatch.setattr(system, "gateway_active", lambda name: True)
+    monkeypatch.setattr(system, "http_status", lambda url: "302")
+    monkeypatch.setattr(instances, "webapp_settings", lambda name: {})
+    monkeypatch.setattr(instances, "webapp_problem", lambda name: "Webapp unavailable")
+    results = list(checks.webapp(S, alice))
+    assert ("FAIL", "alice: Webapp unavailable (HTTP 302)") in [(level, msg) for level, msg, _ in results]
+
+
 @pytest.mark.parametrize("auth, commit, expected", [
     ({"password_auth_enabled": True}, "d1", [("OK", "alice: WebUI asks for a password"), ("OK", "alice: WebUI w1")]),
     ({"password_auth_enabled": False}, "d1", [("FAIL", "alice: WebUI does not ask for a password"),
@@ -525,6 +535,7 @@ def test_doctor_shows_what_a_container_said_without_control_characters(monkeypat
     monkeypatch.setattr(host, "ufw_lacks_forward", lambda: False)
     monkeypatch.setattr(system, "gateway_active", lambda name: True)
     monkeypatch.setattr(system, "http_status", lambda url: "302")
+    monkeypatch.setattr(instances, "webapp_problem", lambda name: "")
     monkeypatch.setattr(instances, "webapp_settings", lambda name: {"public_url": "https://\u202eevil.example/\x1b[1A"})
     reg = Registry({"alice": Instance("alice", 9120, "local", url="http://127.0.0.1:9120/", state="active")})
     assert checks.run(S, reg) == 1
