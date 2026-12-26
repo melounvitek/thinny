@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 from pathlib import Path
 
 from . import host, instances, pbx_guest, render, settings, system
-from .registry import Registry
+from .registry import Instance, Registry
 from .render import PBX, PBX_IP, PBX_PORT
 from .settings import Settings
 from .system import CommandError, in_container
@@ -91,8 +92,112 @@ def setup(s: Settings, reg: Registry) -> None:
             mv "$5.new" "$5"
         ''', "sh", str(pbx_guest.HOME), str(pbx_guest.ROOT), REPO, PIN, INSTALLER],
                      input=Path(pbx_guest.__file__).read_text(), timeout=1800)
-        deploy(reg, sip)
+        cert = deploy(reg, sip)
+    for inst in reg.current():
+        if inst.state == "active" and inst.pbx:
+            sync_client(s, inst, cert)
     print("Shared PBX provisioned. Check registration with: thinny pbx status")
+
+
+def route(reg: Registry, inst: Instance, phone: dict) -> dict:
+    """Reject mistakes before changing anything. 3310's --check is authoritative."""
+    numbers = set()
+    for other in reg.current():
+        if other != inst:
+            numbers.update(other.pbx.get("allowed_callers", []))
+    callers = []
+    for raw in phone["PHONE_ALLOWED_CALLERS"].split(","):
+        match = re.fullmatch(r"(?:\+|00)?([1-9][0-9]{1,14})", raw.strip())
+        if not match:
+            raise CommandError("use international caller numbers with country code, separated by commas")
+        number = match[1]
+        if (number in numbers or len(number) == 9 and "420" + number in numbers
+                or len(number) == 12 and number.startswith("420") and number[3:] in numbers):
+            raise CommandError("duplicate or ambiguous shared PBX caller")
+        callers.append(number)
+        numbers.add(number)
+    result = {"allowed_callers": callers, "token": inst.pbx.get("token") or secrets.token_hex(32)}
+    if home := phone["PHONE_HOME_NUMBER"]:
+        if not re.fullmatch(r"[0-9]+", home) or home.removeprefix("00") not in callers:
+            raise CommandError("the outbound destination must be one of this instance's callers, international digits only")
+        result["home_number"] = home
+    return result
+
+
+def sync_client(s: Settings, inst: Instance, cert: str, phone: dict | None = None) -> None:
+    name = inst.name
+    ca = str(instances.home(name) / "pbx.crt")
+    values = {**(phone or {}), "PHONE_ALLOWED_CALLERS": ",".join(inst.pbx["allowed_callers"]),
+              "PHONE_HOME_NUMBER": inst.pbx.get("home_number", ""), "PHONE_PBX_INSTANCE": name,
+              "PHONE_PBX_URL": f"wss://{PBX_IP}:{PBX_PORT}/phone", "PHONE_PBX_CA_FILE": ca,
+              "PHONE_PBX_TOKEN": inst.pbx["token"]}
+    env = instances.env_values(name)
+    if not env or any(re.match(r"\s*(?:export\s+)?SIP_", key) for key in env):
+        raise CommandError(f"{name}: need a readable .env without SIP settings")
+    if any(env.get(k) != v for k, v in values.items()) or system.read_user_file(name, ca) != cert:
+        instances.mark_restart([name])
+        try:
+            system.write_user_file(name, ca, cert)
+            instances.set_env(name, values)
+        except CommandError:
+            raise CommandError(f"{name}: could not write private phone settings; retry thinny pbx connect {name}") from None
+        if phone:
+            instances.configure_voice(instances.settings_for(s, inst), name)
+    if name in instances._pending():
+        instances.start_or_restart_gateway(s, inst)
+
+
+def change(s: Settings, reg: Registry, inst: Instance, new: dict) -> str:
+    """Publish the checked server policy before handing out a credential or opening a NIC."""
+    if not reg.pbx_id or owned(reg) != "RUNNING":
+        raise CommandError("run thinny pbx setup first")
+    old, inst.pbx = inst.pbx, new
+    try:
+        cert = deploy(reg)
+    except BaseException:
+        inst.pbx = old
+        raise
+    inst.shared_pbx = True
+    reg.save()
+    host.firewall(s, reg)
+    return cert
+
+
+def connect(s: Settings, reg: Registry, name: str, phone: dict) -> None:
+    inst = instances._active(reg, name)
+    policy = route(reg, inst, phone)
+    env = instances.env_values(name)
+    if not env or any(re.match(r"\s*(?:export\s+)?SIP_", key) for key in env):
+        raise CommandError(f"{name}: need a readable .env without SIP settings")
+    instances.ensure_phone_client(name)
+    cert = change(s, reg, inst, policy)
+    sync_client(s, inst, cert, phone)
+    print(f"{name} enrolled in the shared PBX")
+
+
+def rotate(s: Settings, reg: Registry, name: str) -> None:
+    inst = instances._active(reg, name)
+    if not inst.pbx:
+        raise CommandError(f"{name} is not enrolled")
+    cert = change(s, reg, inst, inst.pbx | {"token": secrets.token_hex(32)})
+    sync_client(s, inst, cert)
+    print(f"{name}: shared PBX token replaced")
+
+
+def disconnect(s: Settings, reg: Registry, name: str, *, disabling: bool = False) -> None:
+    inst = reg.get(name)
+    if inst.pbx:
+        change(s, reg, inst, {})
+    if not disabling and inst.shared_pbx and inst.state == "active":
+        instances.mark_restart([name])
+        instances.set_config(instances.settings_for(s, inst), name, {"platforms.phone.enabled": "false"})
+        env = instances.env_values(name)
+        if not env:
+            raise CommandError(f"{name}: could not read .env")
+        instances.set_env(name, {}, remove={key for key in env if key.startswith("PHONE_PBX_")} |
+                          {"PHONE_PIN", "PHONE_ALLOWED_CALLERS", "PHONE_HOME_NUMBER"})
+        instances.start_or_restart_gateway(s, inst)
+    print(f"{name} disconnected from the shared PBX")
 
 
 def status(reg: Registry) -> int:

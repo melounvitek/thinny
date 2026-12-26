@@ -115,6 +115,10 @@ def main(argv: list[str] | None = None) -> int:
     cfg.add_parser("apply", help="bring the server in line with config.toml after editing it")
     line = sub.add_parser("pbx", help="optional private shared phone line")
     line = line.add_subparsers(dest="action", required=True, metavar="action")
+    for action, help_text in (("connect", "enroll an instance or change its allowed callers, PIN and destination"),
+                              ("disconnect", "revoke an instance's shared line"),
+                              ("rotate", "replace an instance's shared PBX token")):
+        line.add_parser(action, help=help_text).add_argument("name")
     line.add_parser("setup", help="provision or reconcile the shared PBX in its own Incus container")
     line.add_parser("status", help="shared PBX service, SIP registration and enrolled instances")
     inst = sub.add_parser("instance", help="instances, one container each")
@@ -333,6 +337,14 @@ def main(argv: list[str] | None = None) -> int:
             reg = Registry.load()
             if command == "setup":
                 apply.setup(s)
+            elif command == "pbx connect":
+                if not sys.stdin.isatty():
+                    raise CommandError("need a terminal for the PIN and speech key")
+                pbx.connect(s, reg, a.name, ask_voice(shared=True))
+            elif command == "pbx disconnect":
+                pbx.disconnect(s, reg, a.name)
+            elif command == "pbx rotate":
+                pbx.rotate(s, reg, a.name)
             elif command == "pbx setup":
                 pbx.setup(s, reg)
             elif command == "pbx status":
@@ -603,15 +615,19 @@ def ask_phone(name: str) -> dict[str, str] | None:
     if not input(f"Connect a phone line (SIP) to {name}? [y/N] ").strip().lower().startswith("y"):
         return None
     server, user = ask("SIP server", "sip.odorik.cz"), ask("SIP user name")
-    password = ask_secret("SIP password")
+    return {"SIP_SERVER": server, "SIP_USER": user, "SIP_PASSWORD": ask_secret("SIP password"), **ask_voice()}
+
+
+def ask_voice(*, shared: bool = False) -> dict[str, str]:
     while not re.fullmatch(r"[0-9]{4,32}", pin := ask_secret("PIN callers type before talking, 4 to 32 digits "
                                                           "(better 6 or more)")):
         print("The PIN must be 4 to 32 digits.")
     callers = ask("Numbers that may call, with the country code (e.g. 420777000111; several: comma-separated)")
     first = re.sub(r"\D", "", callers.split(",")[0]).removeprefix("00")
-    return {"SIP_SERVER": server, "SIP_USER": user, "SIP_PASSWORD": password, "PHONE_PIN": pin,
-            "PHONE_ALLOWED_CALLERS": callers,
-            "PHONE_HOME_NUMBER": ask("Number Hermes calls you on, as your provider dials it", f"00{first}"),
+    home = ask("Number Hermes calls you on, as your provider dials it" + (" (- for inbound only)" if shared else ""),
+               f"00{first}")
+    return {"PHONE_PIN": pin, "PHONE_ALLOWED_CALLERS": callers,
+            "PHONE_HOME_NUMBER": "" if shared and home == "-" else home,
             "VOICE_TOOLS_OPENAI_KEY": ask_secret("OpenAI API key, for speech recognition on calls")}
 
 

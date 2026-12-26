@@ -399,6 +399,16 @@ def test_a_shared_client_does_not_ask_for_sip(server, terminal, monkeypatch, inc
     assert not incus.ran("docker.io")
 
 
+def test_pbx_connect_never_asks_for_sip(server, terminal, monkeypatch):
+    choices = []
+    monkeypatch.setattr(cli.pbx, "connect", lambda s, reg, name, phone: choices.append((name, phone)))
+    hidden = answering(monkeypatch, "123456", "+420777000111", "-", "voice-key")
+    assert cli.main(["pbx", "connect", "alice"]) == 0
+    assert choices == [("alice", {"PHONE_PIN": "123456", "PHONE_ALLOWED_CALLERS": "+420777000111",
+                                  "PHONE_HOME_NUMBER": "", "VOICE_TOOLS_OPENAI_KEY": "voice-key"})]
+    assert [prompt.split()[0] for prompt in hidden] == ["PIN", "OpenAI"]
+
+
 def test_instance_add_connects_no_phone_line_unless_asked_to(server, terminal, phones, monkeypatch):
     answering(monkeypatch, "", "", "")
     assert cli.main(["instance", "add", "alice", "--access", "local"]) == 0

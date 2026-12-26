@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
-from . import host, purelymail, render, trace
+from . import host, pbx, purelymail, render, trace
 from .registry import Instance, Registry, RegistryError, validate_name
 from .settings import ACCESS_METHODS, Settings, check_terminal, group_file, instance_file, secret
 from .system import (INSTANCE_UID, STATE_DIR, CommandError, as_user, as_user_cmd, as_user_interactive, gateway_active,
@@ -678,9 +678,10 @@ def env_values(name: str) -> dict[str, str]:
     return values
 
 
-def set_env(name: str, values: dict[str, str]) -> None:
+def set_env(name: str, values: dict[str, str], *, remove: set[str] | None = None) -> None:
     """`values` in the instance's .env, in place of what it had for their keys."""
-    lines = [line for line in _env_lines(name) if line.partition("=")[0] not in values]
+    replaced = values.keys() | (remove or set())
+    lines = [line for line in _env_lines(name) if line.partition("=")[0] not in replaced]
     # Double-quoted with \ and " escaped: Hermes (python-dotenv) and the phone plugin's install script both read
     # a password with $, #, quotes or backslashes so. In single quotes, a closing backslash breaks dotenv.
     write_user_file(name, str(home(name) / ".env"), "\n".join(
@@ -1010,13 +1011,36 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
                   "<its user's address>")
 
 
+def ensure_phone_client(name: str) -> None:
+    """Hermes currently includes websockets in core. Check the actual environment after every rebuild."""
+    client = home(name) / "plugins/hermes-3310/pbx_client.py"
+    if as_user(name, ["test", "-f", str(client)], check=False).returncode:
+        raise CommandError(f"{name}: update the 3310 plugin first with thinny update --all")
+    hermes_python(name, '''
+import subprocess, sys, tempfile
+try:
+    import websockets
+    if not 14 <= int(websockets.__version__.split('.')[0]) < 17:
+        raise ImportError
+except ImportError:
+    # Hermes's managed venv need not have pip. Debian's python3-venv supplies it.
+    with tempfile.TemporaryDirectory() as tmp:
+        subprocess.run(['python3', '-m', 'venv', tmp], check=True)
+        subprocess.run([tmp + '/bin/pip', '--python', sys.executable, 'install', 'websockets>=14,<17'], check=True)
+''')
+
+
+def configure_voice(s: Settings, name: str) -> None:
+    config = {"platforms.phone.enabled": "true", "tts.provider": "piper", "tts.streaming.provider": "piper_stream",
+              "stt.provider": "openai", "stt.openai.model": "gpt-transcribe"}
+    set_config(s, name, config | (PHONE_CZECH if s.language == "cs" else {}))
+
+
 def connect_phone(s: Settings, name: str, phone: dict[str, str]) -> bool:
     """The phone line in the instance's .env and config, and its Asterisk, as hermes-3310's README sets them
     up; the gateway gets them when it restarts. True when the line registered with its SIP server."""
     set_env(name, phone)
-    config = {"platforms.phone.enabled": "true", "tts.provider": "piper", "tts.streaming.provider": "piper_stream",
-              "stt.provider": "openai", "stt.openai.model": "gpt-transcribe"}
-    set_config(s, name, config | (PHONE_CZECH if s.language == "cs" else {}))
+    configure_voice(s, name)
     as_user(name, [str(home(name) / "plugins/hermes-3310/install-asterisk.sh")], timeout=1800)
     for _ in range(20):
         if "Registered" in as_user(name, ["docker", "exec", "hermes-3310-asterisk", "asterisk", "-rx",
@@ -1272,6 +1296,8 @@ def disable(s: Settings, reg: Registry, name: str) -> None:
         return
     if inst.state == "removed":
         raise RegistryError(f"{name} is removed")
+    if inst.pbx:
+        pbx.disconnect(s, reg, name, disabling=True)
     if container_state(name) is not None:
         stop(name)
     inst.state = "disabled"
@@ -1379,7 +1405,7 @@ def list_instances(reg: Registry, group: str | None = None) -> None:
         """Whether its gateway is active (None: a disabled or removed instance shows none), its disk use and size,
         and whether it has a phone line (as add or the Webapp sets one up)."""
         try:
-            phone = "yes" if env_values(inst.name).get("SIP_USER") else "-"
+            phone = "shared" if inst.pbx else "yes" if env_values(inst.name).get("SIP_USER") else "-"
         except CommandError:   # its users' .env, too large or not text
             phone = "?"
         return (None if inst.state in ("disabled", "removed") else gateway_active(inst.name), disk_use(inst.name),
