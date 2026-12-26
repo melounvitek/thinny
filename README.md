@@ -866,8 +866,8 @@ Every night at `hermes.update_time`, after the [backup](#backups) when it is on,
 1. Updates itself: it pulls the clone it was installed from (`git pull --ff-only`) and, on a new
    commit, runs its `install.sh`, which also applies `config.toml`. If that fails, the run stops
    there. If a Hermes install needs repair, thinny defers its own update so setup won't restart
-  the gateway before the repair. A private clone needs read access without a password, such as a
-  deploy key.
+   the gateway before the repair. A private clone needs read access without a password, such as a
+   deploy key.
 2. Installs the latest stable Hermes release that is at least `min_release_age_hours` old (a newer
    one waits for its turn without holding it back; never one out before the release the instances
    run, while GitHub lists that one), with the
@@ -901,7 +901,11 @@ thinny update --all --dry-run   # only report what --all would do to Hermes, Web
 - For the built-in Webapp, a restart and `thinny doctor` also ask the gateway whether it serves
   the Webapp. The sign-in redirect alone can work with a missing or stale build. This check
   doesn't sign in or test individual assets. After an interrupted update, run `thinny update --all`
-  to finish it; a restart alone won't rebuild the Webapp.
+  to finish it. If no update is unfinished but the build is missing or stale, run `hermes webapp
+  --build-only` as the instance's account in its container. A restart alone won't rebuild it.
+- If finishing an interrupted update needs a fix in thinny itself, as root in the trusted clone
+  (normally `/usr/local/src/thinny`), run `git pull --ff-only` and then `./bin/thinny update --all`
+  to repair with the new code before setup. Once that succeeds, run `sh install.sh`.
 - The update never reboots the server.
 
 ### Parallel Hermes updates

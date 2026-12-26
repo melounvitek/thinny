@@ -423,7 +423,9 @@ def webapp(s: Settings, inst: Instance):
     if code[0] not in "23":
         yield fail(f"{inst.name}: {frontend} does not answer at {url} (HTTP {code})", fix)
     elif inst.frontend == "webapp" and (problem := instances.webapp_problem(inst.name)):
-        yield fail(f"{inst.name}: {problem} (HTTP {code})", "if an update was interrupted: thinny update --all")
+        fix = ("thinny update --all" if update.unfinished() else
+               f"if missing or stale: incus exec {inst.name} -- runuser -l {inst.name} -c 'hermes webapp --build-only'")
+        yield fail(f"{inst.name}: {problem} (HTTP {code})", fix)
     else:
         yield ok(f"{inst.name}: {frontend} answers (HTTP {code})")
     if inst.frontend == "webui":

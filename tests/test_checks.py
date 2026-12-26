@@ -168,14 +168,19 @@ def test_doctor_checks_the_worker_plugin_only_for_members(monkeypatch, status):
         assert "hermes plugins enable" not in checks.built_ins(locked, alice)[0][2]
 
 
-def test_doctor_fails_a_webapp_that_only_answers_with_the_login_redirect(monkeypatch):
+@pytest.mark.parametrize("unfinished, hint", [
+    ([], "hermes webapp --build-only"), (["v2", "c2", "alice"], "thinny update --all"),
+])
+def test_doctor_fails_a_webapp_that_only_answers_with_the_login_redirect(monkeypatch, unfinished, hint):
     alice = Instance("alice", 9120, "local", state="active")
     monkeypatch.setattr(system, "gateway_active", lambda name: True)
     monkeypatch.setattr(system, "http_status", lambda url: "302")
     monkeypatch.setattr(instances, "webapp_settings", lambda name: {})
     monkeypatch.setattr(instances, "webapp_problem", lambda name: "Webapp unavailable")
-    results = list(checks.webapp(S, alice))
-    assert ("FAIL", "alice: Webapp unavailable (HTTP 302)") in [(level, msg) for level, msg, _ in results]
+    monkeypatch.setattr(checks.update, "unfinished", lambda: unfinished)
+    failure, = [result for result in checks.webapp(S, alice) if result[0] == "FAIL"]
+    assert failure[1] == "alice: Webapp unavailable (HTTP 302)"
+    assert hint in failure[2]
 
 
 @pytest.mark.parametrize("auth, commit, expected", [
