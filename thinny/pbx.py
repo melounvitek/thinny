@@ -54,8 +54,8 @@ def deploy(reg: Registry, sip: dict | None = None) -> str:
     data = {"bind": PBX_IP, "port": PBX_PORT, "instances": routes, "tokens": tokens, "sip": sip}
     result = in_container(PBX, ["python3", "-I", INSTALLER], input=json.dumps(data), check=False, timeout=1800)
     if result.returncode or not result.stdout:
-        raise CommandError("shared PBX configuration failed; check the routes, TLS, 3310 pin and Docker in thinny-pbx; "
-                           "retry thinny pbx setup")
+        raise CommandError("shared PBX configuration failed; check routes, menu voice download, TLS, 3310 pin and "
+                           "Docker in thinny-pbx; retry thinny pbx setup")
     return result.stdout
 
 

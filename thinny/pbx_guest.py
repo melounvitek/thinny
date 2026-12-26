@@ -42,10 +42,11 @@ def menu_voice():
     run(python, "-m", "pip", "install", "--disable-pip-version-check", "piper-tts>=1.3,<2", "numpy")
     voice = HOME / "voices/cs_CZ-jirka-medium.onnx"
     files = (voice, voice.with_suffix(".onnx.json"))
-    if not all(path.is_file() and path.stat().st_size for path in files):
-        # Piper writes directly to its destination. Never reuse an interrupted download.
+    if not all(path.is_file() for path in files):
+        # Piper can report success on a short read. Load the pair before caching it for retries.
         staging = voice.parent / ".download"
         as_pbx(python, "-m", "piper.download_voices", voice.stem, "--download-dir", staging, "--force-redownload")
+        as_pbx(python, "-c", "import sys; from piper import PiperVoice; PiperVoice.load(sys.argv[1])", staging / voice.name)
         for path in files:
             (staging / path.name).replace(path)
     return str(voice)

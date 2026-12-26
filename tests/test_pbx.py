@@ -203,8 +203,10 @@ def test_guest_provisions_local_speech_before_check_only_for_a_menu(tmp_path, mo
             assert not kw.get("tokens") and not kw.get("docker")
             folder = Path(cmd[cmd.index("--download-dir") + 1])
             folder.mkdir(parents=True, exist_ok=True)
-            (folder / voice.name).write_bytes(b"model")
+            (folder / voice.name).write_bytes(next(downloads))
             (folder / (voice.name + ".json")).write_text("{}")
+        if "-c" in cmd and Path(cmd[-1]).read_bytes() == b"truncated":
+            raise subprocess.CalledProcessError(1, cmd)
         if "--check" in cmd and "menu_voice" in json.loads(Path(cmd[-2]).read_text()):
             assert voice.exists() and voice.with_suffix(".onnx.json").exists()
 
@@ -218,6 +220,10 @@ def test_guest_provisions_local_speech_before_check_only_for_a_menu(tmp_path, mo
     data["instances"]["alice"]["menu_label"] = "Vítek"
     data["instances"]["bob"] = {"allowed_callers": ["420777000111"], "menu_label": "Ivet"}
     data["tokens"]["PBX_TOKEN_bob"] = "b" * 64
+    downloads = iter((b"truncated", b"model"))
+    with pytest.raises(subprocess.CalledProcessError):
+        pbx_guest.configure(data)
+    assert not voice.exists() and "menu_voice" not in json.loads((tmp_path / "pbx.json").read_text())
     pbx_guest.configure(data)
     assert json.loads((tmp_path / "pbx.json").read_text())["menu_voice"] == str(voice)
     assert any("pip install" in cmd and "piper-tts>=1.3,<2" in cmd and "numpy" in cmd for cmd in calls)
@@ -483,7 +489,7 @@ def test_a_previous_local_asterisk_is_not_silently_adopted(clients, incus):
 def test_server_failure_never_enrolls_or_discloses_a_token(clients, incus, monkeypatch):
     reg, _ = clients
     monkeypatch.setattr(pbx, "in_container", lambda *a, **k: subprocess.CompletedProcess([], 1, k.get("input"), ""))
-    with pytest.raises(CommandError) as failure:
+    with pytest.raises(CommandError, match="menu voice") as failure:
         pbx.connect(S, reg, "alice", ALICE)
     assert not reg.get("alice").pbx and "PBX_TOKEN" not in str(failure.value)
     assert "PHONE_PBX_TOKEN" not in instances.env_values("alice")
