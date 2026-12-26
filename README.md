@@ -452,9 +452,9 @@ thinny instance restart --group sales   # instead of names: resize, login, model
 
 ## Shared PBX
 
-Optional. Keep using `instance add` as before for a standalone line or no phone. To share **one**
-Odorik registration, give each caller number to exactly one instance. Standalone lines on other
-accounts can run alongside it. Do not register this SIP account anywhere else.
+Optional. Keep using `instance add` as before for a standalone line or no phone. Several instances
+can share **one** Odorik registration. Standalone lines on other accounts can run alongside it.
+Do not register this SIP account anywhere else.
 
 1. Reserve `10.78.1.1` and the Incus name `thinny-pbx`. Allow the usual `thinny-*` forwarding
    ([Prerequisites](#prerequisites)); **do not** publish or forward any ports to the PBX.
@@ -479,11 +479,34 @@ not whether a gateway has connected: check its log for `phone: connected to shar
 software already there; thinny refuses a local SIP configuration rather than migrating it.
 
 Use international caller numbers without spaces, comma-separated. `+`, `00` and a bare country
-code are equivalent. Odorik can present Czech numbers without `420`; ambiguous routes are refused.
-The outbound number must be one of the callers, digits as dialled (default `00` and the first
-number). Enter `-` for inbound only. 3310 enforces the destination and six outbound attempts per
-instance per hour. A broker restart resets the counter; set a provider spending limit too. Unknown
-or offline callers are hung up, but the provider may bill them.
+code are equivalent. List each number only once per instance. Odorik can present Czech numbers
+without `420`; do not enroll the nine-digit alias as a separate number. The outbound number must
+be one of that instance's callers, digits as dialled (default `00` and the first number). Enter
+`-` for inbound only. 3310 enforces the destination and six outbound attempts per instance per
+hour. A broker restart resets the counter; set a provider spending limit too.
+
+**One mobile on several instances.** Give each a distinct public name, including any instance
+already using that number. For example, enter `+420777000111` as a caller on both and accept the
+default outbound number on both to let either instance call that mobile directly:
+
+```sh
+thinny pbx connect alice --menu-label Vítek
+thinny pbx connect bob --menu-label Ivet
+```
+
+Anyone presenting that caller ID hears the names **before the PIN**. Never use secrets. Use
+1–40 letters with single spaces or hyphens between words. Case and space vs. hyphen don't count
+as differences. Omitting `--menu-label` keeps the previous name until disconnect.
+
+- Unknown callers are hung up. With one match, the caller goes straight to that gateway's PIN.
+  With two to nine matches, 3310 speaks only those names in Czech. Press one key (`1` for `alice`,
+  `2` for `bob` above), then enter the selected gateway's PIN separately. Voice cannot select.
+- Keys follow ascending instance IDs, not enrollment order, labels or online status. A timeout,
+  invalid key, offline choice or lost connection ends the call without fallback. The provider
+  may bill even rejected calls. Outbound calls skip the menu.
+- On the first overlap, thinny installs Piper and NumPy in the PBX and downloads the Czech
+  `cs_CZ-jirka-medium` voice there. 3310 renders prompts locally before serving, without a speech
+  service or API key. Disjoint caller lists need neither labels nor a PBX voice.
 
 Only enrolled NICs can connect to `wss://10.78.1.1:9443/phone`. They verify the PBX's own certificate
 and get separate random tokens, not SIP credentials, AudioSocket access or shared files. The PIN,
@@ -512,6 +535,8 @@ thinny pbx disconnect alice  # revoke route and token; keep the instance and its
 - For the protocol and operational limits, see [3310 shared mode](https://github.com/melounvitek/hermes-3310/blob/main/SHARED_PBX.md).
   To check the deployment contract offline with `openssl`, `envsubst` and `websockets>=14,<17`, run
   `THINNY_3310_CHECKOUT=/path/to/trusted/checkout python3 -m pytest tests/test_pbx.py`.
+  For the menu check, also install `piper-tts>=1.3,<2` and `numpy` in the test environment and set
+  `THINNY_PBX_VOICES` to the directory containing `cs_CZ-jirka-medium.onnx` and its `.onnx.json`.
 
 ## Groups
 
