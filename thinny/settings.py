@@ -15,7 +15,7 @@ CONFIG_TOML = Path("/etc/thinny/config.toml")
 # Tokens, which config.toml never holds, so that it is safe to show. Only root reads this file.
 SECRETS_ENV = CONFIG_TOML.parent / "secrets.env"
 SECRETS = ("THINNY_TELEGRAM_MANAGER_TOKEN", "THINNY_PURELYMAIL_API_TOKEN", "THINNY_BACKUP_PASSPHRASE",
-           "THINNY_PBX_SIP_USER", "THINNY_PBX_SIP_PASSWORD")
+           "THINNY_PBX_SIP_USER", "THINNY_PBX_SIP_PASSWORD", "THINNY_PBX_CALLER_ID")
 ACCESS_METHODS = ("lan", "tailscale", "url", "local")
 FRONTENDS = ("webapp", "webui")   # Hermes's built-in Webapp, or hermes-webui
 DASHBOARD_ACCESS = ("lan", "tailscale", "local")
@@ -188,10 +188,19 @@ def check_terminal(config: dict, source: str) -> None:
             raise SettingsError(f"{source}: worker_ssh needs plugins.isolation = \"in_process\"")
 
 
+def _caller_id(value: str, source: str) -> str:
+    if not re.fullmatch(r"[0-9]{2,17}", value):
+        raise SettingsError(f"{source}: THINNY_PBX_CALLER_ID must be 2–17 ASCII digits")
+    return value
+
+
 def secret(name: str) -> str:
     """A token from the environment, for one run, or else from secrets.env; "" without one."""
     if name in os.environ:   # checked alike: a malformed token would show in the error of a URL or header
-        return parse_secrets(f"{name}={os.environ[name]}", f"{name} in the environment")[name]
+        source = f"{name} in the environment"
+        if name == "THINNY_PBX_CALLER_ID":
+            return _caller_id(os.environ[name], source)
+        return parse_secrets(f"{name}={os.environ[name]}", source)[name]
     try:
         text = SECRETS_ENV.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -209,9 +218,15 @@ def parse_secrets(text: str, source: str) -> dict[str, str]:
         name, equals, value = line.partition("=")
         if not equals:
             raise SettingsError(f"{source}: line {number} is not NAME=value")
-        if name.strip() not in SECRETS:
+        name = name.strip()
+        if name not in SECRETS:
             raise SettingsError(f"{source}: line {number} is not one of thinny's tokens: {', '.join(SECRETS)}")
-        tokens[name.strip()] = value.strip()
+        value = value.strip()
+        if name == "THINNY_PBX_CALLER_ID":
+            if name in tokens:
+                raise SettingsError(f"{source}: set THINNY_PBX_CALLER_ID only once")
+            value = _caller_id(value, source)
+        tokens[name] = value
     telegram = tokens.get("THINNY_TELEGRAM_MANAGER_TOKEN")
     if telegram and not re.fullmatch(r"\d+:[\w-]+", telegram):
         raise SettingsError(f"{source}: THINNY_TELEGRAM_MANAGER_TOKEN must be the manager bot's token from @BotFather, "

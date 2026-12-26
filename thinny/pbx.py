@@ -26,7 +26,7 @@ def owned(reg: Registry) -> str | None:
     return state
 
 
-def deploy(reg: Registry, sip: dict | None = None) -> str:
+def deploy(reg: Registry, sip: dict | None = None, caller_id: str | None = None) -> str:
     """The checked server config; only its public certificate comes back."""
     routes, tokens, callers = {}, {}, {}
     for inst in reg.current():
@@ -51,7 +51,7 @@ def deploy(reg: Registry, sip: dict | None = None) -> str:
                 raise CommandError("instances sharing a caller need distinct --menu-label names")
             labels.add(key)
             routes[inst.name]["menu_label"] = label
-    data = {"bind": PBX_IP, "port": PBX_PORT, "instances": routes, "tokens": tokens, "sip": sip}
+    data = {"bind": PBX_IP, "port": PBX_PORT, "instances": routes, "tokens": tokens, "sip": sip, "caller_id": caller_id}
     result = in_container(PBX, ["python3", "-I", INSTALLER], input=json.dumps(data), check=False, timeout=1800)
     if result.returncode or not result.stdout:
         raise CommandError("shared PBX configuration failed; check routes, menu voice download, TLS, 3310 pin and "
@@ -68,6 +68,9 @@ def setup(s: Settings, reg: Registry) -> None:
         if not value or not value.isprintable():
             raise CommandError(f"set THINNY_PBX_{key} in {settings.SECRETS_ENV} first")
         sip[key] = value
+    caller_id = settings.secret("THINNY_PBX_CALLER_ID")
+    if not caller_id and not settings.SECRETS_ENV.exists():
+        caller_id = None  # Environment-only credentials don't imply removal from secrets.env.
     state = owned(reg)
     if PBX in reg.instances:
         raise CommandError(f"{PBX} is already an instance")
@@ -110,7 +113,7 @@ def setup(s: Settings, reg: Registry) -> None:
             mv "$5.new" "$5"
         ''', "sh", str(pbx_guest.HOME), str(pbx_guest.ROOT), REPO, PIN, INSTALLER],
                      input=Path(pbx_guest.__file__).read_text(), timeout=1800)
-        cert = deploy(reg, sip)
+        cert = deploy(reg, sip, caller_id)
     failed = []
     for inst in reg.current():
         if inst.state == "active" and inst.pbx:
