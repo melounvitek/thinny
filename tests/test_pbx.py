@@ -8,7 +8,7 @@ import pytest
 from test_instances import S, incus  # noqa: F401 - the fake Incus fixture
 
 from thinny import backup, checks, host, instances, move, pbx, pbx_guest, render, settings, system, update
-from thinny.registry import Registry
+from thinny.registry import Registry, RegistryError
 from thinny.system import CommandError
 
 
@@ -371,6 +371,44 @@ def test_a_menu_needs_an_explicit_label_on_the_previous_gateway_too(clients):
     with pytest.raises(CommandError, match="alice.*--menu-label"):
         pbx.connect(S, reg, "bob-b", SHARING, menu_label="Bob")
     assert not reg.get("bob-b").pbx
+
+
+def test_remote_routes_survive_registry_writes_without_becoming_tenants(tmp_path):
+    path = tmp_path / "instances.json"
+    reg = Registry()
+    reg.pbx_id = "owned"
+    reg.add("alice", "local", S.port_range)
+    reg.save(path)
+    original = path.read_text()
+    reg = Registry.load(path)
+    reg.remotes["jb-hermes"] = {"token": "test-secret"}
+    reg.save(path)
+    assert "instances" not in json.loads(path.read_text())  # old writers must fail closed
+    loaded = Registry.load(path)
+    assert loaded.remotes == reg.remotes and list(loaded.instances) == ["alice"]
+    with pytest.raises(RegistryError, match="jb-hermes"):
+        loaded.add("jb-hermes", "local", S.port_range)
+    loaded.remotes.clear()
+    loaded.save(path)
+    assert path.read_text() == original
+
+
+def test_remote_policy_and_menu_survive_local_changes_without_firewall_access(clients, capsys):
+    reg, deployments = clients
+    reg.remotes["jb-hermes"] = {"allowed_callers": ["420777000111"], "menu_label": "Jana", "token": "a" * 64}
+    before = render.firewall("eth0", [], reg)
+    with pytest.raises(CommandError, match="menu.label"):
+        pbx.connect(S, reg, "alice", ALICE, menu_label="JANA")
+    pbx.connect(S, reg, "alice", ALICE, menu_label="Vítek")
+    pbx.rotate(S, reg, "alice")
+    assert deployments[-1]["instances"]["jb-hermes"] == {"allowed_callers": ["420777000111"], "menu_label": "Jana"}
+    assert deployments[-1]["tokens"]["PBX_TOKEN_jb_hermes"] == "a" * 64
+    pbx.disconnect(S, reg, "alice")
+    assert deployments[-1]["instances"] == {"jb-hermes": {"allowed_callers": ["420777000111"]}}
+    assert render.firewall("eth0", [], reg) == before == render.firewall("eth0", [], Registry(pbx_id="owned"))
+    assert pbx.status(reg) == 0
+    report = capsys.readouterr().out
+    assert "jb-hermes" in report and "service active" in report
 
 
 def test_the_limit_is_nine_choices_per_number_not_per_pbx(server):

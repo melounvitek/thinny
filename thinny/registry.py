@@ -55,6 +55,7 @@ def validate_name(name: str) -> None:
 class Registry:
     def __init__(self, instances: dict[str, Instance] | None = None, pbx_id: str = ""):
         self.instances = instances or {}
+        self.remotes: dict[str, dict] = {}   # PBX routes, not tenants
         self.pbx_id = pbx_id   # matches user.thinny.pbx on the dedicated Incus container
 
     @classmethod
@@ -63,8 +64,13 @@ class Registry:
             data = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return cls()
-        return cls({name: Instance(name=name, **fields) for name, fields in data["instances"].items()},
-                   data.get("pbx_id", ""))
+        data = data.get("registry_v2", data)
+        reg = cls({name: Instance(name=name, **fields) for name, fields in data["instances"].items()},
+                  data.get("pbx_id", ""))
+        reg.remotes = data.get("remotes", {})
+        if reg.remotes.keys() & reg.instances.keys():
+            raise RegistryError("a remote PBX ID is also a local instance")
+        return reg
 
     def save(self, path: Path = REGISTRY) -> None:
         # Any account may read the update status next to it (extras/nightly-watch), not list the directory.
@@ -74,6 +80,9 @@ class Registry:
                               for inst in sorted(self.instances.values(), key=lambda inst: inst.port)}}
         if self.pbx_id:
             data["pbx_id"] = self.pbx_id
+        if self.remotes:
+            # Older versions require top-level instances. Fail closed instead of silently dropping credentials.
+            data = {"registry_v2": {**data, "remotes": self.remotes}}
         tmp = path.with_name(path.name + ".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -89,7 +98,7 @@ class Registry:
 
     def add(self, name: str, access: str, port_range: tuple[int, int]) -> Instance:
         validate_name(name)
-        if name in self.instances:
+        if name in self.instances or name in self.remotes:
             raise RegistryError(f"{name!r} already exists")
         instance = Instance(name=name, port=self.next_port(port_range), access=access, address=self.next_address())
         self.instances[name] = instance

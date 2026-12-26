@@ -29,12 +29,13 @@ def owned(reg: Registry) -> str | None:
 def deploy(reg: Registry, sip: dict | None = None, caller_id: str | None = None) -> str:
     """The checked server config; only its public certificate comes back."""
     routes, tokens, callers = {}, {}, {}
-    for inst in reg.current():
-        if inst.state == "active" and inst.pbx:
-            routes[inst.name] = {k: v for k, v in inst.pbx.items() if k in ("allowed_callers", "home_number")}
-            tokens["PBX_TOKEN_" + inst.name.replace("-", "_")] = inst.pbx["token"]
-            for number in inst.pbx["allowed_callers"]:
-                callers.setdefault(number, []).append(inst)
+    locals_ = {i.name: i.pbx for i in reg.current() if i.state == "active" and i.pbx}
+    policies = locals_ | reg.remotes
+    for name, policy in policies.items():
+        routes[name] = {k: policy[k] for k in ("allowed_callers", "home_number") if k in policy}
+        tokens["PBX_TOKEN_" + name.replace("-", "_")] = policy["token"]
+        for number in policy["allowed_callers"]:
+            callers.setdefault(number, []).append(name)
     # Only send labels for menus. Never infer a name to speak before the caller enters a PIN.
     for choices in callers.values():
         if len(choices) == 1:
@@ -42,15 +43,15 @@ def deploy(reg: Registry, sip: dict | None = None, caller_id: str | None = None)
         if len(choices) > 9:
             raise CommandError("a caller can choose at most nine instances")
         labels = set()
-        for inst in choices:
-            label = inst.pbx.get("menu_label")
+        for name in choices:
+            label = policies[name].get("menu_label")
             if not label:
-                raise CommandError(f"shared caller: set a public name with thinny pbx connect {inst.name} --menu-label NAME")
+                raise CommandError(f"shared caller: set a public name with thinny pbx connect {name} --menu-label NAME")
             key = label.casefold().replace("-", " ")
             if key in labels:
                 raise CommandError("instances sharing a caller need distinct --menu-label names")
             labels.add(key)
-            routes[inst.name]["menu_label"] = label
+            routes[name]["menu_label"] = label
     data = {"bind": PBX_IP, "port": PBX_PORT, "instances": routes, "tokens": tokens, "sip": sip, "caller_id": caller_id}
     result = in_container(PBX, ["python3", "-I", INSTALLER], input=json.dumps(data), check=False, timeout=1800)
     if result.returncode or not result.stdout:
@@ -260,6 +261,7 @@ def status(reg: Registry) -> int:
         print(f"{issue}. Run: thinny pbx setup")
         return 1
     clients = [i.name for i in reg.current() if i.state == "active" and i.pbx]
+    clients.extend(f"{name} (remote)" for name in sorted(reg.remotes))
     result = in_container(PBX, ["docker", "exec", pbx_guest.ASTERISK, "asterisk", "-rx", "pjsip show registrations"],
                           check=False, timeout=30)
     registered = not result.returncode and "Registered" in result.stdout.split()
