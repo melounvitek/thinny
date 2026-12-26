@@ -193,6 +193,7 @@ ALICE = {"PHONE_PIN": "432100", "PHONE_ALLOWED_CALLERS": "+420777000111,00420777
          "PHONE_HOME_NUMBER": "00420777000111", "VOICE_TOOLS_OPENAI_KEY": "voice-test-key"}
 BOB = {"PHONE_PIN": "123400", "PHONE_ALLOWED_CALLERS": "420777000333", "PHONE_HOME_NUMBER": "",
        "VOICE_TOOLS_OPENAI_KEY": "voice-bob"}
+SHARING = BOB | {"PHONE_ALLOWED_CALLERS": "00420777000111,420777000333", "PHONE_HOME_NUMBER": "420777000111"}
 
 
 @pytest.fixture
@@ -233,6 +234,64 @@ def test_two_gateways_only_receive_their_own_token_pin_and_public_cert(clients, 
     assert not any(secret in report for secret in [*server["tokens"].values(), "voice-test-key", "432100"])
 
 
+def test_sharing_a_caller_keeps_outbound_numbers_and_credentials_independent(clients):
+    reg, deployments = clients
+    pbx.connect(S, reg, "bob-b", SHARING, menu_label="Vítek")
+    bob = instances.env_values("bob-b")
+    pbx.connect(S, reg, "alice", ALICE, menu_label="Ivet")
+    pbx.connect(S, reg, "bob-b", SHARING)  # changing other settings keeps the public label
+    pbx.setup(S, reg)
+    server = deployments[-1]
+    assert {name: route["menu_label"] for name, route in server["instances"].items()} == {
+        "alice": "Ivet", "bob-b": "Vítek"}
+    assert not any(label in str(instances.env_values(name)) for name in ("alice", "bob-b")
+                   for label in ("Ivet", "Vítek"))
+    for name, local in (("alice", ALICE), ("bob-b", SHARING)):
+        route = server["instances"][name]
+        env = instances.env_values(name)
+        assert route["allowed_callers"][0] == "420777000111"
+        assert route["home_number"] == env["PHONE_HOME_NUMBER"] == local["PHONE_HOME_NUMBER"]
+        assert env["PHONE_PIN"] == local["PHONE_PIN"]
+    assert len(set(server["tokens"].values())) == 2
+    pbx.disconnect(S, reg, "alice")
+    assert deployments[-1]["instances"] == {"bob-b": {"allowed_callers": ["420777000111", "420777000333"],
+                                                      "home_number": "420777000111"}}
+    assert instances.env_values("bob-b") == bob
+
+
+@pytest.mark.parametrize("label", [None, "", " Vítek", "Víte-k1", "Víte  k", "Vít\nek", "a" * 41, "VÍTEK A"])
+def test_only_distinct_public_names_can_be_spoken_before_the_pin(clients, label):
+    reg, deployments = clients
+    pbx.connect(S, reg, "alice", ALICE, menu_label="Vítek-A")
+    pbx.connect(S, reg, "bob-b", BOB)  # disjoint routes need no labels
+    original = reg.get("bob-b").pbx.copy()
+    with pytest.raises(CommandError, match="menu.label"):
+        pbx.connect(S, reg, "bob-b", SHARING, menu_label=label)
+    assert reg.get("bob-b").pbx == original and len(deployments) == 3
+    assert instances.env_values("bob-b")["PHONE_ALLOWED_CALLERS"] == BOB["PHONE_ALLOWED_CALLERS"]
+
+
+def test_a_menu_needs_an_explicit_label_on_the_previous_gateway_too(clients):
+    reg, _ = clients
+    pbx.connect(S, reg, "alice", ALICE)
+    with pytest.raises(CommandError, match="alice.*--menu-label"):
+        pbx.connect(S, reg, "bob-b", SHARING, menu_label="Bob")
+    assert not reg.get("bob-b").pbx
+
+
+def test_the_limit_is_nine_choices_per_number_not_per_pbx(server):
+    reg, deployments = server
+    for letter in "abcdefghij":
+        inst = reg.add(f"client-{letter}", "local", S.port_range)
+        inst.state = "active"
+        inst.pbx = {"allowed_callers": ["420777000111"], "menu_label": f"Test {letter}", "token": letter * 64}
+    with pytest.raises(CommandError, match="nine"):
+        pbx.deploy(reg)
+    inst.pbx["allowed_callers"] = ["420777000222"]
+    pbx.deploy(reg)
+    assert len(deployments[-1]["instances"]) == 10
+
+
 def test_reapply_repairs_drift_without_rotating_or_restarting_healthy_gateways(clients, incus):
     reg, deployments = clients
     pbx.connect(S, reg, "alice", ALICE)
@@ -248,7 +307,8 @@ def test_reapply_repairs_drift_without_rotating_or_restarting_healthy_gateways(c
     assert deployments[-1]["tokens"] == deployments[-2]["tokens"]
 
 
-@pytest.mark.parametrize("caller,home", [("+123;+456", ""), ("", ""), ("420777000555", "00420777000222")])
+@pytest.mark.parametrize("caller,home", [("+123;+456", ""), ("", ""), ("420777000555", "00420777000222"),
+                                        ("+420777000111,00420777000111", "")])
 def test_malformed_routes_never_reach_a_gateway_or_the_pbx(clients, caller, home):
     reg, deployments = clients
     pbx.connect(S, reg, "alice", ALICE)

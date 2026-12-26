@@ -405,13 +405,15 @@ def test_pbx_status_does_not_wait_for_the_mutation_lock(server, monkeypatch):
         assert cli.main(["pbx", "status"]) == 0
 
 
-def test_pbx_connect_never_asks_for_sip(server, terminal, monkeypatch):
+@pytest.mark.parametrize("args,label", [([], None), (["--menu-label", "Vítek"], "Vítek")])
+def test_pbx_connect_never_asks_for_sip(server, terminal, monkeypatch, args, label):
     choices = []
-    monkeypatch.setattr(cli.pbx, "connect", lambda s, reg, name, phone: choices.append((name, phone)))
+    monkeypatch.setattr(cli.pbx, "connect", lambda s, reg, name, phone, menu_label:
+                        choices.append((name, phone, menu_label)))
     hidden = answering(monkeypatch, "123456", "+420777000111", "-", "voice-key")
-    assert cli.main(["pbx", "connect", "alice"]) == 0
+    assert cli.main(["pbx", "connect", "alice", *args]) == 0
     assert choices == [("alice", {"PHONE_PIN": "123456", "PHONE_ALLOWED_CALLERS": "+420777000111",
-                                  "PHONE_HOME_NUMBER": "", "VOICE_TOOLS_OPENAI_KEY": "voice-key"})]
+                                  "PHONE_HOME_NUMBER": "", "VOICE_TOOLS_OPENAI_KEY": "voice-key"}, label)]
     assert [prompt.split()[0] for prompt in hidden] == ["PIN", "OpenAI"]
 
 

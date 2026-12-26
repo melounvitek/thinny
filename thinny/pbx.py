@@ -28,11 +28,29 @@ def owned(reg: Registry) -> str | None:
 
 def deploy(reg: Registry, sip: dict | None = None) -> str:
     """The checked server config; only its public certificate comes back."""
-    routes, tokens = {}, {}
+    routes, tokens, callers = {}, {}, {}
     for inst in reg.current():
         if inst.state == "active" and inst.pbx:
-            routes[inst.name] = {k: v for k, v in inst.pbx.items() if k != "token"}
+            routes[inst.name] = {k: v for k, v in inst.pbx.items() if k in ("allowed_callers", "home_number")}
             tokens["PBX_TOKEN_" + inst.name.replace("-", "_")] = inst.pbx["token"]
+            for number in inst.pbx["allowed_callers"]:
+                callers.setdefault(number, []).append(inst)
+    # Only send labels for menus. Never infer a name to speak before the caller enters a PIN.
+    for choices in callers.values():
+        if len(choices) == 1:
+            continue
+        if len(choices) > 9:
+            raise CommandError("a caller can choose at most nine instances")
+        labels = set()
+        for inst in choices:
+            label = inst.pbx.get("menu_label")
+            if not label:
+                raise CommandError(f"shared caller: set a public name with thinny pbx connect {inst.name} --menu-label NAME")
+            key = label.casefold().replace("-", " ")
+            if key in labels:
+                raise CommandError("instances sharing a caller need distinct --menu-label names")
+            labels.add(key)
+            routes[inst.name]["menu_label"] = label
     data = {"bind": PBX_IP, "port": PBX_PORT, "instances": routes, "tokens": tokens, "sip": sip}
     result = in_container(PBX, ["python3", "-I", INSTALLER], input=json.dumps(data), check=False, timeout=1800)
     if result.returncode or not result.stdout:
@@ -106,15 +124,23 @@ def setup(s: Settings, reg: Registry) -> None:
     print("Shared PBX provisioned. Check registration with: thinny pbx status")
 
 
-def route(inst: Instance, phone: dict) -> dict:
-    """Canonical numbers for both ends. 3310's --check rejects duplicates and domestic ambiguities."""
+def route(inst: Instance, phone: dict, menu_label: str | None) -> dict:
+    """Canonical numbers for both ends. 3310's --check rejects unsafe domestic aliases."""
     callers = []
     for raw in phone["PHONE_ALLOWED_CALLERS"].split(","):
         match = re.fullmatch(r"(?:\+|00)?([1-9][0-9]{1,14})", raw.strip())
         if not match:
             raise CommandError("use international caller numbers with country code, separated by commas")
+        if match[1] in callers:
+            raise CommandError("list each caller only once per instance")
         callers.append(match[1])
     result = {"allowed_callers": callers, "token": inst.pbx.get("token") or secrets.token_hex(32)}
+    if menu_label is None:
+        menu_label = inst.pbx.get("menu_label")
+    if menu_label is not None:
+        if len(menu_label) > 40 or not all(word.isalpha() for word in re.split("[ -]", menu_label)):
+            raise CommandError("--menu-label must be 1–40 letters with single spaces or hyphens between words")
+        result["menu_label"] = menu_label
     if home := phone["PHONE_HOME_NUMBER"]:
         if not re.fullmatch(r"[0-9]+", home) or home.removeprefix("00") not in callers:
             raise CommandError("the outbound destination must be one of this instance's callers, international digits only")
@@ -169,9 +195,9 @@ def change(s: Settings, reg: Registry, inst: Instance, new: dict) -> str:
     return cert
 
 
-def connect(s: Settings, reg: Registry, name: str, phone: dict) -> None:
+def connect(s: Settings, reg: Registry, name: str, phone: dict, *, menu_label: str | None = None) -> None:
     inst = instances._active(reg, name)
-    policy = route(inst, phone)
+    policy = route(inst, phone, menu_label)
     client_env(name)
     instances.ensure_phone_client(name)
     cert = change(s, reg, inst, policy)
