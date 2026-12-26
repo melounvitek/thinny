@@ -9,7 +9,7 @@ import socket
 import sys
 from pathlib import Path
 
-from . import dashboard, host, instances, purelymail, render, settings, system, telegram, update
+from . import dashboard, host, instances, pbx, purelymail, render, settings, system, telegram, update
 from .registry import Registry
 from .system import CommandError, log
 
@@ -32,6 +32,8 @@ def run() -> None:
                  f", mailbox {inst.mailbox}" for inst in reg.instances.values() if inst.mailbox}
     print("\n".join(f"  {inst.name} ({inst.state}{mailboxes.get(inst.name, '')})"
                     for inst in reg.instances.values()) or "  (none)")
+    if reg.pbx_id:
+        print(f"  {render.PBX} (shared PBX)")
     print("It also removes what thinny set up: the Incus profile and the instances' storage pools, the\n"
           "firewall table and its check, the nightly update, the access trace, the\n"
           f"Webapps' Caddy and Tailscale sites, the dashboard, {settings.CONFIG_TOML.parent}, {host.MANAGED},\n"
@@ -67,6 +69,8 @@ def run() -> None:
         if instances.container_state(inst.name) is not None:
             log(f"deleting {inst.name}'s container")
             system.run(["incus", "delete", "--force", inst.name])
+    if reg.pbx_id and pbx.owned(reg):
+        system.run(["incus", "delete", "--force", render.PBX])
     if host.tailscale_status() is not None:
         for port in sorted(host.tailscale_served_ports() & {inst.port for inst in reg.instances.values()}):
             system.run(["tailscale", "serve", f"--https={port}", "off"])

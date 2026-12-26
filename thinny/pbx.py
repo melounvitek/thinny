@@ -1,0 +1,241 @@
+"""Provision the shared phone line, never inside a tenant. All changes hold thinny's lock."""
+
+from __future__ import annotations
+
+import json
+import re
+import secrets
+from pathlib import Path
+
+from . import host, instances, pbx_guest, render, settings, system
+from .registry import Instance, Registry
+from .render import PBX, PBX_IP, PBX_PORT
+from .settings import Settings
+from .system import CommandError, in_container
+
+INSTALLER = "/usr/local/sbin/thinny-pbx"
+REPO, _, PIN = dict(render.PLUGINS)["hermes-3310"]
+PACKAGES = ("git", "ca-certificates", "openssl", "python3-venv", "unattended-upgrades", *render.ASTERISK_PACKAGES)
+
+
+def owned(reg: Registry) -> str | None:
+    state = instances.container_state(PBX)
+    if state and (not reg.pbx_id or system.run(["incus", "config", "get", PBX, "user.thinny.pbx"]).stdout.strip()
+                  != reg.pbx_id):
+        raise CommandError(f"{PBX} is not this server's shared PBX; refusing to use it")
+    return state
+
+
+def deploy(reg: Registry, sip: dict | None = None) -> str:
+    """The checked server config; only its public certificate comes back."""
+    routes, tokens = {}, {}
+    for inst in reg.current():
+        if inst.state == "active" and inst.pbx:
+            routes[inst.name] = {k: v for k, v in inst.pbx.items() if k != "token"}
+            tokens["PBX_TOKEN_" + inst.name.replace("-", "_")] = inst.pbx["token"]
+    data = {"bind": PBX_IP, "port": PBX_PORT, "instances": routes, "tokens": tokens, "sip": sip}
+    result = in_container(PBX, ["python3", "-I", INSTALLER], input=json.dumps(data), check=False, timeout=1800)
+    if result.returncode or not result.stdout:
+        raise CommandError("shared PBX configuration failed; check the routes, TLS, 3310 pin and Docker in thinny-pbx; "
+                           "retry thinny pbx setup")
+    return result.stdout
+
+
+def setup(s: Settings, reg: Registry) -> None:
+    if settings.SECRETS_ENV.exists() and settings.SECRETS_ENV.stat().st_mode & 0o077:
+        raise CommandError(f"chmod 600 {settings.SECRETS_ENV} first")
+    sip = {"SIP_SERVER": "sip.odorik.cz"}
+    for key in ("SIP_USER", "SIP_PASSWORD"):
+        value = settings.secret(f"THINNY_PBX_{key}")
+        if not value or not value.isprintable():
+            raise CommandError(f"set THINNY_PBX_{key} in {settings.SECRETS_ENV} first")
+        sip[key] = value
+    state = owned(reg)
+    if PBX in reg.instances:
+        raise CommandError(f"{PBX} is already an instance")
+    if not reg.pbx_id:
+        reg.pbx_id = secrets.token_hex(16)
+        reg.save()
+    host.firewall(s, reg)
+    with system.step("shared PBX: private container"):
+        if not state:
+            pool = instances.pool_of(PBX)
+            if pool not in instances.pool_sizes():
+                instances.create_pool(PBX, 8)
+            system.run(["incus", "init", instances.IMAGE, PBX, "--no-profiles", "--storage", pool,
+                        "-c", f"user.thinny.pbx={reg.pbx_id}", "-c", "security.idmap.isolated=true",
+                        "-c", "security.nesting=true", "-c", "security.privileged=false", "-c", "boot.autostart=true",
+                        "-c", "limits.cpu=2", "-c", "limits.memory=2048MiB", "-c", "limits.processes=1000"], timeout=1800)
+        instances.ensure_device(PBX, "eth0", "nic", "nictype=routed", f"ipv4.address={PBX_IP}", f"host_name={PBX}")
+        if state != "RUNNING":
+            system.run(["incus", "start", PBX])
+            in_container(PBX, ["systemctl", "is-system-running", "--wait"], check=False, timeout=300)
+        in_container(PBX, ["sh", "-ec", 'cat > "$1.new"; if ! cmp -s "$1.new" "$1"; then mv "$1.new" "$1"; '
+                      'systemctl restart systemd-networkd; fi', "sh", "/etc/systemd/network/eth0.network"],
+                     input=render.network_file(PBX_IP))
+    with system.step("shared PBX: pinned 3310 service and Asterisk"):
+        instances.ensure_packages(PBX, "thinny pbx setup", PACKAGES)
+        in_container(PBX, ["sh", "-ec", '''
+            cat > "$5.new"
+            id pbx >/dev/null 2>&1 || useradd --system --user-group --home-dir "$1" --create-home --shell /usr/sbin/nologin pbx
+            chmod 700 "$1"
+            systemctl enable --now docker
+            git init -q "$2"
+            cd "$2"
+            if [ "$(git rev-parse --verify HEAD 2>/dev/null)" != "$4" ]; then
+                git fetch -q --depth 1 "$3" "$4"
+                git checkout -q --force FETCH_HEAD
+            fi
+            test -f pbx_server.py || { echo 'This 3310 pin has no shared PBX'; exit 1; }
+            python3 -m venv venv
+            venv/bin/python -m pip install 'websockets>=14,<17'
+            mv "$5.new" "$5"
+        ''', "sh", str(pbx_guest.HOME), str(pbx_guest.ROOT), REPO, PIN, INSTALLER],
+                     input=Path(pbx_guest.__file__).read_text(), timeout=1800)
+        cert = deploy(reg, sip)
+    failed = []
+    for inst in reg.current():
+        if inst.state == "active" and inst.pbx:
+            try:
+                sync_client(s, inst, cert)
+            except Exception:  # an untrusted gateway must not block certificate renewal for the others
+                failed.append(inst.name)
+    if failed:
+        raise CommandError(f"PBX provisioned but could not sync {', '.join(failed)}; check their .env and gateways, "
+                           "then retry thinny pbx setup")
+    print("Shared PBX provisioned. Check registration with: thinny pbx status")
+
+
+def route(inst: Instance, phone: dict) -> dict:
+    """Canonical numbers for both ends. 3310's --check rejects duplicates and domestic ambiguities."""
+    callers = []
+    for raw in phone["PHONE_ALLOWED_CALLERS"].split(","):
+        match = re.fullmatch(r"(?:\+|00)?([1-9][0-9]{1,14})", raw.strip())
+        if not match:
+            raise CommandError("use international caller numbers with country code, separated by commas")
+        callers.append(match[1])
+    result = {"allowed_callers": callers, "token": inst.pbx.get("token") or secrets.token_hex(32)}
+    if home := phone["PHONE_HOME_NUMBER"]:
+        if not re.fullmatch(r"[0-9]+", home) or home.removeprefix("00") not in callers:
+            raise CommandError("the outbound destination must be one of this instance's callers, international digits only")
+        result["home_number"] = home
+    return result
+
+
+def client_env(name: str) -> dict:
+    env = instances.env_values(name)
+    if not env or any(re.match(r"\s*(?:export\s+)?SIP_", key) for key in env):
+        raise CommandError(f"{name}: need a readable .env without SIP settings")
+    if not system.as_user(name, ["test", "-e", str(instances.home(name) / "phone/asterisk/pjsip.conf")],
+                          check=False).returncode:
+        raise CommandError(f"{name}: already has local Asterisk settings")
+    return env
+
+
+def sync_client(s: Settings, inst: Instance, cert: str, phone: dict | None = None) -> None:
+    name = inst.name
+    ca = str(instances.home(name) / "pbx.crt")
+    values = {**(phone or {}), "PHONE_ALLOWED_CALLERS": ",".join(inst.pbx["allowed_callers"]),
+              "PHONE_HOME_NUMBER": inst.pbx.get("home_number", ""), "PHONE_PBX_INSTANCE": name,
+              "PHONE_PBX_URL": f"wss://{PBX_IP}:{PBX_PORT}/phone", "PHONE_PBX_CA_FILE": ca,
+              "PHONE_PBX_TOKEN": inst.pbx["token"]}
+    env = client_env(name)
+    if any(env.get(k) != v for k, v in values.items()) or system.read_user_file(name, ca) != cert:
+        instances.mark_restart([name])
+        if phone:
+            instances.configure_voice(instances.settings_for(s, inst), name)
+        try:
+            system.write_user_file(name, ca, cert)
+            instances.set_env(name, values)
+        except CommandError:
+            raise CommandError(f"{name}: could not write private phone settings; retry thinny pbx connect {name}") from None
+    if name in instances._pending():
+        instances.start_or_restart_gateway(s, inst)
+
+
+def change(s: Settings, reg: Registry, inst: Instance, new: dict) -> str:
+    """Publish the checked server policy before handing out a credential or opening a NIC."""
+    if not reg.pbx_id or owned(reg) != "RUNNING":
+        raise CommandError("run thinny pbx setup first")
+    old, inst.pbx = inst.pbx, new
+    try:
+        cert = deploy(reg)
+    except BaseException:
+        inst.pbx = old
+        raise
+    inst.shared_pbx = True
+    reg.save()
+    host.firewall(s, reg)
+    return cert
+
+
+def connect(s: Settings, reg: Registry, name: str, phone: dict) -> None:
+    inst = instances._active(reg, name)
+    policy = route(inst, phone)
+    client_env(name)
+    instances.ensure_phone_client(name)
+    cert = change(s, reg, inst, policy)
+    sync_client(s, inst, cert, phone)
+    print(f"{name} enrolled in the shared PBX")
+
+
+def rotate(s: Settings, reg: Registry, name: str) -> None:
+    inst = instances._active(reg, name)
+    if not inst.pbx:
+        raise CommandError(f"{name} is not enrolled")
+    cert = change(s, reg, inst, inst.pbx | {"token": secrets.token_hex(32)})
+    sync_client(s, inst, cert)
+    print(f"{name}: shared PBX token replaced")
+
+
+def disconnect(s: Settings, reg: Registry, name: str, *, disabling: bool = False) -> None:
+    inst = reg.get(name)
+    if not inst.shared_pbx:
+        raise CommandError(f"{name} is not a shared PBX client")
+    # Revocation must also work during an outage. Close the NIC before asking the PBX,
+    # and publish even on retry when this instance no longer has a route.
+    inst.pbx = {}
+    reg.save()
+    host.firewall(s, reg)
+    if reg.pbx_id and owned(reg) == "RUNNING":
+        deploy(reg)
+    elif reg.pbx_id:
+        system.log("PBX offline: run thinny pbx setup before using the shared line again")
+    if not disabling and inst.state == "active":
+        env = client_env(name)
+        keys = {key for key in env if key.startswith("PHONE_PBX_")}
+        if keys:
+            instances.mark_restart([name])
+            instances.set_config(instances.settings_for(s, inst), name, {"platforms.phone.enabled": "false"})
+            instances.set_env(name, {}, remove=keys | {"PHONE_PIN", "PHONE_ALLOWED_CALLERS", "PHONE_HOME_NUMBER"})
+        if name in instances._pending():
+            instances.start_or_restart_gateway(s, inst)
+    print(f"{name} disconnected from the shared PBX")
+
+
+def maintenance(reg: Registry) -> str:
+    if not reg.pbx_id or owned(reg) != "RUNNING":
+        return "shared PBX not running"
+    for stamp in ("version", "asterisk-version"):
+        result = in_container(PBX, ["head", "-n1", str(pbx_guest.HOME / stamp)], check=False)
+        if result.returncode or result.stdout.strip() != PIN:
+            return "shared PBX version differs from thinny's 3310 pin"
+    if in_container(PBX, ["openssl", "x509", "-in", str(pbx_guest.HOME / "cert.pem"), "-checkend", "2592000",
+                          "-noout"], check=False).returncode:
+        return "shared PBX certificate missing or expires within 30 days"
+    return ""
+
+
+def status(reg: Registry) -> int:
+    if issue := maintenance(reg):
+        print(f"{issue}. Run: thinny pbx setup")
+        return 1
+    clients = [i.name for i in reg.current() if i.state == "active" and i.pbx]
+    result = in_container(PBX, ["docker", "exec", pbx_guest.ASTERISK, "asterisk", "-rx", "pjsip show registrations"],
+                          check=False, timeout=30)
+    registered = not result.returncode and "Registered" in result.stdout.split()
+    active = not in_container(PBX, ["systemctl", "is-active", "--quiet", pbx_guest.SERVICE], check=False).returncode
+    service = ("active" if active else "down") if clients else "idle"
+    print(f"Shared PBX {PBX_IP}:{PBX_PORT}: SIP {'registered' if registered else 'not registered'}; service {service}")
+    print("Enrolled: " + (", ".join(clients) or "none (thinny pbx connect <name>)"))
+    return int(not registered or bool(clients) and not active)

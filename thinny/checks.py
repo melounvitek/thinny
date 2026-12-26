@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import dashboard as dash
-from . import backup, host, instances, mail, purelymail, render, settings, system, trace, update
+from . import backup, host, instances, mail, pbx, purelymail, render, settings, system, trace, update
 from .registry import Instance, Registry
 from .settings import MONITORING_PORTS, Settings
 
@@ -275,9 +275,15 @@ def timer(unit: str) -> tuple[str, dt.datetime | None]:
     return when, dt.datetime.fromtimestamp(min(upcoming)) if upcoming else None
 
 
+def shared_pbx(s: Settings, reg: Registry):
+    if reg.pbx_id:
+        issue = pbx.maintenance(reg)
+        yield fail(issue, "thinny pbx setup") if issue else ok("shared PBX version and certificate current")
+
+
 def firewall(s: Settings, reg: Registry):
     listed = system.run(["nft", "list", "table", "inet", "thinny"], check=False).stdout
-    rendered = render.firewall(s.network_interface, list(s.blocked_networks))
+    rendered = render.firewall(s.network_interface, list(s.blocked_networks), reg)
     yield (ok("firewall table inet thinny loaded as config.toml says")
            if table_parts(listed) == table_parts(rendered)
            else fail("firewall table inet thinny is missing or not as config.toml says: containers may reach "
@@ -516,7 +522,7 @@ def overview(s: Settings, reg: Registry):
 
 # ---------- runner ----------
 
-CHECKS = [install, tokens, backups, access_trace, mailboxes, prerequisites, firewall, caddy, dashboard]
+CHECKS = [install, tokens, backups, access_trace, mailboxes, prerequisites, firewall, shared_pbx, caddy, dashboard]
 INSTANCE_CHECKS = [container, webapp, version, built_ins, bypass]
 # Checks at once. An instance's start Hermes's command line in its container, which takes CPU and memory.
 WORKERS = 4

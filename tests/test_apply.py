@@ -44,7 +44,7 @@ def test_a_policy_change_restarts_every_instance_even_after_a_failed_apply(tmp_p
     restarted = []
     monkeypatch.setattr(instances, "_gateway_up", lambda s, inst: restarted.append(inst.name))
 
-    monkeypatch.setattr(host, "firewall", lambda s: None)
+    monkeypatch.setattr(host, "firewall", lambda s, reg: None)
 
     def tailscale_down(s, reg):
         raise CommandError("tailscale serve -> exit 1")
@@ -569,7 +569,7 @@ def test_a_member_of_a_missing_group_stops_apply_before_any_change(server, incus
     reg.instances["alice"] = Instance("alice", 9120, "local", state="pending", group="sales")
     reg.instances["bob"] = Instance("bob", 9121, "local", state="disabled", group="support")   # left alone
     changed = []
-    monkeypatch.setattr(host, "firewall", lambda s: changed.append("firewall"))
+    monkeypatch.setattr(host, "firewall", lambda s, reg: changed.append("firewall"))
     with pytest.raises(CommandError, match="alice is in the group sales, but .*groups/sales.toml is missing"):
         apply.apply(dataclasses.replace(S, groups={"support": {}}))
     assert changed == [] and not host.POLICIES.exists()

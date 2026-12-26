@@ -172,10 +172,11 @@ def due(s: Settings, *, dry_run: bool, manual: bool, now: bool, repo: str = host
 
 def install(s: Settings, inst: Instance, tag: str, commit: str) -> None:
     log(f"{inst.name}: Hermes {tag}")
-    instances.ensure_packages(inst.name, "thinny update --all")
-    instances.ensure_account(inst.name)
+    instances.ensure_system(inst, "thinny update --all")
     # Only new built-ins turn plugins on again: keep what users turned off.
     instances.install_hermes(s, inst.name, commit, enable=inst.built_ins != render.BUILT_INS)
+    if inst.pbx:
+        instances.ensure_phone_client(inst.name)
 
 
 def checkpoint(tag: str, commit: str, names: list[str]) -> None:

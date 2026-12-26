@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
-from . import host, purelymail, render, trace
+from . import host, pbx, purelymail, render, trace
 from .registry import Instance, Registry, RegistryError, validate_name
 from .settings import ACCESS_METHODS, Settings, check_terminal, group_file, instance_file, secret
 from .system import (INSTANCE_UID, STATE_DIR, CommandError, as_user, as_user_cmd, as_user_interactive, gateway_active,
@@ -419,7 +419,12 @@ def ensure_trace(name: str) -> None:
     ensure_device(name, "trace", "disk", f"source={path}", f"path={trace.IN_CONTAINER}", *READ_ONLY, "required=false")
 
 
-def ensure_packages(name: str, resume: str) -> None:
+def ensure_system(inst: Instance, resume: str) -> None:
+    ensure_packages(inst.name, resume, render.BASE_PACKAGES if inst.shared_pbx else render.PACKAGES)
+    ensure_account(inst.name, docker=not inst.shared_pbx)
+
+
+def ensure_packages(name: str, resume: str, packages: tuple[str, ...] = render.PACKAGES) -> None:
     """`resume`: the thinny command that goes on where this one stopped."""
     # Without a network apt does not fail, it retries for a very long time: find out first.
     for _ in range(3):
@@ -436,17 +441,18 @@ def ensure_packages(name: str, resume: str) -> None:
                            "let it through? See README, Prerequisites.")
     in_container(name, ["sh", "-c", 'export DEBIAN_FRONTEND=noninteractive && apt-get update -q --error-on=any && '
                         'apt-get install -y -q --no-install-recommends "$@" && apt-get clean',
-                        "sh", *render.PACKAGES], timeout=3600)
+                        "sh", *packages], timeout=3600)
 
 
-def ensure_account(name: str) -> None:
+def ensure_account(name: str, *, docker: bool) -> None:
     """The instance's account in its container: passwordless sudo, user manager kept running."""
     if in_container(name, ["id", "-u", name], check=False).returncode != 0:
         in_container(name, ["useradd", "--create-home", "--shell", "/bin/bash", "--uid", str(INSTANCE_UID),
                             "--groups", "sudo", name])
     # Docker's group means root in the container, which sudo gives them anyway. Added before their user
     # manager starts: it keeps the groups it started with.
-    in_container(name, ["usermod", "--append", "--groups", "docker", name])
+    if docker:
+        in_container(name, ["usermod", "--append", "--groups", "docker", name])
     in_container(name, ["sh", "-c", "cat > /etc/sudoers.d/thinny && chmod 440 /etc/sudoers.d/thinny"],
                  input=f"{name} ALL=(ALL) NOPASSWD:ALL\n")
     in_container(name, ["loginctl", "enable-linger", name])
@@ -672,9 +678,10 @@ def env_values(name: str) -> dict[str, str]:
     return values
 
 
-def set_env(name: str, values: dict[str, str]) -> None:
+def set_env(name: str, values: dict[str, str], *, remove: set[str] | None = None) -> None:
     """`values` in the instance's .env, in place of what it had for their keys."""
-    lines = [line for line in _env_lines(name) if line.partition("=")[0] not in values]
+    replaced = values.keys() | (remove or set())
+    lines = [line for line in _env_lines(name) if line.partition("=")[0] not in replaced]
     # Double-quoted with \ and " escaped: Hermes (python-dotenv) and the phone plugin's install script both read
     # a password with $, #, quotes or backslashes so. In single quotes, a closing backslash breaks dotenv.
     write_user_file(name, str(home(name) / ".env"), "\n".join(
@@ -896,7 +903,8 @@ def restart_all(s: Settings, instances: list[Instance], reg: Registry) -> None:
 
 def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = "", *, frontend: str | None = None,
         cpu: int | None = None, memory_mb: int | None = None, disk_gb: int | None = None,
-        phone: dict[str, str] | None = None, group: str | None = None, just_imported: bool = False) -> None:
+        phone: dict[str, str] | None = None, group: str | None = None, just_imported: bool = False,
+        shared_pbx: bool = False) -> None:
     """Add an instance, or finish one whose add stopped. `frontend`: None keeps the one it has (a new instance:
     the server's). `phone`: the settings of a phone line to connect. `group`: None keeps the one it has (a new
     instance: none). `just_imported`: it was moved here a moment ago, with the Hermes release this server runs."""
@@ -909,6 +917,9 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
     else:
         inst = reg.add(name, access, s.port_range)
         inst.frontend = s.frontend
+    inst.shared_pbx = inst.shared_pbx or shared_pbx
+    if inst.shared_pbx and phone:
+        raise CommandError("a shared PBX client cannot have a local SIP line")
     inst.access, inst.url = access, url if access == "url" else ""
     inst.frontend = frontend or inst.frontend
     inst.group = inst.group if group is None else group
@@ -921,8 +932,7 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
         ensure_container(s, inst, disk_gb)
         set_limits(name, cpu, memory_mb, disk_gb)
     with step(f"{name}: system packages"):
-        ensure_packages(name, f"thinny instance add {name}")
-        ensure_account(name)
+        ensure_system(inst, f"thinny instance add {name}")
     tag, commit = host.release() or host.first_release()
     # A resumed add repeats it: it may have stopped halfway, or an update here changed the release. A moved
     # instance gets it like an update: only new built-ins are turned on.
@@ -973,6 +983,8 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
     print(f"  Password: {password}   (shown once; reset with: thinny instance reset-password {name})" if password
           else "  Password: unchanged (reset with: thinny instance reset-password " + name + ")")
     _print_access_hint(s, inst)
+    if inst.shared_pbx:
+        print(f"Connect the shared phone line with: thinny pbx connect {name}")
     if inst.moved:
         print(f"Next: if {name} did not use {s.model_provider} before, sign it in: "
               f"thinny instance login {name}")
@@ -999,13 +1011,27 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
                   "<its user's address>")
 
 
+def ensure_phone_client(name: str) -> None:
+    """Hermes currently includes websockets in core. Check the actual environment after every rebuild."""
+    client = home(name) / "plugins/hermes-3310/pbx_client.py"
+    if as_user(name, ["test", "-f", str(client)], check=False).returncode:
+        raise CommandError(f"{name}: update the 3310 plugin first with thinny update --all")
+    check = "import websockets; raise SystemExit(not 14 <= int(websockets.__version__.split('.')[0]) < 17)"
+    if hermes_python(name, check, check=False).returncode:
+        raise CommandError(f"{name}: shared PBX needs websockets>=14,<17 in Hermes; run thinny update --all")
+
+
+def configure_voice(s: Settings, name: str) -> None:
+    config = {"platforms.phone.enabled": "true", "tts.provider": "piper", "tts.streaming.provider": "piper_stream",
+              "stt.provider": "openai", "stt.openai.model": "gpt-transcribe"}
+    set_config(s, name, config | (PHONE_CZECH if s.language == "cs" else {}))
+
+
 def connect_phone(s: Settings, name: str, phone: dict[str, str]) -> bool:
     """The phone line in the instance's .env and config, and its Asterisk, as hermes-3310's README sets them
     up; the gateway gets them when it restarts. True when the line registered with its SIP server."""
     set_env(name, phone)
-    config = {"platforms.phone.enabled": "true", "tts.provider": "piper", "tts.streaming.provider": "piper_stream",
-              "stt.provider": "openai", "stt.openai.model": "gpt-transcribe"}
-    set_config(s, name, config | (PHONE_CZECH if s.language == "cs" else {}))
+    configure_voice(s, name)
     as_user(name, [str(home(name) / "plugins/hermes-3310/install-asterisk.sh")], timeout=1800)
     for _ in range(20):
         if "Registered" in as_user(name, ["docker", "exec", "hermes-3310-asterisk", "asterisk", "-rx",
@@ -1261,6 +1287,11 @@ def disable(s: Settings, reg: Registry, name: str) -> None:
         return
     if inst.state == "removed":
         raise RegistryError(f"{name} is removed")
+    if inst.pbx:
+        try:
+            pbx.disconnect(s, reg, name, disabling=True)
+        except CommandError:
+            log(f"{name}: could not finish revoking the shared line; retry thinny pbx disconnect {name}")
     if container_state(name) is not None:
         stop(name)
     inst.state = "disabled"
@@ -1368,7 +1399,7 @@ def list_instances(reg: Registry, group: str | None = None) -> None:
         """Whether its gateway is active (None: a disabled or removed instance shows none), its disk use and size,
         and whether it has a phone line (as add or the Webapp sets one up)."""
         try:
-            phone = "yes" if env_values(inst.name).get("SIP_USER") else "-"
+            phone = "shared" if inst.pbx else "yes" if env_values(inst.name).get("SIP_USER") else "-"
         except CommandError:   # its users' .env, too large or not text
             phone = "?"
         return (None if inst.state in ("disabled", "removed") else gateway_active(inst.name), disk_use(inst.name),

@@ -14,7 +14,8 @@ from pathlib import Path
 CONFIG_TOML = Path("/etc/thinny/config.toml")
 # Tokens, which config.toml never holds, so that it is safe to show. Only root reads this file.
 SECRETS_ENV = CONFIG_TOML.parent / "secrets.env"
-SECRETS = ("THINNY_TELEGRAM_MANAGER_TOKEN", "THINNY_PURELYMAIL_API_TOKEN", "THINNY_BACKUP_PASSPHRASE")
+SECRETS = ("THINNY_TELEGRAM_MANAGER_TOKEN", "THINNY_PURELYMAIL_API_TOKEN", "THINNY_BACKUP_PASSPHRASE",
+           "THINNY_PBX_SIP_USER", "THINNY_PBX_SIP_PASSWORD")
 ACCESS_METHODS = ("lan", "tailscale", "url", "local")
 FRONTENDS = ("webapp", "webui")   # Hermes's built-in Webapp, or hermes-webui
 DASHBOARD_ACCESS = ("lan", "tailscale", "local")

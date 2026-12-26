@@ -129,10 +129,10 @@ def install_units(s: Settings) -> None:
     run(["/usr/lib/systemd/systemd-sysctl", str(SYSCTL_FILE)])  # as at boot; sysctl -p ignores "-"
 
 
-def firewall(s: Settings) -> None:
+def firewall(s: Settings, reg: Registry) -> None:
     """Load the containers' firewall table (incus.service loads the same file before it starts).
     Never restart nftables.service: on Debian that flushes every table, Tailscale's included."""
-    write_file(FIREWALL_FILE, render.firewall(s.network_interface, list(s.blocked_networks)))
+    write_file(FIREWALL_FILE, render.firewall(s.network_interface, list(s.blocked_networks), reg))
     run(["nft", "-c", "-f", str(FIREWALL_FILE)])
     run(["nft", "-f", str(FIREWALL_FILE)])
 
