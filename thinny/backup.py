@@ -472,10 +472,12 @@ def restore(s: Settings, reg: Registry, name: str, source: str | None = None) ->
     """Put the instance back as it was in a backup (by default, the newest): stop it, back up its state now (the way
     back), replace its container with the backup's, then finish it like a moved instance, at this server's Hermes
     release. RESTORE records each step, so a run again goes on where one stopped."""
+    inst = reg.get(name)
+    if inst.pbx:   # an older container (even a purged namesake) must not inherit the live route
+        raise CommandError(f"disconnect the shared line first: thinny pbx disconnect {name}")
     target(s)
     marker = unfinished(name)
     cleanup_snapshot()
-    inst = reg.get(name)
     if marker:
         if source and marker["archive"] not in (source, f"{source}.instance.{name}"):
             if source != marker.get("fallback") or marker["step"] != "replace" or marker["verified"]:
@@ -759,7 +761,7 @@ def restore_all(s: Settings, reg: Registry, source: str | None = None) -> None:
         raise CommandError(f"an unfinished restore from {marker['run']}; cannot switch to {source}")
     fresh = marker is None
     if fresh:
-        if reg.instances:
+        if reg.instances or reg.pbx_id:
             raise CommandError("this server has instances; restore --all is for a new one (restore them one by one)")
         names = archives(s)
         complete, _ = runs(names)

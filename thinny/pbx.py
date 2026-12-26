@@ -124,6 +124,16 @@ def route(reg: Registry, inst: Instance, phone: dict) -> dict:
     return result
 
 
+def client_env(name: str) -> dict:
+    env = instances.env_values(name)
+    if not env or any(re.match(r"\s*(?:export\s+)?SIP_", key) for key in env):
+        raise CommandError(f"{name}: need a readable .env without SIP settings")
+    if not system.as_user(name, ["test", "-e", str(instances.home(name) / "phone/asterisk/pjsip.conf")],
+                          check=False).returncode:
+        raise CommandError(f"{name}: already has local Asterisk settings")
+    return env
+
+
 def sync_client(s: Settings, inst: Instance, cert: str, phone: dict | None = None) -> None:
     name = inst.name
     ca = str(instances.home(name) / "pbx.crt")
@@ -131,18 +141,16 @@ def sync_client(s: Settings, inst: Instance, cert: str, phone: dict | None = Non
               "PHONE_HOME_NUMBER": inst.pbx.get("home_number", ""), "PHONE_PBX_INSTANCE": name,
               "PHONE_PBX_URL": f"wss://{PBX_IP}:{PBX_PORT}/phone", "PHONE_PBX_CA_FILE": ca,
               "PHONE_PBX_TOKEN": inst.pbx["token"]}
-    env = instances.env_values(name)
-    if not env or any(re.match(r"\s*(?:export\s+)?SIP_", key) for key in env):
-        raise CommandError(f"{name}: need a readable .env without SIP settings")
+    env = client_env(name)
     if any(env.get(k) != v for k, v in values.items()) or system.read_user_file(name, ca) != cert:
         instances.mark_restart([name])
+        if phone:
+            instances.configure_voice(instances.settings_for(s, inst), name)
         try:
             system.write_user_file(name, ca, cert)
             instances.set_env(name, values)
         except CommandError:
             raise CommandError(f"{name}: could not write private phone settings; retry thinny pbx connect {name}") from None
-        if phone:
-            instances.configure_voice(instances.settings_for(s, inst), name)
     if name in instances._pending():
         instances.start_or_restart_gateway(s, inst)
 
@@ -166,9 +174,7 @@ def change(s: Settings, reg: Registry, inst: Instance, new: dict) -> str:
 def connect(s: Settings, reg: Registry, name: str, phone: dict) -> None:
     inst = instances._active(reg, name)
     policy = route(reg, inst, phone)
-    env = instances.env_values(name)
-    if not env or any(re.match(r"\s*(?:export\s+)?SIP_", key) for key in env):
-        raise CommandError(f"{name}: need a readable .env without SIP settings")
+    client_env(name)
     instances.ensure_phone_client(name)
     cert = change(s, reg, inst, policy)
     sync_client(s, inst, cert, phone)
@@ -189,14 +195,14 @@ def disconnect(s: Settings, reg: Registry, name: str, *, disabling: bool = False
     if inst.pbx:
         change(s, reg, inst, {})
     if not disabling and inst.shared_pbx and inst.state == "active":
-        instances.mark_restart([name])
-        instances.set_config(instances.settings_for(s, inst), name, {"platforms.phone.enabled": "false"})
-        env = instances.env_values(name)
-        if not env:
-            raise CommandError(f"{name}: could not read .env")
-        instances.set_env(name, {}, remove={key for key in env if key.startswith("PHONE_PBX_")} |
-                          {"PHONE_PIN", "PHONE_ALLOWED_CALLERS", "PHONE_HOME_NUMBER"})
-        instances.start_or_restart_gateway(s, inst)
+        env = client_env(name)
+        keys = {key for key in env if key.startswith("PHONE_PBX_")}
+        if keys:
+            instances.mark_restart([name])
+            instances.set_config(instances.settings_for(s, inst), name, {"platforms.phone.enabled": "false"})
+            instances.set_env(name, {}, remove=keys | {"PHONE_PIN", "PHONE_ALLOWED_CALLERS", "PHONE_HOME_NUMBER"})
+        if name in instances._pending():
+            instances.start_or_restart_gateway(s, inst)
     print(f"{name} disconnected from the shared PBX")
 
 
@@ -209,7 +215,7 @@ def status(reg: Registry) -> int:
                           check=False, timeout=30)
     registered = not result.returncode and "Registered" in result.stdout.split()
     active = not in_container(PBX, ["systemctl", "is-active", "--quiet", pbx_guest.SERVICE], check=False).returncode
-    print(f"Shared PBX {PBX_IP}:{PBX_PORT}: SIP {'registered' if registered else 'not registered'}; "
-          f"gateway service {('active' if active else 'down') if clients else 'idle'}")
+    service = ("active" if active else "down") if clients else "idle"
+    print(f"Shared PBX {PBX_IP}:{PBX_PORT}: SIP {'registered' if registered else 'not registered'}; service {service}")
     print("Enrolled: " + (", ".join(clients) or "none (thinny pbx connect <name>)"))
     return int(not registered or bool(clients) and not active)

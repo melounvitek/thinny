@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from test_instances import S, incus  # noqa: F401 - the fake Incus fixture
 
-from thinny import checks, host, instances, move, pbx, pbx_guest, render, settings, system, update
+from thinny import backup, checks, host, instances, move, pbx, pbx_guest, render, settings, system, update
 from thinny.registry import Registry
 from thinny.system import CommandError
 
@@ -86,6 +86,8 @@ def server(tmp_path, monkeypatch, incus):
         if cmd[:3] == ["incus", "exec", render.PBX] and cmd[-2:] == ["-I", pbx.INSTALLER]:
             deployments.append(json.loads(input))
             return "public certificate\n", 0
+        if cmd[-1].endswith("/phone/asterisk/pjsip.conf") and "test" in cmd:
+            return "", int(cmd[-1] not in incus.containers[cmd[2]]["files"])
         if cmd[-3:] == ["asterisk", "-rx", "pjsip show registrations"]:
             return "sip-reg/sip:sip.odorik.cz sip-auth Registered (exp. 290s)\n", 0
         return original(cmd, input)
@@ -169,6 +171,11 @@ def test_deployment_uses_the_installer_and_starts_only_after_check(tmp_path, mon
     data["tokens"]["PBX_TOKEN_alice"] = "b" * 64
     pbx_guest.configure(data)
     assert "systemctl restart hermes-3310-pbx" in calls and not any("install-asterisk" in c for c in calls)
+    # Membership changes must never renew the certificate under other gateways.
+    data["sip"] = None
+    calls.clear()
+    pbx_guest.configure(data)
+    assert not any("openssl" in c for c in calls)
     data.update(instances={}, tokens={})
     pbx_guest.configure(data)
     assert "systemctl disable --now hermes-3310-pbx" in calls and not (home / "tokens.env").read_text()
@@ -265,15 +272,46 @@ def test_rotation_disconnect_and_disable_revoke_even_with_mixed_clients(clients,
     assert before["PBX_TOKEN_alice"] != after["PBX_TOKEN_alice"] == instances.env_values("alice")["PHONE_PBX_TOKEN"]
     with pytest.raises(CommandError, match="disconnect"):
         move.move(S, reg, ["alice"], "elsewhere")
+    monkeypatch.setattr(backup, "target", lambda s: None)
+    monkeypatch.setattr(backup, "unfinished", lambda *a: None)
+    monkeypatch.setattr(backup, "cleanup_snapshot", lambda: None)
+    monkeypatch.setattr(backup, "archives", lambda s: pytest.fail("must refuse before contacting backup machine"))
+    with pytest.raises(CommandError, match="disconnect"):
+        backup.restore(S, reg, "alice")
     pbx.disconnect(S, reg, "alice")
     assert "alice" not in deployments[-1]["instances"] and not reg.get("alice").pbx
     assert "thinny-9120" not in host.FIREWALL_FILE.read_text()
     assert not any(key.startswith("PHONE_") for key in instances.env_values("alice"))
     assert instances.env_values("alice")["VOICE_TOOLS_OPENAI_KEY"] == "voice-test-key"
+    incus.calls.clear()
+    pbx.disconnect(S, reg, "alice")
+    assert not incus.ran("hermes gateway restart")
     instances.disable(S, reg, "bob-b")
     assert not deployments[-1]["tokens"] and not deployments[-1]["instances"]
     assert "tcp dport 9443 accept" not in host.FIREWALL_FILE.read_text()
     assert not reg.get("bob-b").pbx
+
+
+def test_a_failed_voice_setup_can_be_retried_without_reissuing_a_secret(clients, monkeypatch, incus):
+    reg, deployments = clients
+    with monkeypatch.context() as patch:
+        def fail(*a):
+            raise CommandError("voice failed")
+        patch.setattr(instances, "configure_voice", fail)
+        with pytest.raises(CommandError, match="voice failed"):
+            pbx.connect(S, reg, "alice", ALICE)
+    pbx.connect(S, reg, "alice", ALICE)
+    assert deployments[-2]["tokens"] == deployments[-1]["tokens"]
+    assert incus.containers["alice"]["hermes_config"]["platforms.phone.enabled"] == "true"
+    assert incus.ran("hermes gateway restart")
+
+
+def test_a_previous_local_asterisk_is_not_silently_adopted(clients, incus):
+    reg, deployments = clients
+    incus.containers["offline"]["files"]["/home/offline/.hermes/phone/asterisk/pjsip.conf"] = "local"
+    with pytest.raises(CommandError, match="Asterisk"):
+        pbx.connect(S, reg, "offline", ALICE)
+    assert len(deployments) == 1
 
 
 def test_server_failure_never_enrolls_or_discloses_a_token(clients, incus, monkeypatch):

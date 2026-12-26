@@ -37,17 +37,14 @@ def write(path, text):
     os.replace(f.name, path)
 
 
-def certificate(address):
-    cert, key = HOME / "cert.pem", HOME / "key.pem"
-    if not key.exists() or run("openssl", "x509", "-in", cert, "-checkend", "2592000", "-noout", check=False).returncode:
-        as_pbx("openssl", "req", "-x509", "-newkey", "rsa:3072", "-nodes", "-days", "365", "-subj", "/CN=thinny-pbx",
-               "-addext", f"subjectAltName=IP:{address}", "-addext", "basicConstraints=critical,CA:FALSE",
-               "-keyout", key, "-out", cert)
-    return cert, key
-
-
 def configure(data):
-    cert, key = certificate(data["bind"])
+    cert, key = HOME / "cert.pem", HOME / "key.pem"
+    # Only setup distributes a renewed certificate to every gateway.
+    if data.get("sip") and (not key.exists() or run("openssl", "x509", "-in", cert, "-checkend", "2592000",
+                                                   "-noout", check=False).returncode):
+        as_pbx("openssl", "req", "-x509", "-newkey", "rsa:3072", "-nodes", "-days", "365", "-subj", "/CN=thinny-pbx",
+               "-addext", f"subjectAltName=IP:{data['bind']}", "-addext", "basicConstraints=critical,CA:FALSE",
+               "-keyout", key, "-out", cert)
     config = {k: data[k] for k in ("bind", "port", "instances")}
     config.update(cert=str(cert), key=str(key), audiosocket_port=9094)
     policy = json.dumps(config, sort_keys=True) + "\n"
