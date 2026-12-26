@@ -37,6 +37,20 @@ def write(path, text):
     os.replace(f.name, path)
 
 
+def menu_voice():
+    python = SERVER[0]
+    run(python, "-m", "pip", "install", "--disable-pip-version-check", "piper-tts>=1.3,<2", "numpy")
+    voice = HOME / "voices/cs_CZ-jirka-medium.onnx"
+    files = (voice, voice.with_suffix(".onnx.json"))
+    if not all(path.is_file() and path.stat().st_size for path in files):
+        # Piper writes directly to its destination. Never reuse an interrupted download.
+        staging = voice.parent / ".download"
+        as_pbx(python, "-m", "piper.download_voices", voice.stem, "--download-dir", staging, "--force-redownload")
+        for path in files:
+            (staging / path.name).replace(path)
+    return str(voice)
+
+
 def configure(data):
     # Membership can change between a thinny update and the next PBX setup.
     revision = subprocess.check_output(["git", "-C", ROOT, "rev-parse", "HEAD"], text=True).strip()
@@ -49,6 +63,9 @@ def configure(data):
                "-keyout", key, "-out", cert)
     config = {k: data[k] for k in ("bind", "port", "instances")}
     config.update(cert=str(cert), key=str(key), audiosocket_port=9094)
+    # The host includes labels only for instances that share a caller.
+    if any("menu_label" in route for route in config["instances"].values()):
+        config["menu_voice"] = menu_voice()
     policy = json.dumps(config, sort_keys=True) + "\n"
     tokens = "".join(f"{name}={value}\n" for name, value in sorted(data["tokens"].items()))
     if config["instances"]:
