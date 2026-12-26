@@ -1,5 +1,8 @@
 import json
+import os
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from test_instances import S, incus  # noqa: F401 - the fake Incus fixture
@@ -281,3 +284,38 @@ def test_server_failure_never_enrolls_or_discloses_a_token(clients, incus, monke
     assert not reg.get("alice").pbx and "PBX_TOKEN" not in str(failure.value)
     assert "PHONE_PBX_TOKEN" not in instances.env_values("alice")
     assert "thinny-9120" not in host.FIREWALL_FILE.read_text()
+
+
+@pytest.mark.skipif(not os.getenv("THINNY_3310_CHECKOUT"), reason="needs a local shared-PBX 3310 checkout")
+def test_real_3310_config_tls_and_asterisk_render_only(clients, tmp_path, monkeypatch):
+    """Use a trusted checkout, openssl, envsubst and websockets. No Incus, daemon, provider or phone."""
+    reg, deployments = clients
+    pbx.connect(S, reg, "alice", ALICE)
+    pbx.connect(S, reg, "bob-b", BOB)
+    pbx.setup(S, reg)
+    root = Path(os.environ["THINNY_3310_CHECKOUT"]).resolve()
+    home = tmp_path / "private"
+    home.mkdir(mode=0o700)
+    monkeypatch.setattr(pbx_guest, "HOME", home)
+    monkeypatch.setattr(pbx_guest, "ROOT", root)
+    monkeypatch.setattr(pbx_guest, "SERVER", (sys.executable, root / "pbx_server.py", "--config"))
+    monkeypatch.setattr(pbx_guest, "UNIT", tmp_path / "pbx.service")
+    env = {"PATH": os.environ["PATH"], "HOME": str(home), "HERMES_HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1",
+           "PYTHONPATH": os.getenv("PYTHONPATH", "")}
+
+    def as_user(*cmd, tokens=None, docker=False):
+        if docker:
+            assert cmd[0] == root / "install-asterisk.sh"
+            cmd = (*cmd, "--render-only")
+        subprocess.run(cmd, check=True, env=env | (tokens or {}), cwd=home, stdout=subprocess.DEVNULL)
+    monkeypatch.setattr(pbx_guest, "as_pbx", as_user)
+    monkeypatch.setattr(pbx_guest, "run", lambda *cmd: None)  # chown/systemctl
+    cert = pbx_guest.configure(deployments[-1])
+    assert cert == (home / "cert.pem").read_text()
+    subprocess.run(["openssl", "verify", "-CAfile", home / "cert.pem", "-verify_ip", render.PBX_IP,
+                    home / "cert.pem"], check=True)
+    tokens = dict(line.split("=", 1) for line in (home / "tokens.env").read_text().splitlines())
+    as_user(*pbx_guest.SERVER, home / "pbx.json", "--check", tokens=tokens)
+    asterisk = home / "phone/asterisk"
+    assert "bind=10.78.1.1:5071" in (asterisk / "pjsip.conf").read_text()
+    assert "127.0.0.1:9094" in (asterisk / "extensions.conf").read_text()
