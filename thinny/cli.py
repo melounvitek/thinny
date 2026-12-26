@@ -14,7 +14,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import (apply, backup, checks, dashboard, export, host, instances, mail, move, settings, system, telegram, trace,
+from . import (apply, backup, checks, dashboard, export, host, instances, mail, move, pbx, settings, system, telegram, trace,
                uninstall, update)
 from .registry import Registry, RegistryError, validate_name
 from .settings import SettingsError, load
@@ -113,6 +113,10 @@ def main(argv: list[str] | None = None) -> int:
     edt.add_argument("--secrets", action="store_true",
                      help="the tokens instead, /etc/thinny/secrets.env (commands read them when they need them)")
     cfg.add_parser("apply", help="bring the server in line with config.toml after editing it")
+    line = sub.add_parser("pbx", help="optional private shared phone line")
+    line = line.add_subparsers(dest="action", required=True, metavar="action")
+    line.add_parser("setup", help="provision or reconcile the shared PBX in its own Incus container")
+    line.add_parser("status", help="shared PBX service, SIP registration and enrolled instances")
     inst = sub.add_parser("instance", help="instances, one container each")
     inst = inst.add_subparsers(dest="action", required=True, metavar="action")
     inst.add_parser("list", help="instances, URLs, gateway state, CPU, RAM and disk use, mailboxes and phone lines") \
@@ -221,7 +225,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("trace")  # without help, so not listed: thinny-trace.service runs it
     sub.add_parser("metrics")  # without help, so not listed: thinny-metrics.timer runs it
     sub.add_parser("firewall-check")  # without help, so not listed: thinny-firewall.timer runs it
-    for commands in (sub, cfg, inst, grp, bkp):   # listed alphabetically in help
+    for commands in (sub, cfg, inst, grp, bkp, line):   # listed alphabetically in help
         commands._choices_actions.sort(key=lambda action: action.dest)
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["complete"]:   # not listed: the bash completion runs it, as whoever presses Tab
@@ -329,6 +333,10 @@ def main(argv: list[str] | None = None) -> int:
             reg = Registry.load()
             if command == "setup":
                 apply.setup(s)
+            elif command == "pbx setup":
+                pbx.setup(s, reg)
+            elif command == "pbx status":
+                return pbx.status(reg)
             elif command == "config apply":
                 apply.apply(s)
             elif command == "update":

@@ -940,7 +940,7 @@ def tab(capsys, *words):
 
 
 @pytest.mark.parametrize("words, offered", [
-    ([""], ["backup", "config", "doctor", "init", "instance", "setup", "status", "uninstall", "update"]),   # not trace
+    ([""], ["backup", "config", "doctor", "init", "instance", "pbx", "setup", "status", "uninstall", "update"]),   # not trace
     (["instance", "re"], ["remove", "reset-password", "resize", "restart"]),                      # not receive
     (["instance", "e"], ["email", "export"]),
     (["backup", ""], ["init", "list", "restore"]),
