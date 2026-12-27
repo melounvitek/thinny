@@ -1000,6 +1000,11 @@ def test_tab_completes_the_names_of_instances_for_root(monkeypatch, capsys):
                     "bob": Instance("bob", 9121, "local", state="disabled"),
                     "carol": Instance("carol", 9122, "local", state="removed")})
     monkeypatch.setattr(Registry, "load", classmethod(lambda cls, path=None: reg))
+    reg.remotes["jb-hermes"] = {"token": "test-secret"}
+    assert tab(capsys, "pbx", "invite", "") == []
+    assert tab(capsys, "pbx", "export", "") == ["jb-hermes"]
+    for action in ("rotate", "disconnect"):
+        assert tab(capsys, "pbx", action, "") == ["alice", "bob", "jb-hermes"]
     assert tab(capsys, "instance", "login", "") == ["alice", "bob"]
     assert tab(capsys, "instance", "resize", "--cpu", "4", "") == ["alice", "bob"]
     assert tab(capsys, "instance", "usage", "") == ["alice", "bob"]

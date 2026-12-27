@@ -541,7 +541,7 @@ def test_setup_migrates_all_local_gateways_and_names_remote_trust_refreshes(clie
     with pytest.raises(CommandError, match="allow-remote"):
         pbx.setup(S, reg)
     assert deployments[-1]["remote"]
-    assert "refresh PBX trust (thinny pbx export): jb-hermes" in capsys.readouterr().err
+    assert "refresh PBX invitation (thinny pbx export): jb-hermes" in capsys.readouterr().err
 
 
 def test_one_broken_client_cannot_block_certificate_renewal_for_another(clients, incus):

@@ -5,7 +5,7 @@ import os
 import pytest
 from test_pbx import ALICE, S, clients, incus, server  # noqa: F401 - fake Incus and shared PBX
 
-from thinny import host, pbx, render, system
+from thinny import host, instances, pbx, render, system
 from thinny.registry import RegistryError
 from thinny.system import CommandError
 
@@ -29,11 +29,11 @@ def tailnet(clients, incus, monkeypatch, tmp_path):
             if "test" in cmd and cmd[-1].endswith("/restart"):
                 return "", int(getattr(incus, "pending", False))
             if "openssl" in cmd and "-verify_ip" in cmd:
-                return "", int(getattr(incus, "missing_san", False))
+                return "", int(cmd[-2] == getattr(incus, "missing_san", None))
             if "openssl" in cmd and "-outform" in cmd:
                 return getattr(incus, "public_cert", CERT), 0
             if cmd[-2:] == ["rev-parse", "HEAD"]:
-                return pbx.PIN, 0
+                return getattr(incus, "revision", pbx.PIN), 0
             if cmd[-2:] == ["-I", pbx.INSTALLER]:
                 original(cmd, input)
                 return getattr(incus, "public_cert", CERT), int(getattr(incus, "reject", False))
@@ -41,7 +41,7 @@ def tailnet(clients, incus, monkeypatch, tmp_path):
             return getattr(incus, "listeners", ""), 0
         if cmd[:2] == ["tailscale", "serve"]:
             if cmd[2:] == ["status", "--json"]:
-                return json.dumps(serve), 0
+                return getattr(incus, "serve_json", json.dumps(serve)), 0
             if cmd[2:] == ["--bg", "--tcp=9443", "tcp://127.0.0.1:9443"]:
                 serve["TCP"]["9443"] = FORWARD
             elif cmd[2:] == ["--tcp=9443", "off"]:
@@ -56,6 +56,12 @@ def tailnet(clients, incus, monkeypatch, tmp_path):
 
     monkeypatch.setattr(incus, "answer", answer)
     return status, serve, incus.containers[render.PBX]["devices"]
+
+
+@pytest.mark.parametrize("empty", ["", "null", "{}"])
+def test_no_existing_serve_config(clients, tailnet, incus, empty):
+    incus.serve_json = empty
+    assert pbx.preflight(S, clients[0]) == IP
 
 
 def test_publish_and_reconcile_only_raw_private_tcp_on_the_owned_pbx(clients, tailnet, incus):
@@ -151,7 +157,7 @@ def test_invite_is_a_private_inbound_only_contract_and_export_does_not_rotate(cl
     assert "refresh" not in capsys.readouterr().err
     incus.public_cert = CERT.replace("Y2VydA==", "bmV3")
     pbx.setup(S, reg)
-    assert "refresh PBX trust (thinny pbx export): jb-hermes" in capsys.readouterr().err
+    assert "refresh PBX invitation (thinny pbx export): jb-hermes" in capsys.readouterr().err
     before = len(deployments)
     pbx.invite(S, reg, "jb-hermes", tmp_path / "export")
     assert len(deployments) == before
@@ -161,7 +167,8 @@ def test_invite_is_a_private_inbound_only_contract_and_export_does_not_rotate(cl
     assert token not in repr(incus.calls) + system.LOG_FILE.read_text() + repr(capsys.readouterr())
 
 
-@pytest.mark.parametrize("problem", ["label", "id", "local", "pbx", "exists", "symlink", "san", "rejected", "private"])
+@pytest.mark.parametrize("problem", ["label", "id", "local", "pbx", "exists", "symlink", "rejected", "private",
+                                     "checkout", "127.0.0.1", render.PBX_IP])
 def test_refuse_unsafe_invites_before_issuing_credentials(clients, tailnet, tmp_path, incus, problem):
     reg, _ = clients
     path = tmp_path / "invite"
@@ -171,7 +178,9 @@ def test_refuse_unsafe_invites_before_issuing_credentials(clients, tailnet, tmp_
         path.symlink_to(tmp_path / "missing")
     if problem == "private":
         incus.public_cert = CERT + "-----BEGIN PRIVATE KEY-----\nsecret"
-    incus.missing_san = problem == "san"
+    incus.missing_san = problem
+    if problem == "checkout":  # setup checked out a new pin but failed before updating the stamp
+        incus.revision = "different"
     incus.reject = problem == "rejected"
     name = {"id": "bob_b", "local": "offline", "pbx": render.PBX}.get(problem, "jb-hermes")
     with pytest.raises((CommandError, RegistryError)):
@@ -204,7 +213,40 @@ def test_interrupted_deploy_and_output_race_do_not_issue_or_overwrite(clients, t
     assert json.loads((tmp_path / "recovered").read_text())["token"] == token
 
 
-def test_interrupted_rotation_cannot_restore_an_old_credential(clients, tailnet, tmp_path, incus):
+def test_changed_node_requires_new_acl_confirmation_and_export_but_does_not_block_cleanup(clients, tailnet, tmp_path, capsys):
+    reg, _ = clients
+    status, serve, devices = tailnet
+    invite(reg, tmp_path / "invite")
+    status["Self"]["TailscaleIPs"] = ["100.80.1.6"]
+    with pytest.raises(CommandError, match="allow-remote"):
+        pbx.setup(S, reg)
+    capsys.readouterr()
+    pbx.setup(S, reg, allow_remote=True)
+    assert "export): jb-hermes" in capsys.readouterr().err
+    pbx.invite(S, reg, "jb-hermes", tmp_path / "new")
+    assert json.loads((tmp_path / "new").read_text())["server_ip"] == "100.80.1.6"
+    status["Self"]["TailscaleIPs"] = ["100.80.1.7"]
+    pbx.disconnect(S, reg, "jb-hermes")
+    assert not reg.pbx_ip and "9443" not in serve["TCP"] and "remote" not in devices
+
+
+def test_broken_local_gateway_does_not_block_remote_recovery_or_cleanup(clients, tailnet, tmp_path):
+    reg, _ = clients
+    _, serve, devices = tailnet
+    pbx.connect(S, reg, "alice", ALICE, menu_label="Alice")
+    invite(reg, tmp_path / "invite")
+    instances.set_env("alice", {"SIP_USER": "x"})
+    pbx.unpublish(reg)
+    with pytest.raises(CommandError, match="alice"):
+        pbx.setup(S, reg)
+    assert "9443" in serve["TCP"] and "remote" in devices
+    reg.remotes.clear()
+    with pytest.raises(CommandError, match="alice"):
+        pbx.setup(S, reg)
+    assert not reg.pbx_ip and "9443" not in serve["TCP"] and "remote" not in devices
+
+
+def test_interrupted_rotation_cannot_restore_an_old_credential(clients, tailnet, tmp_path, incus, capsys):
     reg, deployments = clients
     _, serve, devices = tailnet
     info = invite(reg, tmp_path / "invite")
@@ -215,7 +257,9 @@ def test_interrupted_rotation_cannot_restore_an_old_credential(clients, tailnet,
     with pytest.raises(CommandError, match="setup"):
         pbx.invite(S, reg, "jb-hermes", tmp_path / "stale")
     incus.reject = False
+    capsys.readouterr()
     pbx.setup(S, reg)
+    assert "export): jb-hermes" in capsys.readouterr().err
     assert info["token"] not in deployments[-1]["tokens"].values()
     assert "remote" in devices and "9443" in serve["TCP"]
 

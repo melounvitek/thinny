@@ -34,19 +34,23 @@ LOOPBACK = f"127.0.0.1:{PBX_PORT}"
 PROXY = {"type": "proxy", "bind": "host", "listen": f"tcp:{LOOPBACK}", "connect": f"tcp:{PBX_IP}:{PBX_PORT}"}
 
 
-def endpoint(reg: Registry) -> tuple[str, bool]:
+def endpoint(reg: Registry, *, allow_change: bool = False) -> tuple[str, bool]:
     """The local node's tail IPv4 and whether our exact private TCP forward is installed."""
     status = host.tailscale_status() or {}
     addresses = (status.get("Self") or {}).get("TailscaleIPs") or []
     try:
-        ips = [ip for ip in addresses if isinstance(ip, str) and ipaddress.ip_address(ip) in ipaddress.ip_network("100.64.0.0/10")]
+        network = ipaddress.ip_network("100.64.0.0/10")
+        ips = [ip for ip in addresses if isinstance(ip, str) and ipaddress.ip_address(ip) in network]
     except ValueError:
         ips = []
-    if len(ips) != 1 or reg.pbx_ip and reg.pbx_ip != ips[0]:
-        raise CommandError("need Tailscale running on this server with its expected tailnet IPv4")
+    if len(ips) != 1:
+        raise CommandError("install and start Tailscale with a tailnet IPv4 to verify private PBX access")
+    if reg.pbx_ip and reg.pbx_ip != ips[0] and not allow_change:
+        raise CommandError("tailnet IPv4 changed; verify the new ACL, then run thinny pbx setup --allow-remote")
     port = str(PBX_PORT)
     try:
-        config = json.loads(system.run(["tailscale", "serve", "status", "--json"]).stdout)
+        out = system.run(["tailscale", "serve", "status", "--json"]).stdout.strip()
+        config = {} if out in ("", "null") else json.loads(out)
         tcp = config.get("TCP") or {}
         served = port in tcp
         if served and (not reg.pbx_ip or tcp[port] != {"TCPForward": LOOPBACK}):
@@ -71,11 +75,11 @@ def proxy_installed(reg: Registry) -> bool:
     return device is not None
 
 
-def preflight(s: Settings, reg: Registry) -> str:
+def preflight(s: Settings, reg: Registry, *, allow_change: bool = False) -> str:
     host.check_pbx_port(s, reg)
     if owned(reg) != "RUNNING":
         raise CommandError("run thinny pbx setup first")
-    ip, _ = endpoint(reg)
+    ip, _ = endpoint(reg, allow_change=allow_change)
     if not proxy_installed(reg):
         listeners = system.run(["ss", "-Hltn", "sport", "=", f":{PBX_PORT}"]).stdout
         if any(line.split()[3] in (LOOPBACK, f"0.0.0.0:{PBX_PORT}", f"*:{PBX_PORT}") for line in listeners.splitlines()):
@@ -101,9 +105,9 @@ def publish(s: Settings, reg: Registry) -> None:
 def unpublish(reg: Registry) -> None:
     # Even during a tailscaled outage, remove the persistent proxy before the guest can boot with stale tokens.
     try:
-        if endpoint(reg)[1]:
+        if endpoint(reg, allow_change=True)[1]:
             system.run(["tailscale", "serve", f"--tcp={PBX_PORT}", "off"])
-            if endpoint(reg)[1]:
+            if endpoint(reg, allow_change=True)[1]:
                 raise CommandError("could not remove the private PBX forward")
     finally:
         if owned(reg) and proxy_installed(reg):
@@ -203,10 +207,6 @@ def setup(s: Settings, reg: Registry, *, allow_remote: bool = False) -> None:
         ''', "sh", str(pbx_guest.HOME), str(pbx_guest.ROOT), REPO, PIN, INSTALLER],
                      input=Path(pbx_guest.__file__).read_text(), timeout=1800)
         cert = deploy(reg, sip, caller_id, allow_remote=allow_remote)
-    trust = hashlib.sha256(cert.encode()).hexdigest()
-    stale = [name for name, policy in reg.remotes.items() if policy.get("trust") != trust]
-    if stale:
-        system.log("Remote admins must refresh PBX trust (thinny pbx export): " + ", ".join(stale))
     failed = []
     for inst in reg.current():
         if inst.state == "active" and inst.pbx:
@@ -214,16 +214,24 @@ def setup(s: Settings, reg: Registry, *, allow_remote: bool = False) -> None:
                 sync_client(s, inst, cert)
             except Exception:  # an untrusted gateway must not block certificate renewal for the others
                 failed.append(inst.name)
+    if reg.remotes and allow_remote:
+        ip = preflight(s, reg, allow_change=True)
+        if ip != reg.pbx_ip:
+            reg.pbx_ip = ip
+            for policy in reg.remotes.values():
+                policy.pop("trust", None)
+            reg.save()
+    trust = hashlib.sha256(cert.encode()).hexdigest()
+    stale = [name for name, policy in reg.remotes.items() if policy.get("trust") != trust]
+    if stale:
+        system.log("Remote admins must refresh PBX invitation (thinny pbx export): " + ", ".join(stale))
+    if reg.remotes and not reg.pbx_ip:
+        raise CommandError("verify the restored server's tailnet ACL, then run thinny pbx setup --allow-remote")
+    if reg.pbx_ip:
+        reconcile_remote(s, reg)
     if failed:
         raise CommandError(f"PBX provisioned but could not sync {', '.join(failed)}; check their .env and gateways, "
                            "then retry thinny pbx setup")
-    if reg.remotes and not reg.pbx_ip:
-        if not allow_remote:
-            raise CommandError("verify the restored server's tailnet ACL, then run thinny pbx setup --allow-remote")
-        reg.pbx_ip = preflight(s, reg)
-        reg.save()
-    if reg.pbx_ip:
-        reconcile_remote(s, reg)
     print("Shared PBX provisioned. Check registration with: thinny pbx status")
 
 
@@ -345,7 +353,6 @@ def invite(s: Settings, reg: Registry, name: str, output: Path, *, callers: str 
     try:
         # Publish only a complete private file. link, unlike replace, cannot clobber even a dangling symlink.
         with tempfile.NamedTemporaryFile(dir=output.parent, mode="w") as f:
-            os.fchmod(f.fileno(), 0o600)
             json.dump(data, f)
             f.write("\n")
             f.flush()
@@ -376,6 +383,7 @@ def revoke(s: Settings, reg: Registry, name: str, *, replace: bool) -> None:
             cleanup_error = e
     if replace:
         reg.remotes[name]["token"] = secrets.token_hex(32)
+        reg.remotes[name].pop("trust", None)
     else:
         del reg.remotes[name]
     reg.save()

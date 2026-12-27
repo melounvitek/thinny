@@ -82,10 +82,14 @@ def complete(parser: argparse.ArgumentParser, words: list[str]) -> list[str]:
         offered = []
         if argument and argument.choices:
             offered = argument.choices
-        elif argument and argument.dest in ("name", "names", "instance") and parser.prog != "thinny instance add" \
-                and os.geteuid() == 0:   # add takes a new name
-            offered = [inst.name for inst in Registry.load().instances.values()
-                       if inst.state != "removed" or "--purge" in before]
+        elif argument and argument.dest in ("name", "names", "instance") and os.geteuid() == 0:
+            if parser.prog in ("thinny instance add", "thinny pbx invite"):
+                return []  # new names
+            reg = Registry.load()
+            if parser.prog != "thinny pbx export":
+                offered = [inst.name for inst in reg.instances.values() if inst.state != "removed" or "--purge" in before]
+            if parser.prog in ("thinny pbx export", "thinny pbx rotate", "thinny pbx disconnect"):
+                offered.extend(reg.remotes)
     return [word for word in offered if word.startswith(typed)]
 
 

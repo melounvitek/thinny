@@ -588,7 +588,10 @@ thinny pbx disconnect jb-hermes  # revoke without the gateway; last removal clos
 - If interrupted or offline, check `pbx status`, retry `pbx setup` with Tailscale running before
   using the line and verify the resulting enrollments. Revocation can temporarily disconnect **all**
   remotes. If enrollment was saved without a file, use `export`. After a full restore recheck the ACL
-  before `pbx setup --allow-remote`; rotate restored credentials.
+  before `pbx setup --allow-remote`; rotate restored credentials. After a tail IP change, check
+  the new ACL, repeat `pbx setup --allow-remote` and export for every remote again. Remove the
+  forward before switching tailnets or uninstalling Tailscale. If Tailscale is missing, reinstall
+  and start it for cleanup: removing the CLI alone doesn't remove persistent Serve settings.
 - Disconnect all remotes and finish cleanup **before downgrading**. While remote state exists the
   registry uses a wrapper that prevents older versions from silently discarding it.
 
