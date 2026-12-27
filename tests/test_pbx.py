@@ -649,6 +649,8 @@ def test_real_3310_config_tls_and_asterisk_render_only(clients, tmp_path, monkey
     if not menu:
         monkeypatch.setenv("THINNY_PBX_CALLER_ID", "00")
     pbx.setup(S, reg)
+    reg.remotes["jb-hermes"] = {"allowed_callers": ["420777000444"], "menu_label": "Jana", "token": "d" * 64}
+    pbx.deploy(reg, deployments[-1]["sip"], deployments[-1]["caller_id"])
     root = Path(os.environ["THINNY_3310_CHECKOUT"]).resolve()
     home = tmp_path / "private"
     home.mkdir(mode=0o700)
@@ -672,8 +674,8 @@ def test_real_3310_config_tls_and_asterisk_render_only(clients, tmp_path, monkey
     monkeypatch.setattr(pbx_guest, "run", lambda *cmd: None)  # chown/systemctl
     cert = pbx_guest.configure(deployments[-1])
     assert cert == (home / "cert.pem").read_text()
-    subprocess.run(["openssl", "verify", "-CAfile", home / "cert.pem", "-verify_ip", render.PBX_IP,
-                    home / "cert.pem"], check=True)
+    for ip in (render.PBX_IP, "127.0.0.1"):
+        subprocess.run(["openssl", "verify", "-CAfile", home / "cert.pem", "-verify_ip", ip, home / "cert.pem"], check=True)
     tokens = dict(line.split("=", 1) for line in (home / "tokens.env").read_text().splitlines())
     as_user(*pbx_guest.SERVER, home / "pbx.json", "--check", tokens=tokens)
     # Render a request away from any outgoing spool, using the broker's checked policy.
@@ -693,6 +695,22 @@ write_call_file(Path('preview.call'), 'preview', config.homes['alice'], config.c
     assert "bind=10.78.1.1:5071" in (asterisk / "pjsip.conf").read_text()
     assert "127.0.0.1:9094" in (asterisk / "extensions.conf").read_text()
     original = (home / "pbx.json").read_text()
+    # Check the real keypad policy even on machines without a local Piper model. No speech or call.
+    reg.remotes["jb-hermes"]["allowed_callers"] = ["420777000111"]
+    pbx.deploy(reg)
+    shared = json.loads(original) | {"instances": deployments[-1]["instances"], "menu_voice": str(home / "voice.onnx")}
+    (home / "shared.json").write_text(json.dumps(shared))
+    as_user(sys.executable, "-c", """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from pbx_config import load_config
+config = load_config(Path('shared.json'))
+choices = ('alice', 'bob-b', 'jb-hermes') if 'bob-b' in config.labels else ('alice', 'jb-hermes')
+assert config.matches('777000111') == choices
+assert 'jb-hermes' not in config.homes and config.labels['jb-hermes'] == 'Jana'
+""", root, tokens=tokens)
+    reg.remotes["jb-hermes"]["allowed_callers"] = ["420777000444"]
     pbx.deploy(reg)  # route change, not setup
     # The same international number on two instances is valid; a second meaning for its
     # domestic alias, or two spellings in one allow-list, must not replace the live policy.

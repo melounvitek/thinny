@@ -1,5 +1,6 @@
 import dataclasses
 import json
+import os
 
 import pytest
 from test_pbx import ALICE, S, clients, incus, server  # noqa: F401 - fake Incus and shared PBX
@@ -25,6 +26,8 @@ def tailnet(clients, incus, monkeypatch, tmp_path):
 
     def answer(cmd, input=None):
         if cmd[:3] == ["incus", "exec", render.PBX]:
+            if "test" in cmd and cmd[-1].endswith("/restart"):
+                return "", int(getattr(incus, "pending", False))
             if "openssl" in cmd and "-verify_ip" in cmd:
                 return "", int(getattr(incus, "missing_san", False))
             if "openssl" in cmd and "-outform" in cmd:
@@ -176,6 +179,45 @@ def test_refuse_unsafe_invites_before_issuing_credentials(clients, tailnet, tmp_
     assert not reg.remotes and not reg.pbx_ip and not incus.ran("serve --bg")
     assert path.read_text() == "keep" if problem == "exists" else not path.exists()
     assert not (tmp_path / "missing").exists()
+
+
+def test_interrupted_deploy_and_output_race_do_not_issue_or_overwrite(clients, tailnet, tmp_path, incus, monkeypatch):
+    reg, _ = clients
+    incus.pending = True
+    with pytest.raises(CommandError, match="setup"):
+        invite(reg, tmp_path / "new")
+    assert not reg.remotes
+    incus.pending = False
+    link = os.link
+
+    def race(src, dst):
+        dst.write_text("keep")
+        link(src, dst)
+
+    monkeypatch.setattr(os, "link", race)
+    with pytest.raises(CommandError, match="export"):
+        invite(reg, tmp_path / "race")
+    assert (tmp_path / "race").read_text() == "keep"
+    token = reg.remotes["jb-hermes"]["token"]
+    monkeypatch.setattr(os, "link", link)
+    pbx.invite(S, reg, "jb-hermes", tmp_path / "recovered")
+    assert json.loads((tmp_path / "recovered").read_text())["token"] == token
+
+
+def test_interrupted_rotation_cannot_restore_an_old_credential(clients, tailnet, tmp_path, incus):
+    reg, deployments = clients
+    _, serve, devices = tailnet
+    info = invite(reg, tmp_path / "invite")
+    incus.reject = True
+    with pytest.raises(CommandError, match="setup"):
+        pbx.rotate(S, reg, "jb-hermes")
+    assert "remote" not in devices and "9443" not in serve["TCP"]
+    with pytest.raises(CommandError, match="setup"):
+        pbx.invite(S, reg, "jb-hermes", tmp_path / "stale")
+    incus.reject = False
+    pbx.setup(S, reg)
+    assert info["token"] not in deployments[-1]["tokens"].values()
+    assert "remote" in devices and "9443" in serve["TCP"]
 
 
 def test_duplicate_invite_and_bad_menu_do_not_change_a_working_policy(clients, tailnet, tmp_path):

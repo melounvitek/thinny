@@ -37,9 +37,9 @@ PROXY = {"type": "proxy", "bind": "host", "listen": f"tcp:{LOOPBACK}", "connect"
 def endpoint(reg: Registry) -> tuple[str, bool]:
     """The local node's tail IPv4 and whether our exact private TCP forward is installed."""
     status = host.tailscale_status() or {}
-    addresses = status.get("Self", {}).get("TailscaleIPs") or []
+    addresses = (status.get("Self") or {}).get("TailscaleIPs") or []
     try:
-        ips = [ip for ip in addresses if ipaddress.ip_address(ip) in ipaddress.ip_network("100.64.0.0/10")]
+        ips = [ip for ip in addresses if isinstance(ip, str) and ipaddress.ip_address(ip) in ipaddress.ip_network("100.64.0.0/10")]
     except ValueError:
         ips = []
     if len(ips) != 1 or reg.pbx_ip and reg.pbx_ip != ips[0]:
@@ -55,7 +55,8 @@ def endpoint(reg: Registry) -> tuple[str, bool]:
         tcp.pop(port, None)
         for entry in [config, *(config.get("Foreground") or {}).values(), *(config.get("Services") or {}).values()]:
             public = any(k.endswith(":" + port) and v for k, v in (entry.get("AllowFunnel") or {}).items())
-            if (port in (entry.get("TCP") or {}) or public
+            web = any(k.endswith(":" + port) for k in (entry.get("Web") or {}))
+            if (port in (entry.get("TCP") or {}) or public or web
                     or re.search(rf'(127\.0\.0\.1|localhost):{port}\b', json.dumps(entry), re.I)):
                 raise CommandError(f"conflicting Tailscale Serve or Funnel configuration for port {port}")
     except (ValueError, AttributeError, TypeError):
@@ -437,6 +438,8 @@ def maintenance(reg: Registry, *, remote: bool = False) -> str:
                           "-noout"], check=False).returncode:
         return "shared PBX certificate missing or expires within 30 days"
     if remote or reg.remotes:
+        if in_container(PBX, ["test", "!", "-e", str(pbx_guest.HOME / "restart")], check=False).returncode:
+            return "shared PBX restart pending"
         cert = str(pbx_guest.HOME / "cert.pem")
         for ip in (PBX_IP, "127.0.0.1"):
             if in_container(PBX, ["openssl", "verify", "-CAfile", cert, "-verify_ip", ip, cert], check=False).returncode:
