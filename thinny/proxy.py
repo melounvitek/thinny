@@ -20,8 +20,8 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import host, settings, system
-from .registry import Registry
+from . import host, instances, settings, system
+from .registry import Instance, Registry
 from .settings import Settings
 from .system import CommandError, run, write_file
 
@@ -31,6 +31,9 @@ SERVICE = 'thinny-cli-proxy-api'
 GATE = 'thinny-inference'
 GATE_FILE = Path('/etc/thinny/inference.json')
 REMOTE_KEY = 'THINNY_CLI_PROXY_API_KEY'
+DEVICE = 'cli-proxy-api'
+PROVIDER = 'custom:cli-proxy-api'
+ENV = 'THINNY_INFERENCE_KEY'
 STATE = Path('/var/lib/thinny-proxy')   # root-owned, outside server backups
 HOME = Path('/var/lib/thinny-cli-proxy-api')   # writable by the upstream service only
 BIN = Path('/usr/local/lib/thinny-cli-proxy-api')
@@ -145,6 +148,7 @@ Wants=network-online.target
 User={user}
 ExecStart={command}
 Restart=on-failure
+TimeoutStopSec=10
 UMask=0077
 NoNewPrivileges=yes
 CapabilityBoundingSet=
@@ -353,28 +357,143 @@ def publish(s: Settings, reg: Registry, desired: tuple[int, str] | None) -> None
     host.reconcile_access(s, reg)
 
 
-def apply(s: Settings, reg: Registry) -> None:
+def eligible(s: Settings, inst: Instance) -> bool:
+    if s.proxy_access == 'off' or inst.frontend != 'webapp' or inst.state not in ('active', 'pending'):
+        return False
+    if inst.lock is None:
+        if s.model_lock and s.model_provider not in (DEVICE, PROVIDER):
+            return False
+    elif inst.lock and inst.lock_provider not in (DEVICE, PROVIDER):
+        return False
+    return inst.proxy_override if inst.proxy_override is not None else s.proxy_access == 'all'
+
+
+def catalog(s: Settings, inst: Instance) -> list[str]:
+    if not inst.proxy_key or not eligible(s, inst):
+        raise CommandError(f'not enrolled: thinny cli-proxy-api connect {inst.name}')
+    return models(f'http://127.0.0.1:{s.proxy_port + 1}', inst.proxy_key)
+
+
+def guest(s: Settings, inst: Instance) -> None:
+    name = inst.name
+    state = instances.container_state(name)
+    if not state:
+        return
+    if inst.proxy_key:
+        instances.ensure_device(name, DEVICE, 'proxy', 'bind=instance', f'listen=tcp:127.0.0.1:{s.proxy_port}',
+                                f'connect=tcp:127.0.0.1:{s.proxy_port + 1}')
+    elif DEVICE in instances.devices(name):
+        instances.run(['incus', 'config', 'device', 'remove', name, DEVICE])
+    if state == 'RUNNING':
+        current = instances.env_values(name).get(ENV)
+        if current != (inst.proxy_key or None):
+            if inst.state == 'active':
+                instances.mark_restart([name])
+            instances.set_env(name, {ENV: inst.proxy_key} if inst.proxy_key else {}, remove={ENV})
+
+
+def revoke(reg: Registry, revoked: list[Instance]) -> None:
+    # Stop accepting the old keys before touching guests, the network or a new configuration.
+    if revoked:
+        stop(GATE)
+        (STATE / 'gate.env').unlink(missing_ok=True)
+        for inst in revoked:
+            inst.proxy_key = ''
+        reg.save()
+
+
+def check_switch(s: Settings, reg: Registry, available: list[str]) -> None:
+    for inst in reg.current():
+        if inst.state == 'active' and inst.proxy_key:
+            provider, model = instances.model_of(s, reg, inst.name)
+            policy = instances.settings_for(s, inst)
+            required = policy.allowed_models if policy.model_lock else [model]
+            if provider in (DEVICE, PROVIDER) and (missing := [m for m in required if m and m not in available]):
+                raise CommandError(f'{inst.name}: new CLIProxyAPI lacks {", ".join(missing)}; not switching')
+
+
+def apply(s: Settings, reg: Registry, *, adding: Instance | None = None, rotate: str = '') -> list[str]:
+    revoked = [i for i in reg.instances.values() if i.proxy_key and (not eligible(s, i) or i.name == rotate)]
+    revoke(reg, revoked)
     if s.proxy_access == 'off':
         if STATE.exists():
             stop(GATE)
             (STATE / 'gate.env').unlink(missing_ok=True)
             stop(SERVICE)
             publish(s, reg, None)
-        return
+            (STATE / 'origin').unlink(missing_ok=True)
+        for inst in revoked:
+            guest(s, inst)
+        return []
     if any(i.port in (s.proxy_port, s.proxy_port + 1) for i in reg.current()):
         raise CommandError('CLIProxyAPI port conflicts with a Webapp')
     STATE.mkdir(mode=0o700, exist_ok=True)
+    marker = STATE / 'origin'
+    origin = s.proxy_url or f'http://127.0.0.1:{s.proxy_port}'
+    switched = marker.exists() and marker.read_text() != origin
+    desired = (s.proxy_port, s.proxy_ui) if s.proxy_ui in ('lan', 'tailscale') and not s.proxy_url else None
     if s.proxy_url:
         address, key, available = remote(s)
-        gate(s, address, key, [])
-        stop(SERVICE)
-        publish(s, reg, None)
     else:
-        desired = (s.proxy_port, s.proxy_ui) if s.proxy_ui in ('lan', 'tailscale') else None
         if s.proxy_ui == 'tailscale':
             system.tailscale_name()
         if desired != host.proxy_access():
             publish(s, reg, None)
         available = local(s, (host.release(STATE / 'release') or (FIRST,))[0])
-        gate(s, '', token('upstream'), [])
-        publish(s, reg, desired)
+        address, key = '', token('upstream')
+    if switched:
+        check_switch(s, reg, available)
+    for inst in reg.current():
+        if (inst.state == 'active' or inst is adding) and eligible(s, inst) and not inst.proxy_key:
+            inst.proxy_key = secrets.token_hex(32)
+    reg.save()
+    gate(s, address, key, [i.proxy_key for i in reg.current() if i.proxy_key])
+    write_file(marker, origin, 0o600)
+    if s.proxy_url:
+        stop(SERVICE)
+    publish(s, reg, desired)
+    for inst in reg.current():
+        if inst.state == 'active' or inst in revoked:
+            guest(s, inst)
+            policy = instances.settings_for(s, inst)
+            if not inst.proxy_key and policy.model_lock and policy.model_provider == PROVIDER:
+                system.log(f'{inst.name}: its lock requires CLIProxyAPI but it is disconnected')
+    return available
+
+
+def change(s: Settings, reg: Registry, name: str, action: str) -> None:
+    inst = reg.get(name)
+    if inst.state not in ('active', 'pending'):
+        raise CommandError(f'{name} is {inst.state}')
+    previous = inst.proxy_override
+    inst.proxy_override = {'connect': True, 'disconnect': False, 'reset': None}[action]
+    if action == 'connect' and not eligible(s, inst):
+        inst.proxy_override = previous
+        raise CommandError('cannot connect: CLIProxyAPI is off, a lock uses another provider, or this is WebUI')
+    reg.save()
+    apply(s, reg, rotate=name if action == 'reset' else '')
+    if inst.state == 'active' and instances.container_state(name) == 'RUNNING':
+        instances.update_policy(s, inst)
+        instances.restart_all(s, [], reg)
+    print(f'{name}: CLIProxyAPI {"connected" if inst.proxy_key else "disconnected"}')
+
+
+def status(s: Settings, reg: Registry) -> None:
+    print(f'CLIProxyAPI: {s.proxy_access}')
+    if s.proxy_access != 'off':
+        if s.proxy_url:
+            print(f'Remote: {s.proxy_url} (manage accounts there)')
+        else:
+            release = host.release(STATE / 'release')
+            print(f'Local: {release[0] if release else "not installed"}')
+            if s.proxy_ui != 'off':
+                domain = {'lan': s.lan_address, 'local': 'localhost'}.get(s.proxy_ui) or system.tailscale_name()
+                scheme = 'http' if s.proxy_ui == 'local' else 'https'
+                print(f'Management: {scheme}://{host.render.host_for_url(domain)}:{s.proxy_port}/management.html')
+                print(f'Password: sudo cat {STATE}/management')
+                if s.proxy_ui == 'local':
+                    print(f'ssh -L {s.proxy_port}:127.0.0.1:{s.proxy_port} <you>@<server>')
+    for inst in reg.current():
+        override = {None: 'default', True: 'opted in', False: 'excluded'}[inst.proxy_override]
+        state = 'connected' if inst.proxy_key else 'disconnected'
+        print(f'{inst.name}: {state} ({override})')
