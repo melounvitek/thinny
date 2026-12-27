@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 from test_instances import incus, server_disk  # noqa: F401 - incus: the fake Incus fixture
 
-from thinny import backup, checks, export, host, render, settings, trace, update
+from thinny import backup, checks, export, host, pbx, render, settings, trace, update
 from thinny.registry import Instance, Registry
 from thinny.settings import Settings
 from thinny.system import CommandError
@@ -1279,6 +1279,46 @@ def old_server(server, nas, incus, tmp_path):
     (ca / "root.key").write_text("the one Caddy made on the new server")
     (ca.parents[2] / "certificates" / "local").mkdir(parents=True)
     return runs(nas)[-1]
+
+
+@pytest.mark.parametrize("whole", [False, True])
+def test_a_remote_client_never_boots_with_a_restored_proxy(server, nas, incus, tmp_path, monkeypatch, whole):
+    inst = server.get("alice")
+    inst.shared_pbx = True
+    inst.remote_pbx = {"id": "jb-hermes", "server_ip": "100.80.1.5", "revision": pbx.PIN, "trust": "test"}
+    inst.address = "10.78.0.1"
+    server.save()
+    incus.containers["alice"]["devices"][pbx.CLIENT_DEVICE] = pbx.client_proxy("100.80.1.5")
+    assert backup.create(S, server) == 0
+    original = incus.answer
+
+    def answer(cmd, input=None):
+        if cmd[:4] == ["incus", "config", "device", "remove"]:
+            assert incus.containers[cmd[4]]["state"] == "STOPPED"
+            del incus.containers[cmd[4]]["devices"][cmd[5]]
+            return "", 0
+        if cmd[:3] == ["incus", "start", "alice"]:
+            assert pbx.CLIENT_DEVICE not in incus.containers["alice"]["devices"]
+        return original(cmd, input)
+
+    monkeypatch.setattr(incus, "answer", answer)
+    if whole:
+        backup.restore_all(S, new_server(incus, tmp_path))
+    else:
+        inst.remote_pbx.clear()  # disconnected since the backup
+        del incus.containers["alice"]["devices"][pbx.CLIENT_DEVICE]
+        def interrupt(*args):
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch:
+            patch.setattr(backup.instances, "add", interrupt)
+            with pytest.raises(KeyboardInterrupt):
+                backup.restore(S, server, "alice")
+        backup.restore(S, Registry.load(), "alice")
+    restored = Registry.load().get("alice")
+    assert restored.state == "active" and restored.shared_pbx and restored.remote_pbx["pending"] == "join"
+    assert restored.remote_pbx["id"] == "jb-hermes" and pbx.CLIENT_DEVICE not in incus.containers["alice"]["devices"]
+    assert not any("exec alice " in cmd and "docker.io docker-cli" in cmd for cmd in incus.calls)
 
 
 def test_a_new_server_gets_the_old_ones_settings_and_instances_as_they_were(old_server, nas, incus, tmp_path, capsys):

@@ -1011,7 +1011,9 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
     print(f"  Password: {password}   (shown once; reset with: thinny instance reset-password {name})" if password
           else "  Password: unchanged (reset with: thinny instance reset-password " + name + ")")
     _print_access_hint(s, inst)
-    if inst.shared_pbx:
+    if inst.remote_pbx:
+        print(f"Remote phone proxy detached. Rotate the token on the PBX server, then: thinny pbx join {name} <fresh-export>")
+    elif inst.shared_pbx:
         print(f"Connect the shared phone line with: thinny pbx connect {name}")
     if inst.moved:
         print(f"Next: if {name} did not use {s.model_provider} before, sign it in: "

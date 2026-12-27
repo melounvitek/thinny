@@ -30,7 +30,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import apply, backup_files, export, host, instances, render, settings, trace, update
+from . import apply, backup_files, export, host, instances, pbx, render, settings, trace, update
 from .registry import NAME_RE, Instance, Registry
 from .settings import Settings, secret
 from .system import STATE_DIR, CommandError, log, printable, run, step, write_file
@@ -327,6 +327,8 @@ def archive(s: Settings, inst: Instance, name: str, timestamp: str, disk: int) -
     tag, commit = (update.UNFINISHED.read_text().split()[:2] if update.UNFINISHED.exists() else
                    host.release() or ("", ""))
     details = {"release": [tag, commit], "built_ins": inst.built_ins, "disk_gb": disk // 2**30}
+    if inst.remote_pbx:
+        details["remote_pbx"] = inst.remote_pbx   # public ownership only; single restores lack the old registry
     with step(f"{inst.name}: backup"):
         if s.backup_incremental and not name.startswith("pending.before-restore."):
             try:
@@ -473,10 +475,10 @@ def restore(s: Settings, reg: Registry, name: str, source: str | None = None) ->
     back), replace its container with the backup's, then finish it like a moved instance, at this server's Hermes
     release. RESTORE records each step, so a run again goes on where one stopped."""
     inst = reg.get(name)
-    if inst.pbx or inst.remote_pbx:   # an older container (even a purged namesake) must not inherit the live route
+    marker = unfinished(name)
+    if not marker and (inst.pbx or inst.remote_pbx):   # a replacement must not inherit a live route
         raise CommandError(f"disconnect the shared line first: thinny pbx disconnect {name}")
     target(s)
-    marker = unfinished(name)
     cleanup_snapshot()
     if marker:
         if source and marker["archive"] not in (source, f"{source}.instance.{name}"):
@@ -530,6 +532,9 @@ def restore(s: Settings, reg: Registry, name: str, source: str | None = None) ->
             instances.set_limits(name, None, None, marker["disk_gb"])
         import_container(s, marker, marker["archive"], name)
         inst.state, inst.moved, inst.built_ins = "pending", True, marker["built_ins"]
+        if remote := marker.get("remote_pbx"):
+            inst.shared_pbx = True
+            inst.remote_pbx = remote | {"pending": "join"}
         reg.save()
         marker["step"] = "finish"
         checkpoint(marker)
@@ -734,6 +739,14 @@ def import_container(s: Settings, marker: dict, archive_name: str, name: str) ->
                 groups = {} if details["format"] == "files-v2" else None
                 if backup_files.manifest(folder, whiteouts=groups) != details["tree"]:
                     raise CommandError(f"{name}: the imported files do not match the backup")
+            # An archive can predate disconnection or come from a different tailnet. Never boot its proxy.
+            remote = details.get("remote_pbx")
+            if device := instances.devices(stage).get(pbx.CLIENT_DEVICE):
+                if not remote or device != pbx.client_proxy(remote["server_ip"]):
+                    raise CommandError(f"{name}: unexpected {pbx.CLIENT_DEVICE} device in backup")
+                run(["incus", "config", "device", "remove", stage, pbx.CLIENT_DEVICE])
+            if remote and marker["name"]:
+                marker["remote_pbx"] = remote
             marker["verified"][name] = marker.pop("stage")
             checkpoint(marker)
     publish(name, marker["verified"][name])
@@ -869,6 +882,8 @@ def restore_files(root: Path) -> None:
     for inst in reg.instances.values():
         if inst.state == "active":
             inst.state, inst.moved = "pending", True
+            if inst.remote_pbx:
+                inst.remote_pbx["pending"] = "join"
     reg.save()
 
 
