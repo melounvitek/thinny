@@ -457,7 +457,8 @@ can share **one** Odorik registration. Standalone lines on other accounts can ru
 Do not register this SIP account anywhere else.
 
 1. Reserve `10.78.1.1` and the Incus name `thinny-pbx`. Allow the usual `thinny-*` forwarding
-   ([Prerequisites](#prerequisites)); **do not** publish or forward any ports to the PBX.
+   ([Prerequisites](#prerequisites)); **do not** publish or forward any ports to the PBX except
+   the optional [private gateway forward](#remote-pbx-gateways-server-only) below.
 2. In `thinny config edit --secrets`, set `THINNY_PBX_SIP_USER` and `THINNY_PBX_SIP_PASSWORD`.
    Use the plain values, one per line. Only root should read `/etc/thinny/secrets.env` (0600).
    To keep a standalone line's outbound `SIP_CALLER_ID`, copy its value to `THINNY_PBX_CALLER_ID`
@@ -512,7 +513,7 @@ as differences. Omitting `--menu-label` keeps the previous name until disconnect
   `cs_CZ-jirka-medium` voice there. 3310 renders prompts locally before serving, without a speech
   service or API key. Disjoint caller lists need neither labels nor a PBX voice.
 
-Only enrolled NICs can connect to `wss://10.78.1.1:9443/phone`. They verify the PBX's own certificate
+Among local instances only enrolled NICs can connect to `wss://10.78.1.1:9443/phone`. They verify the PBX's own certificate
 and get separate random tokens, not SIP credentials, AudioSocket access or shared files. The PIN,
 speech key, approvals, schedules and missed messages stay with each gateway. Trust the PBX with
 call audio and keypad tones; the telephone network is not encrypted. A lost connection ends the
@@ -541,6 +542,55 @@ thinny pbx disconnect alice  # revoke route and token; keep the instance and its
   `THINNY_3310_CHECKOUT=/path/to/trusted/checkout python3 -m pytest tests/test_pbx.py`.
   For the menu check, also install `piper-tts>=1.3,<2` and `numpy` in the test environment and set
   `THINNY_PBX_VOICES` to the directory containing `cs_CZ-jirka-medium.onnx` and its `.onnx.json`.
+
+### Remote PBX gateways (server only)
+
+Optional, inbound only. There is **no join command yet**. Inviting an offline gateway still
+changes the menu immediately: for the same mobile, `jb-hermes` is key 1 and `vitek` key 2.
+Selecting an offline gateway ends the call. Set a distinct `--menu-label` on the local gateway
+first. Work **while the line is idle**: changes can drop calls and restart every local gateway.
+
+1. On the PBX host reserve TCP 9443 outside the Webapp range, dashboard, tunnel and other
+   listeners. Use Tailscale with raw TCP Serve. **Before inviting**, restrict tailnet access to
+   this server on TCP 9443 to just the intended gateway hosts. Check the effective ACL/grants,
+   including broader allow rules: the default may allow everyone. Thinny cannot verify the policy.
+   Verify private Serve and access from allowed and denied hosts before relying on it; the offline
+   tests simulate Serve and do not test real ACLs.
+2. Run these on the **PBX server**. Use a private, root-owned output directory and a new filename.
+
+```sh
+thinny pbx setup --allow-remote  # add the loopback IP SAN if absent; resync all local gateways
+thinny pbx invite jb-hermes --menu-label Jana --acl-confirmed --output /root/jb.json
+# Enter the mobile number(s) when prompted. No remote PIN, speech key or SIP settings.
+thinny pbx status
+```
+
+The first invitation enables private raw TCP Serve → host `127.0.0.1:9443` → Incus `bind=host`
+proxy on `thinny-pbx` → `10.78.1.1:9443`. No Funnel, HTTP, TLS termination, SIP forwarding or
+new container firewall rules. Reserve this path exclusively for thinny, even during outages;
+don't run other listeners or change Serve concurrently. The PBX authenticates by token, not IP.
+
+The 0600 JSON file contains `version` (1), `id`, `token`, `server_ip` (server tail IPv4),
+`certificate` (public PEM), `route` (allowed callers and menu label) and `revision` (3310 pin).
+**This is a reusable credential**, not a one-time code. Transfer privately over an authenticated
+channel, check the pin on both hosts and delete all copies after use. A leaked token lets someone
+impersonate that gateway and receive its calls, audio and PIN tones. The PBX admin must also be trusted.
+
+```sh
+thinny pbx export jb-hermes --output /root/refresh.json  # same token; no restart
+thinny pbx rotate jb-hermes      # invalidate old token, then export again
+thinny pbx disconnect jb-hermes  # revoke without the gateway; last removal closes the forward
+```
+
+- After renewal, `pbx setup` names remote admins needing fresh trust. Export and securely deliver
+  each new file; export records issuance, not receipt. To change callers or label, disconnect and
+  invite again. Never reuse a local instance ID, even a disabled or removed one.
+- If interrupted or offline, check `pbx status`, retry `pbx setup` with Tailscale running before
+  using the line and verify the resulting enrollments. Revocation can temporarily disconnect **all**
+  remotes. If enrollment was saved without a file, use `export`. After a full restore recheck the ACL
+  before `pbx setup --allow-remote`; rotate restored credentials.
+- Disconnect all remotes and finish cleanup **before downgrading**. While remote state exists the
+  registry uses a wrapper that prevents older versions from silently discarding it.
 
 ## Groups
 
