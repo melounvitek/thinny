@@ -351,7 +351,7 @@ def join(s: Settings, reg: Registry, name: str, path: Path, ask: Callable[[], di
     data = invitation(path)
     remote, ip = data["id"], data["server_ip"]
     old = inst.remote_pbx
-    if (inst.pbx or old and old["id"] != remote
+    if (inst.pbx or old.get("pending") == "disconnect" or old and old["id"] != remote
             or any(i.name != name and i.remote_pbx.get("id") == remote for i in reg.current())):
         raise CommandError("conflicting shared PBX enrollment; disconnect it first")
     peers = (host.tailscale_status() or {}).get("Peer") or {}
@@ -384,7 +384,7 @@ def join(s: Settings, reg: Registry, name: str, path: Path, ask: Callable[[], di
     write_env = any(env.get(k) != v for k, v in values.items())
     write_cert = system.read_user_file(name, ca) != cert
     proxy = client_proxy(ip)
-    membership = {"id": remote, "server_ip": ip, "revision": PIN}
+    membership = {"id": remote, "server_ip": ip, "revision": PIN, "trust": hashlib.sha256(cert.encode()).hexdigest()}
     if old != membership or device != proxy or write_env or write_cert or name in instances._pending():
         # Detach the old destination while it still matches the registry. Persist ownership before adding a device.
         if device and device != proxy:
@@ -546,6 +546,8 @@ def rotate(s: Settings, reg: Registry, name: str) -> None:
     if name in reg.remotes:
         return revoke(s, reg, name, replace=True)
     inst = instances._active(reg, name)
+    if inst.remote_pbx:
+        raise CommandError(f"rotate {inst.remote_pbx['id']} on the PBX server, then export and join again")
     if not inst.pbx:
         raise CommandError(f"{name} is not enrolled")
     cert = change(s, reg, inst, inst.pbx | {"token": secrets.token_hex(32)})
@@ -553,10 +555,45 @@ def rotate(s: Settings, reg: Registry, name: str) -> None:
     print(f"{name}: shared PBX token replaced")
 
 
+def leave(s: Settings, reg: Registry, inst: Instance, *, disabling: bool) -> None:
+    name, remote = inst.name, inst.remote_pbx["id"]
+    print(f"{name}: local cleanup only. To revoke access run thinny pbx disconnect {remote} on the PBX server.")
+    state = instances.container_state(name)
+    device = client_device(inst) if state else None
+    inst.remote_pbx["pending"] = "disconnect"
+    reg.save()
+    try:
+        if device:
+            system.run(["incus", "config", "device", "remove", name, CLIENT_DEVICE])
+        if state == "RUNNING":
+            env = instances.env_values(name)
+            if not env or env.get("PHONE_PBX_INSTANCE", remote) != remote:
+                raise CommandError("cannot identify the remote settings")
+            if not disabling:
+                instances.mark_restart([name])
+            instances.set_config(instances.settings_for(s, inst), name, {"platforms.phone.enabled": "false"})
+            keys = {k for k in env if k.startswith("PHONE_PBX_")}
+            if keys:
+                instances.set_env(name, {}, remove=keys | {"PHONE_PIN", "PHONE_ALLOWED_CALLERS", "PHONE_HOME_NUMBER"})
+            system.as_user(name, ["rm", "-f", str(instances.home(name) / "pbx.crt")])
+            if not disabling:
+                instances.start_or_restart_gateway(s, inst)
+        elif not disabling:
+            raise CommandError("container not running")
+        else:
+            system.log(f"{name}: offline, any stored credentials remain in the stopped container")
+    except CommandError:
+        raise CommandError(f"{name}: incomplete cleanup; check container and .env, then retry thinny pbx disconnect {name}") from None
+    inst.remote_pbx = {}
+    reg.save()
+
+
 def disconnect(s: Settings, reg: Registry, name: str, *, disabling: bool = False) -> None:
     if name in reg.remotes:
         return revoke(s, reg, name, replace=False)
     inst = reg.get(name)
+    if inst.remote_pbx:
+        return leave(s, reg, inst, disabling=disabling)
     if not inst.shared_pbx:
         raise CommandError(f"{name} is not a shared PBX client")
     # Revocation must also work during an outage. Close the NIC before asking the PBX,
@@ -611,7 +648,36 @@ def maintenance(reg: Registry, *, remote: bool = False) -> str:
     return ""
 
 
+def remote_clients(reg: Registry):
+    for inst in reg.instances.values():
+        if not (remote := inst.remote_pbx):
+            continue
+        name = inst.name
+        message = f"{name}: inbound remote PBX as {remote['id']} via {remote['server_ip']}"
+        fix = f"thinny pbx join {name} <fresh-export>"
+        if remote.get("pending") == "disconnect":
+            fix = f"thinny pbx disconnect {name}"
+        elif not remote.get("pending") and remote["revision"] == PIN and name not in instances._pending():
+            try:
+                env = client_env(name)
+                ca = str(instances.home(name) / "pbx.crt")
+                if (client_device(inst) and env.get("PHONE_PBX_INSTANCE") == remote["id"] and env.get("PHONE_PBX_TOKEN")
+                        and env.get("PHONE_PBX_URL") == CLIENT_URL and env.get("PHONE_PBX_CA_FILE") == ca
+                        and hashlib.sha256(system.read_user_file(name, ca).encode()).hexdigest() == remote["trust"]):
+                    instances.ensure_phone_client(name, remote=True)
+                    fix = ""
+            except (CommandError, ValueError):
+                pass
+        yield message, fix
+
+
 def status(reg: Registry) -> int:
+    gateways = list(remote_clients(reg))
+    failed = any(fix for _, fix in gateways)
+    for message, fix in gateways:
+        print(message + (f"; check or retry: {fix}" if fix else "; configured (connection not tested)"))
+    if gateways and not reg.pbx_id:
+        return int(failed)
     if issue := maintenance(reg):
         print(f"{issue}. Run: thinny pbx setup")
         return 1
@@ -624,4 +690,4 @@ def status(reg: Registry) -> int:
     service = ("active" if active else "down") if clients else "idle"
     print(f"Shared PBX {PBX_IP}:{PBX_PORT}: SIP {'registered' if registered else 'not registered'}; service {service}")
     print("Enrolled: " + (", ".join(clients) or "none (thinny pbx connect <name>)"))
-    return int(not registered or bool(clients) and not active)
+    return int(failed or not registered or bool(clients) and not active)

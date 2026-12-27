@@ -6,7 +6,7 @@ import pytest
 
 from test_instances import S, incus  # noqa: F401 - fake Incus
 
-from thinny import host, instances, pbx, render, system
+from thinny import backup, checks, host, instances, move, pbx, render, system, update
 from thinny.registry import Registry, RegistryError
 from thinny.system import CommandError
 
@@ -116,6 +116,8 @@ def no_prompt():
 @pytest.fixture
 def gateway(incus, monkeypatch, tmp_path):
     reg = Registry()
+    monkeypatch.setattr(host, "firewall", lambda *a: pytest.fail("unexpected firewall change"))
+    monkeypatch.setattr(move, "remote", lambda *a, **kw: pytest.fail("unexpected move"))
     incus.registry = tmp_path / "private/registry"
     monkeypatch.setattr(Registry, "save", lambda self: SAVE(self, incus.registry))
     instances.add(S, reg, "alice", "local")  # an existing instance without SIP
@@ -250,3 +252,111 @@ def test_join_can_resume_at_each_boundary_without_leaking_guest_errors(gateway, 
     pbx.join(S, reg, "alice", invite, no_prompt if "PHONE_PIN" in instances.env_values("alice") else lambda: VOICE)
     assert guest["devices"][DEVICE] == PROXY and not instances._pending()
     assert instances.env_values("alice")["PHONE_PIN"] == VOICE["PHONE_PIN"] and incus.ran("gateway restart")
+
+
+@pytest.fixture
+def joined(gateway, invite, incus):
+    pbx.join(S, gateway[0], "alice", invite, lambda: VOICE)
+    incus.calls.clear()
+    return gateway
+
+
+def test_local_setup_cannot_claim_a_remote_client(joined, invite, incus, monkeypatch):
+    reg, guest = joined
+    original = instances.env_values("alice")
+    incus.calls.clear()
+    for action in (lambda: pbx.connect(S, reg, "alice", VOICE), lambda: pbx.rotate(S, reg, "alice"),
+                   lambda: backup.restore(S, reg, "alice"), lambda: move.move(S, reg, [], "elsewhere")):
+        with pytest.raises(CommandError):
+            action()
+    invite.write_text(json.dumps(json.loads(invite.read_text()) | {"id": "another"}))
+    with pytest.raises(CommandError):
+        pbx.join(S, reg, "alice", invite, no_prompt)
+    assert not incus.calls
+    deployments = []
+    monkeypatch.setattr(pbx, "in_container", lambda *a, **kw: deployments.append(json.loads(kw["input"])) or
+                        subprocess.CompletedProcess([], 0, "local"))
+    reg.pbx_id = "owned"
+    pbx.deploy(reg)
+    assert not deployments[0]["instances"] and not deployments[0]["tokens"]
+    assert "thinny-9120" not in render.firewall("eth0", [], reg)
+    assert instances.env_values("alice") == original
+
+
+def test_status_and_update_check_the_client_without_a_local_pbx(joined, incus, capsys):
+    reg, guest = joined
+    capsys.readouterr()
+    assert pbx.status(reg) == 0
+    out = capsys.readouterr().out
+    assert "alice" in out and "jb-hermes" in out and "setup" not in out and TOKEN not in out
+    guest["broken"] = True
+    with pytest.raises(CommandError, match="websockets"):
+        update.install(S, reg.get("alice"), "v3", "abc123")
+    assert incus.ran("websockets") and not incus.ran("docker")
+    guest["broken"] = False
+    del guest["devices"][DEVICE]
+    assert pbx.status(reg) == 1 and "join" in capsys.readouterr().out
+    assert any("alice" in message and "join" in fix for _, message, fix in checks.shared_pbx(S, reg))
+
+
+def test_disconnect_is_local_only_and_preserves_speech_key(joined, incus, capsys):
+    reg, guest = joined
+    incus.peers.clear()
+    pbx.disconnect(S, reg, "alice")
+    assert "revoke" in capsys.readouterr().out and not Registry.load(incus.registry).get("alice").remote_pbx
+    env = instances.env_values("alice")
+    assert not any(key.startswith("PHONE_") for key in env) and env["VOICE_TOOLS_OPENAI_KEY"] == VOICE["VOICE_TOOLS_OPENAI_KEY"]
+    assert DEVICE not in guest["devices"] and CA not in guest["files"]
+    assert guest["hermes_config"]["platforms.phone.enabled"] == "false" and incus.ran("gateway restart")
+    assert not incus.ran("nft") and not incus.ran("thinny-pbx")
+
+
+def test_changed_device_is_never_replaced_or_removed(joined, invite, incus):
+    reg, guest = joined
+    guest["devices"][DEVICE]["connect"] = "tcp:127.0.0.1:1234"
+    with pytest.raises(CommandError):
+        pbx.join(S, reg, "alice", invite, no_prompt)
+    with pytest.raises(CommandError):
+        pbx.disconnect(S, reg, "alice")
+    assert not incus.ran("config device remove") and not incus.ran("config device set")
+    assert instances.env_values("alice")["PHONE_PBX_TOKEN"] == TOKEN
+
+
+@pytest.mark.parametrize("failure", ["device remove", "config set", "gateway restart"])
+def test_disconnect_retry_keeps_ownership_until_cleanup_succeeds(joined, invite, incus, monkeypatch, failure):
+    reg, guest = joined
+    original = incus.answer
+
+    def fail(cmd, input=None):
+        if failure in " ".join(cmd):
+            raise CommandError(TOKEN)
+        return original(cmd, input)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(incus, "answer", fail)
+        with pytest.raises(CommandError) as error:
+            pbx.disconnect(S, reg, "alice")
+        assert TOKEN not in str(error.value)
+    reg = Registry.load(incus.registry)
+    assert reg.get("alice").remote_pbx and pbx.status(reg) == 1
+    with pytest.raises(CommandError):
+        pbx.join(S, reg, "alice", invite, no_prompt)
+    pbx.disconnect(S, reg, "alice")
+    assert DEVICE not in guest["devices"] and CA not in guest["files"]
+    assert not instances._pending() and not reg.get("alice").remote_pbx
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+def test_disable_and_remove_do_not_require_the_server(joined, incus, monkeypatch, stopped):
+    reg, guest = joined
+    if stopped:
+        guest["state"] = "STOPPED"
+    instances.disable(S, reg, "alice")
+    assert guest["state"] == "STOPPED" and DEVICE not in guest["devices"]
+    assert not reg.get("alice").remote_pbx and not incus.ran("gateway restart")
+    if not stopped:
+        assert TOKEN not in str(guest["files"])
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt: "alice")
+    instances.remove(S, reg, "alice")
+    assert reg.get("alice").state == "removed" and "alice" not in incus.containers

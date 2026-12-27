@@ -473,7 +473,7 @@ def restore(s: Settings, reg: Registry, name: str, source: str | None = None) ->
     back), replace its container with the backup's, then finish it like a moved instance, at this server's Hermes
     release. RESTORE records each step, so a run again goes on where one stopped."""
     inst = reg.get(name)
-    if inst.pbx:   # an older container (even a purged namesake) must not inherit the live route
+    if inst.pbx or inst.remote_pbx:   # an older container (even a purged namesake) must not inherit the live route
         raise CommandError(f"disconnect the shared line first: thinny pbx disconnect {name}")
     target(s)
     marker = unfinished(name)

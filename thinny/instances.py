@@ -1332,7 +1332,7 @@ def disable(s: Settings, reg: Registry, name: str) -> None:
         return
     if inst.state == "removed":
         raise RegistryError(f"{name} is removed")
-    if inst.pbx:
+    if inst.pbx or inst.remote_pbx:
         try:
             pbx.disconnect(s, reg, name, disabling=True)
         except CommandError:
@@ -1394,6 +1394,7 @@ def remove(s: Settings, reg: Registry, name: str, purge: bool = False, keep_mail
         del reg.instances[name]
     else:
         inst.state = "removed"
+        inst.remote_pbx = {}
     host.reconcile_access(s, reg)   # a pending instance's Webapp may be published
     reg.save()   # last: a failure leaves a remove to run again
     print(f"{name} {'purged' if purge else 'removed'}. Its access trace stays in {kept}.")
@@ -1444,7 +1445,9 @@ def list_instances(reg: Registry, group: str | None = None) -> None:
         """Whether its gateway is active (None: a disabled or removed instance shows none), its disk use and size,
         and whether it has a phone line (as add or the Webapp sets one up)."""
         try:
-            phone = "shared" if inst.pbx else "yes" if env_values(inst.name).get("SIP_USER") else "-"
+            phone = "remote" if inst.remote_pbx else "shared" if inst.pbx else "-"
+            if phone == "-" and env_values(inst.name).get("SIP_USER"):
+                phone = "yes"
         except CommandError:   # its users' .env, too large or not text
             phone = "?"
         return (None if inst.state in ("disabled", "removed") else gateway_active(inst.name), disk_use(inst.name),
