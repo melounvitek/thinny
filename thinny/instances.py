@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
-from . import host, pbx, purelymail, render, trace
+from . import host, pbx, proxy, purelymail, render, trace
 from .registry import Instance, Registry, RegistryError, validate_name
 from .settings import ACCESS_METHODS, Settings, check_terminal, group_file, instance_file, secret
 from .system import (INSTANCE_UID, STATE_DIR, CommandError, as_user, as_user_cmd, as_user_interactive, gateway_active,
@@ -227,12 +227,18 @@ def settings_for(s: Settings, inst: Instance) -> Settings:
         model = {key: value for key, value in model_table(s.hermes).items() if key not in ("provider", "default")}
         hermes = {key: value for key, value in s.hermes.items() if key != "model"} | ({"model": model} if model else {})
         return dataclasses.replace(s, model_lock=False, hermes=hermes)
-    if inst.lock is None:
-        return s
-    if not inst.lock:
-        return dataclasses.replace(s, model_lock=False)
-    return dataclasses.replace(s, model_lock=True, model_provider=inst.lock_provider, model=inst.lock[0],
-                               allowed_models=tuple(inst.lock))
+    if inst.lock:
+        s = dataclasses.replace(s, model_lock=True, model_provider=inst.lock_provider, model=inst.lock[0],
+                                allowed_models=tuple(inst.lock))
+    elif inst.lock is not None:
+        s = dataclasses.replace(s, model_lock=False)
+    if s.model_provider == proxy.DEVICE:
+        s = dataclasses.replace(s, model_provider=proxy.PROVIDER)
+    if inst.proxy_key and proxy.eligible(s, inst):
+        entry = {"base_url": f"http://127.0.0.1:{s.proxy_port}/v1", "key_env": proxy.ENV,
+                 "transport": "chat_completions"}
+        s = dataclasses.replace(s, hermes=render.merged(s.hermes, {"providers": {proxy.DEVICE: entry}}))
+    return s
 
 
 def model_table(hermes: dict) -> dict:
@@ -386,6 +392,8 @@ def ensure_container(s: Settings, inst: Instance, disk_gb: int | None = None) ->
             timeout=1800)
     elif "size" in devices(inst.name).get("root", {}):   # moved from a server with one pool, where it was a quota
         run(["incus", "config", "device", "unset", inst.name, "root", "size"])
+    if inst.moved:
+        proxy.remove_device(inst.name)   # before starting: its old gate port might serve something else here
     ensure_device(inst.name, "eth0", "nic", "nictype=routed", f"ipv4.address={inst.address}",
                   f"host_name=thinny-{inst.port}")
     ensure_policy(s, inst)
@@ -960,8 +968,22 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
     inst.group = inst.group if group is None else group
     unlocked_webui = s.model_lock and inst.frontend == "webui"   # starts on the server's lock's model, unlocked
     managed_model = model_table(hermes_settings(s, inst))   # before WebUI drops the pin
-    s = settings_for(s, inst)
     reg.save()
+    provider = s.model_provider if s.model_lock else managed_model.get("provider", s.model_provider)
+    sharing = provider in (proxy.DEVICE, proxy.PROVIDER) and not inst.moved
+    if sharing and not proxy.eligible(s, inst):
+        raise CommandError(f"CLIProxyAPI needs the Webapp and enrollment: thinny cli-proxy-api connect {name}; "
+                           f"then repeat thinny instance add {name}")
+    if proxy.eligible(s, inst) or inst.proxy_key:
+        available = proxy.apply(s, reg, adding=inst, require_models=sharing)
+        if sharing:
+            model = s.model if s.model_lock else managed_model.get("default") or s.model
+            if not model and not s.model_lock and available:
+                model = available[0]
+            if not model or model not in available:
+                raise CommandError(f"CLIProxyAPI does not offer {model or 'any models'}; sign in on the host first")
+            s = dataclasses.replace(s, model_provider=proxy.PROVIDER, model=model)
+    s = settings_for(s, inst)
 
     with step(f"{name}: container {inst.address}"):
         ensure_container(s, inst, disk_gb)
@@ -986,8 +1008,10 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
         inst.url = url_for(s, inst)
         reg.save()
         configure_webapp(s, inst)
+        if inst.proxy_key or inst.moved:
+            proxy.guest(s, inst)
         if not inst.moved:  # a moved instance keeps its users' choices
-            if not (s.model_lock or unlocked_webui):   # else the lock's: its group's, or its Hermes's default
+            if not (s.model_lock or unlocked_webui or sharing):   # else the lock's: its group's, or its Hermes's default
                 s = dataclasses.replace(s, model_provider=str(managed_model.get("provider", s.model_provider)))
                 s = dataclasses.replace(s, model=str(managed_model["default"]) if managed_model.get("default")
                                         else hermes_default_model(name, s.model_provider))
@@ -1022,11 +1046,14 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
         print(f"Remote phone proxy detached. Rotate the token on the PBX server, then: thinny pbx join {name} <fresh-export>")
     elif inst.shared_pbx:
         print(f"Connect the shared phone line with: thinny pbx connect {name}")
-    if inst.moved:
+    if inst.moved and s.model_provider == proxy.PROVIDER:
+        print(f"Check {name}'s CLIProxyAPI enrollment and host sign-ins: thinny cli-proxy-api status")
+    elif inst.moved:
         print(f"Next: if {name} did not use {s.model_provider} before, sign it in: "
               f"thinny instance login {name}")
     else:
-        print(f"Next: sign {name} in to {s.model_provider} before handing over: thinny instance login {name}")
+        if not sharing:
+            print(f"Next: sign {name} in to {s.model_provider} before handing over: thinny instance login {name}")
         if unlocked_webui:
             print(f"{name} is not locked: WebUI can't keep a model lock. New chats start on {s.model}, but its users "
                   "can choose any model.")
@@ -1170,6 +1197,8 @@ def change_frontend(s: Settings, reg: Registry, name: str, frontend: str) -> Non
     inst = _active(reg, name)
     before = settings_for(s, inst)
     if frontend == "webui":   # first: until the switch is saved, config apply keeps the Webapp
+        if inst.proxy_key or before.model_provider == proxy.PROVIDER and before.model_lock:
+            raise CommandError("WebUI cannot use CLIProxyAPI: change the model and disconnect it first")
         install_webui(name)
     if "webui" in (inst.frontend, frontend):
         inst.lock, inst.lock_provider = None, ""
@@ -1177,6 +1206,8 @@ def change_frontend(s: Settings, reg: Registry, name: str, frontend: str) -> Non
     if password := ensure_sign_in(inst):
         print(f"{name}: new password: {password}   (for both frontends; shown once)")
     reg.save()   # then config apply and a repeat finish the switch
+    if proxy.eligible(s, inst):
+        proxy.apply(s, reg)
     update_policy(s, inst)   # unlocked, it keeps the lock's model as its own
     configure_webapp(s, inst)
     start_or_restart_gateway(s, inst)
@@ -1238,8 +1269,15 @@ def lock(s: Settings, reg: Registry, name: str, models: list[str]) -> None:
     provider, model = model_of(s, reg, name)
     if not (models or model):
         raise CommandError(f"{name} has no model of its own: name the models: thinny instance lock {name} <model> ...")
+    if provider in (proxy.DEVICE, proxy.PROVIDER):
+        provider = proxy.PROVIDER
+        available = proxy.catalog(s, inst)
+        if missing := [m for m in models or [model] if m not in available]:
+            raise CommandError(f"CLIProxyAPI does not offer {', '.join(missing)}")
     inst.lock, inst.lock_provider = models or [model], provider
     reg.save()  # first: its config loses its model on the way, so a failure leaves the lock for apply to finish
+    if inst.proxy_key and not proxy.eligible(s, inst):
+        proxy.detach(s, reg, inst)
     update_policy(s, inst)
     restart_all(s, [], reg)
     print(f"{name} is locked to {provider}: {', '.join(inst.lock)}")
@@ -1251,6 +1289,8 @@ def unlock(s: Settings, reg: Registry, name: str) -> None:
     inst = _active(reg, name)
     inst.lock, inst.lock_provider = [], ""
     reg.save()  # first: a failure on the way leaves the unlock for apply to finish
+    if proxy.eligible(s, inst) and not inst.proxy_key:
+        proxy.apply(s, reg)
     update_policy(s, inst)
     restart_all(s, [], reg)
     print(f"{name} is unlocked: its users choose their models")
@@ -1273,7 +1313,22 @@ def default_model(s: Settings, reg: Registry, name: str, model: str | None = Non
     if model and (pinned := [key for key in ("model.provider", "model.default") if key in pinned_keys(policy)]):
         raise CommandError(f"{name}'s policy decides its {' and '.join(pinned)}: {model_edit(s, inst)}")
     uses, default = model_of(s, reg, name)
-    available = available_models(name)
+    if uses == proxy.DEVICE:
+        uses = proxy.PROVIDER
+    selecting = (provider or uses) == proxy.PROVIDER
+    available = {} if selecting and model else available_models(name)
+    for key in (proxy.PROVIDER, proxy.DEVICE):
+        available.pop(key, None)   # never trust a stale custom-provider cache for enrollment
+    if selecting or not model and inst.proxy_key:
+        try:
+            offered = proxy.catalog(s, inst)
+            if not offered:
+                raise CommandError("CLIProxyAPI has no models; sign in on the proxy host")
+            available[proxy.PROVIDER] = offered
+        except CommandError as exc:
+            if model:
+                raise
+            available[proxy.PROVIDER] = [str(exc)]
     if not model:
         print(f"{name}: new chats start on {default} ({_provider_name(uses)})" if default else
               f"{name}: no model is set for new chats; pick one: thinny instance model {name} <model>")
@@ -1288,7 +1343,7 @@ def default_model(s: Settings, reg: Registry, name: str, model: str | None = Non
     if provider not in available:
         raise CommandError(f"{name} is not signed in to {_provider_name(provider)}: thinny instance login {name}")
     # Hermes lists Claude's long-context models with [1m], and takes them without it too, as thinny suggests them.
-    if model not in available[provider] and f"{model}[1m]" not in available[provider]:
+    if model not in available[provider] and (provider == proxy.PROVIDER or f"{model}[1m]" not in available[provider]):
         raise CommandError(f"{_provider_name(provider)} offers {name} no model {model}; "
                            f"it offers {', '.join(available[provider])}")
     for key, value in (("model.provider", provider), ("model.default", model)):
@@ -1298,6 +1353,8 @@ def default_model(s: Settings, reg: Registry, name: str, model: str | None = Non
 
 def login(reg: Registry, name: str, provider: str) -> None:
     _active(reg, name)
+    if provider in (proxy.DEVICE, proxy.PROVIDER):
+        raise CommandError("CLIProxyAPI accounts sign in on the host, not in an instance")
     if provider == CLAUDE_PROVIDER:
         print(f"Signing {name} in to a Claude subscription. Give the link below to whoever uses {name}, then "
               "enter the code they get back.")
@@ -1340,6 +1397,8 @@ def disable(s: Settings, reg: Registry, name: str) -> None:
             pbx.disconnect(s, reg, name, disabling=True)
         except CommandError:
             log(f"{name}: shared line cleanup incomplete; retry thinny pbx disconnect {name}")
+    if inst.proxy_key:
+        proxy.detach(s, reg, inst)
     if container_state(name) is not None:
         stop(name)
     inst.state = "disabled"
@@ -1377,6 +1436,8 @@ def remove(s: Settings, reg: Registry, name: str, purge: bool = False, keep_mail
     if answer.strip() != name:
         raise CommandError("nothing removed")
 
+    if inst.proxy_key:
+        proxy.detach(s, reg, inst)
     if inst.mailbox:   # first: when Purelymail fails, the instance stays as it is
         if not keep_mailbox and not inst.own_mailbox:
             purelymail.delete(inst.mailbox)

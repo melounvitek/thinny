@@ -14,7 +14,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import (apply, backup, checks, dashboard, export, host, instances, mail, move, pbx, settings, system, telegram, trace,
+from . import (apply, backup, checks, dashboard, export, host, instances, mail, move, pbx, proxy, settings, system, telegram, trace,
                uninstall, update)
 from .registry import Registry, RegistryError, validate_name
 from .settings import SettingsError, load
@@ -103,7 +103,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("doctor", help="every isolation and health check, with fixes")
     upd = sub.add_parser("update", help="update thinny itself")
     upd.add_argument("--all", action="store_true",
-                     help="then every instance's Hermes and WebUI once min_release_age_hours old, even with "
+                     help="then Hermes, WebUI and local CLIProxyAPI once min_release_age_hours old, even with "
                           "auto_update off")
     upd.add_argument("--now", action="store_true", help="with --all: do not wait for min_release_age_hours")
     upd.add_argument("--dry-run", action="store_true", help="with --all: only report what would happen")
@@ -117,6 +117,13 @@ def main(argv: list[str] | None = None) -> int:
     edt.add_argument("--secrets", action="store_true",
                      help="the tokens instead, /etc/thinny/secrets.env (commands read them when they need them)")
     cfg.add_parser("apply", help="bring the server in line with config.toml after editing it")
+    cpa = sub.add_parser("cli-proxy-api", help="shared model accounts")
+    cpa = cpa.add_subparsers(dest="action", required=True, metavar="action")
+    cpa.add_parser("login", help="sign in on this host").add_argument("provider", choices=proxy.LOGINS)
+    cpa.add_parser("status", help="show the upstream, management UI and instance access")
+    for action, text in (("connect", "grant an instance access"), ("disconnect", "revoke access"),
+                         ("reset", "follow the server default and rotate the key")):
+        cpa.add_parser(action, help=text).add_argument("name")
     line = sub.add_parser("pbx", help="optional private shared phone line")
     line = line.add_subparsers(dest="action", required=True, metavar="action")
     for action, help_text in (("connect", "enroll an instance or change its allowed callers, PIN and destination"),
@@ -183,7 +190,7 @@ def main(argv: list[str] | None = None) -> int:
                                       "use. Its users can still choose others. A locked instance's lock decides.")
     mdl.add_argument("name", nargs="?", help="(none with --group)")
     mdl.add_argument("model", nargs="?", help="a model id it can use (default: show them)")
-    mdl.add_argument("--provider", choices=PROVIDERS, help="the model's provider (default: the one it uses)")
+    mdl.add_argument("--provider", choices=[*PROVIDERS, proxy.DEVICE], help="the model's provider (default: the one it uses)")
     lck = inst.add_parser("lock", help="lock an instance to models of the provider it uses, whatever the server's lock")
     lck.add_argument("name", nargs="?", help="(none with --group)")
     lck.add_argument("models", nargs="*", help="model ids it allows, the first by default (default: the one it uses)")
@@ -249,7 +256,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("trace")  # without help, so not listed: thinny-trace.service runs it
     sub.add_parser("metrics")  # without help, so not listed: thinny-metrics.timer runs it
     sub.add_parser("firewall-check")  # without help, so not listed: thinny-firewall.timer runs it
-    for commands in (sub, cfg, inst, grp, bkp, line):   # listed alphabetically in help
+    for commands in (sub, cfg, inst, grp, bkp, line, cpa):   # listed alphabetically in help
         commands._choices_actions.sort(key=lambda action: action.dest)
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["complete"]:   # not listed: the bash completion runs it, as whoever presses Tab
@@ -319,6 +326,9 @@ def main(argv: list[str] | None = None) -> int:
             return checks.run(s, Registry.load())
         if command == "status":
             return checks.status(s, Registry.load())
+        if command == "cli-proxy-api status":
+            proxy.status(s, Registry.load())
+            return 0
         if command == "pbx status":
             return pbx.status(Registry.load())
         if command == "backup list":
@@ -360,6 +370,10 @@ def main(argv: list[str] | None = None) -> int:
             reg = Registry.load()
             if command == "setup":
                 apply.setup(s)
+            elif command == "cli-proxy-api login":
+                proxy.login(s, a.provider)
+            elif a.command == "cli-proxy-api":
+                proxy.change(s, reg, a.name, a.action)
             elif command == "pbx connect":
                 if not sys.stdin.isatty():
                     raise CommandError("need a terminal for the PIN and speech key")
@@ -397,8 +411,14 @@ def main(argv: list[str] | None = None) -> int:
                 moved = a.name in reg.instances and reg.get(a.name).moved
                 asking = not moved and sys.stdin.isatty()  # a moved instance keeps its model and line
                 if asking and not s.model_lock:  # else the lock decides
-                    provider = ask_provider(f"Which model provider will {a.name} use?", s.model_provider)
-                    s = dataclasses.replace(s, model_provider=provider)
+                    existing = reg.instances.get(a.name)
+                    allowed = (frontend or (existing.frontend if existing else s.frontend)) == "webapp" and (
+                        proxy.eligible(s, existing) if existing else s.proxy_access == "all")
+                    if s.model_provider == proxy.DEVICE and not allowed:
+                        raise CommandError("CLIProxyAPI is the default but unavailable; use access all for new Webapps, "
+                                           "or pick another policy.model_provider and connect after add")
+                    provider = ask_provider(f"Which model provider will {a.name} use?", s.model_provider, shared=allowed)
+                    s = dataclasses.replace(s, model_provider=provider, model=s.model if provider == s.model_provider else "")
                 shared = a.shared_pbx or (a.name in reg.instances and reg.get(a.name).shared_pbx)
                 phone = ask_phone(a.name) if asking and not shared else None
                 instances.add(s, reg, a.name, access, url, frontend=frontend, phone=phone, group=a.group, cpu=a.cpu,
@@ -427,7 +447,8 @@ def main(argv: list[str] | None = None) -> int:
                 if a.group and not a.model:   # with --group, its one word is the model
                     a.name, a.model = None, a.name
                 for name in chosen(reg, [a.name] if a.name else [], a.group):
-                    instances.default_model(s, reg, name, a.model, PROVIDERS[a.provider][0] if a.provider else None)
+                    provider = proxy.PROVIDER if a.provider == proxy.DEVICE else PROVIDERS[a.provider][0] if a.provider else None
+                    instances.default_model(s, reg, name, a.model, provider)
             elif command == "instance lock":
                 if a.group and a.name:   # with --group, each is a model
                     a.name, a.models = None, [a.name, *a.models]
@@ -672,11 +693,13 @@ def ask_voice(*, shared: bool = False) -> dict[str, str]:
             "VOICE_TOOLS_OPENAI_KEY": ask_secret("OpenAI API key, for speech recognition on calls")}
 
 
-def ask_provider(question: str, default: str) -> str:
-    """The Hermes provider id of OpenAI or Anthropic (`default` when not on a terminal)."""
+def ask_provider(question: str, default: str, *, shared: bool = False) -> str:
     if not sys.stdin.isatty():
         return default
-    return choose(question, list(PROVIDERS.values()), default)
+    options = list(PROVIDERS.values())
+    if shared:
+        options.append((proxy.DEVICE, "CLIProxyAPI   the server's shared accounts"))
+    return choose(question, options, default)
 
 
 def ask_access(question: str, lan_address: str, default: str) -> str:

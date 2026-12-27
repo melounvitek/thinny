@@ -9,7 +9,7 @@ import socket
 import sys
 from pathlib import Path
 
-from . import dashboard, host, instances, pbx, purelymail, render, settings, system, telegram, update
+from . import dashboard, host, instances, pbx, proxy, purelymail, render, settings, system, telegram, update
 from .registry import Registry
 from .system import CommandError, log
 
@@ -32,6 +32,8 @@ def run() -> None:
                  f", mailbox {inst.mailbox}" for inst in reg.instances.values() if inst.mailbox}
     print("\n".join(f"  {inst.name} ({inst.state}{mailboxes.get(inst.name, '')})"
                     for inst in reg.instances.values()) or "  (none)")
+    if proxy.STATE.exists():
+        print("  CLIProxyAPI and its local sign-ins (not any remote account)")
     if reg.pbx_id:
         print(f"  {render.PBX} (shared PBX)")
     print("It also removes what thinny set up: the Incus profile and the instances' storage pools, the\n"
@@ -59,6 +61,19 @@ def run() -> None:
         system.run(["systemctl", "stop", "thinny-firewall.service"])   # a check that is running
     had_dashboard = host.dashboard_access() is not None
     dashboard.turn_off()
+    if proxy.STATE.exists():
+        proxy.stop(proxy.GATE)
+        proxy.stop(proxy.SERVICE)
+        host.unpublish(host.proxy_access(), "CLIProxyAPI")
+        for user in (proxy.GATE, proxy.SERVICE):
+            (host.SYSTEMD / f"{user}.service").unlink(missing_ok=True)
+            marker = proxy.STATE / f"created-{user}"
+            if marker.exists() and marker.read_text() == str(system.uid_of(user)):
+                system.run(["userdel", user])
+        proxy.GATE_FILE.unlink(missing_ok=True)
+        for path in (proxy.HOME, proxy.BIN, proxy.STATE):
+            if path.exists():
+                shutil.rmtree(path)
     left = []   # mailboxes Purelymail keeps: their failure must not keep thinny here
     for inst in reg.instances.values():
         if inst.mailbox and not inst.own_mailbox:
