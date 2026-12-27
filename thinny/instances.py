@@ -392,6 +392,8 @@ def ensure_container(s: Settings, inst: Instance, disk_gb: int | None = None) ->
             timeout=1800)
     elif "size" in devices(inst.name).get("root", {}):   # moved from a server with one pool, where it was a quota
         run(["incus", "config", "device", "unset", inst.name, "root", "size"])
+    if inst.moved:
+        proxy.remove_device(inst.name)   # before starting: its old gate port might serve something else here
     ensure_device(inst.name, "eth0", "nic", "nictype=routed", f"ipv4.address={inst.address}",
                   f"host_name=thinny-{inst.port}")
     ensure_policy(s, inst)
@@ -999,7 +1001,7 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
         inst.url = url_for(s, inst)
         reg.save()
         configure_webapp(s, inst)
-        if inst.proxy_key:
+        if inst.proxy_key or inst.moved:
             proxy.guest(s, inst)
         if not inst.moved:  # a moved instance keeps its users' choices
             if not (s.model_lock or unlocked_webui or sharing):   # else the lock's: its group's, or its Hermes's default
@@ -1035,7 +1037,9 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
     _print_access_hint(s, inst)
     if inst.shared_pbx:
         print(f"Connect the shared phone line with: thinny pbx connect {name}")
-    if inst.moved:
+    if inst.moved and s.model_provider == proxy.PROVIDER:
+        print(f"Check {name}'s CLIProxyAPI enrollment and host sign-ins: thinny cli-proxy-api status")
+    elif inst.moved:
         print(f"Next: if {name} did not use {s.model_provider} before, sign it in: "
               f"thinny instance login {name}")
     else:
@@ -1245,7 +1249,8 @@ def lock(s: Settings, reg: Registry, name: str, models: list[str]) -> None:
     provider, model = model_of(s, reg, name)
     if not (models or model):
         raise CommandError(f"{name} has no model of its own: name the models: thinny instance lock {name} <model> ...")
-    if provider == proxy.PROVIDER:
+    if provider in (proxy.DEVICE, proxy.PROVIDER):
+        provider = proxy.PROVIDER
         available = proxy.catalog(s, inst)
         if missing := [m for m in models or [model] if m not in available]:
             raise CommandError(f"CLIProxyAPI does not offer {', '.join(missing)}")
@@ -1291,11 +1296,13 @@ def default_model(s: Settings, reg: Registry, name: str, model: str | None = Non
     if uses == proxy.DEVICE:
         uses = proxy.PROVIDER
     selecting = (provider or uses) == proxy.PROVIDER
-    available = {} if model and selecting else available_models(name)
+    available = {} if selecting and model else available_models(name)
     for key in (proxy.PROVIDER, proxy.DEVICE):
         available.pop(key, None)   # never trust a stale custom-provider cache for enrollment
     if selecting or not model and inst.proxy_key:
         available[proxy.PROVIDER] = proxy.catalog(s, inst)
+        if not available[proxy.PROVIDER]:
+            raise CommandError('CLIProxyAPI has no models; sign in on the proxy host')
     if not model:
         print(f"{name}: new chats start on {default} ({_provider_name(uses)})" if default else
               f"{name}: no model is set for new chats; pick one: thinny instance model {name} <model>")
@@ -1364,6 +1371,8 @@ def disable(s: Settings, reg: Registry, name: str) -> None:
             pbx.disconnect(s, reg, name, disabling=True)
         except CommandError:
             log(f"{name}: could not finish revoking the shared line; retry thinny pbx disconnect {name}")
+    if inst.proxy_key:
+        proxy.change(s, reg, name, "disconnect")
     if container_state(name) is not None:
         stop(name)
     inst.state = "disabled"
@@ -1401,6 +1410,8 @@ def remove(s: Settings, reg: Registry, name: str, purge: bool = False, keep_mail
     if answer.strip() != name:
         raise CommandError("nothing removed")
 
+    if inst.proxy_key:
+        proxy.change(s, reg, name, "disconnect")
     if inst.mailbox:   # first: when Purelymail fails, the instance stays as it is
         if not keep_mailbox and not inst.own_mailbox:
             purelymail.delete(inst.mailbox)

@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import BinaryIO
 
-from . import host, instances, update
+from . import host, instances, proxy, update
 from .registry import Instance, Registry, RegistryError
 from .settings import Settings
 from .system import STATE_DIR, CommandError, log, run
@@ -47,6 +47,8 @@ def move(s: Settings, reg: Registry, names: list[str], to: str) -> None:
     for inst in targets:
         name = inst.name
         log(f"{name}: moving to {to} (its container stops for a few minutes)")
+        if inst.proxy_key:
+            proxy.change(s, reg, name, 'disconnect')  # no live host credentials or devices in the archive
         instances.stop(name)
         try:
             with tempfile.TemporaryDirectory(dir=STATE_DIR) as private:   # the archive holds the instance's secrets

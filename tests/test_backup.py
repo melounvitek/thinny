@@ -12,9 +12,9 @@ import types
 from pathlib import Path
 
 import pytest
-from test_instances import incus, server_disk  # noqa: F401 - incus: the fake Incus fixture
+from test_instances import incus, server_disk, shared  # noqa: F401 - incus: the fake Incus fixture
 
-from thinny import backup, checks, export, host, render, settings, trace, update
+from thinny import backup, checks, export, host, instances, proxy, render, settings, trace, update
 from thinny.registry import Instance, Registry
 from thinny.settings import Settings
 from thinny.system import CommandError
@@ -857,6 +857,20 @@ def test_an_instance_comes_back_as_it_was_and_its_state_just_before_is_kept(serv
     assert chats(incus, "alice") == "alice's chats, some deleted by mistake"
 
 
+def test_restore_rotates_inference_key(server, nas, shared, incus):
+    s = Settings(backup_target=S.backup_target, proxy_access="opt-in")
+    inst = server.get("alice")
+    inst.proxy_override = True
+    proxy.apply(s, server)
+    before = inst.proxy_key
+    assert before and backup.create(s, server) == 0
+    incus.calls.clear()
+    backup.restore(s, server, "alice")
+    assert inst.proxy_key and inst.proxy_key != before and shared[1] == [inst.proxy_key]
+    assert instances.env_values("alice")[proxy.ENV] == inst.proxy_key
+    assert incus.index("incus config device remove alice cli-proxy-api") < incus.index("incus start alice")
+
+
 def test_a_restore_takes_the_run_named(server, nas, incus):
     backup.create(S, server)
     [first] = runs(nas)
@@ -1279,6 +1293,24 @@ def old_server(server, nas, incus, tmp_path):
     (ca / "root.key").write_text("the one Caddy made on the new server")
     (ca.parents[2] / "certificates" / "local").mkdir(parents=True)
     return runs(nas)[-1]
+
+
+def test_restore_all_defers_remote_access_until_rejoined(server, nas, incus, tmp_path, monkeypatch):
+    settings.CONFIG_TOML.write_text(CONFIG + '[cli_proxy_api]\naccess="all"\nurl="https://peer.work.ts.net"\n')
+    settings.SECRETS_ENV.write_text(settings.SECRETS_ENV.read_text() + 'THINNY_CLI_PROXY_API_KEY=old-host\n')
+    inst = server.get('alice')
+    inst.proxy_override, inst.proxy_key = True, 'old-client'
+    server.save()
+    incus.containers['alice']['devices'][proxy.DEVICE] = {'type': 'proxy'}
+    instances.set_env('alice', {proxy.ENV: inst.proxy_key})
+    assert backup.create(S, server) == 0
+    reg = new_server(incus, tmp_path)
+    monkeypatch.setattr(proxy, 'remote', lambda s: pytest.fail('not joined'))
+    backup.restore_all(S, reg)
+    inst = Registry.load().get('alice')
+    assert inst.proxy_override and not inst.proxy_key and not settings.secret(proxy.REMOTE_KEY)
+    assert proxy.ENV not in instances.env_values('alice') and proxy.DEVICE not in instances.devices('alice')
+    assert settings.load(settings.CONFIG_TOML).proxy_url == 'https://peer.work.ts.net'
 
 
 def test_a_new_server_gets_the_old_ones_settings_and_instances_as_they_were(old_server, nas, incus, tmp_path, capsys):

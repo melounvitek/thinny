@@ -349,7 +349,8 @@ thinny instance restart --group sales   # instead of names: resize, login, model
   own account: with OpenAI's code within about 15 minutes; with Anthropic's link, they send you the
   code they get, which you type in. Signed in to another provider, they
   choose its models in the Webapp's model picker (Anthropic: *Claude Subscription DirectSDK
-  (Experimental)*). thinny offers OpenAI and Anthropic only; users set up others in Hermes.
+  (Experimental)*). For shared accounts instead of instance logins see [CLIProxyAPI](#cliproxyapi).
+  Users can set up other providers in Hermes.
 - `usage` shows admins how much of their ChatGPT or Claude subscription the users of each active
   instance (or of `alice`) used: the share of the 5-hour and the weekly limit, and when each
   resets, in the server's time, with the email of the account they signed in with. Hermes asks
@@ -449,6 +450,97 @@ thinny instance restart --group sales   # instead of names: resize, login, model
   host key (`sudo ssh admin@new-server true`). sudo hides your SSH agent: thinny uses root's key
   unless you run `sudo --preserve-env=SSH_AUTH_SOCK thinny instance move ...`.
 - A moved instance arrives in no [group](#groups). Its [instance settings](#instance-settings) stay on the old server.
+
+## CLIProxyAPI
+
+Optional, for **Webapp** instances only. One [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)
+can hold several model accounts. Sign in once on its host, not from each instance. Check each
+provider's terms first: a personal subscription may not permit proxying, automation or sharing.
+Everyone you connect can use the accounts' models and quotas, including from their own programs.
+A model lock is a Hermes guard, **not an access control on the proxy**. Don't connect people who
+shouldn't have that access. The proxy host sees prompts and responses.
+
+### Run it here
+
+In `thinny config edit` (or edit `config.toml` directly, then `thinny config apply`):
+
+```toml
+[cli_proxy_api]
+access = "opt-in"
+web_ui = "local"
+port = 8317
+```
+
+```sh
+thinny cli-proxy-api status           # UI address, SSH tunnel and where to read its password
+thinny cli-proxy-api login openai     # device login; repeat for another account
+thinny cli-proxy-api login anthropic # follow the upstream CLI's sign-in prompts
+```
+
+Alternatively open the upstream `/management.html` (first use can download it from GitHub).
+`local` uses `ssh -L 8317:127.0.0.1:8317 you@server`, then `http://localhost:8317/management.html`.
+Read the password privately with `sudo cat /var/lib/thinny-proxy/management`. `off` disables both
+the panel and management API. `lan` publishes the same port over HTTPS on a private `lan_address`,
+for private LAN sources only, using the [office CA](#access). `tailscale` uses Tailscale Serve HTTPS.
+These two publish the **entire upstream**, not just the panel. Limit access to administrators, use
+a separate browser profile and don't put it on a public tunnel. Don't change the listener, client
+keys, auth directory or management settings through the panel: thinny manages those. Account and
+provider settings live in `/var/lib/thinny-cli-proxy-api/` and survive updates and disabling.
+
+### Use another Tailscale computer instead
+
+On that machine run and manage CLIProxyAPI yourself, publish it privately over HTTPS, and issue a
+**dedicated inference key** for this thinny host. Set `THINNY_CLI_PROXY_API_KEY` in `thinny config
+edit --secrets` (not the management password). Then set:
+
+```toml
+[cli_proxy_api]
+access = "opt-in"
+url = "https://machine.tailnet.ts.net:9443"  # no path, query or trailing slash; port defaults to 443
+web_ui = "off"                              # or omit this line for a remote server
+```
+
+Run `thinny config apply` after a key change. The peer must appear in this host's Tailscale status
+with a Tailscale IPv4 address and a trusted certificate for that name. thinny checks `/v1/models`
+with and without the key before switching. It won't fall back to local accounts or change, publish,
+update or sign in to a remote server. Switching stops the local service but keeps its sign-ins.
+**Set Tailscale grants/ACLs**: allow this host to reach the remote port, and only administrators to
+reach management. Deny both to instances' own independent Tailscale clients. thinny cannot control
+those identities, subnet routers or their tailnet permissions.
+
+### Give instances access
+
+```sh
+thinny cli-proxy-api connect alice
+thinny instance model alice                         # asks for the current model list
+thinny instance model alice MODEL --provider cli-proxy-api
+thinny cli-proxy-api disconnect alice               # exclude even with access = "all"
+thinny cli-proxy-api reset alice                    # follow the server default; fresh key if granted
+```
+
+- Absent or `off` installs nothing and denies everyone, keeping the choices. `opt-in` needs an
+  explicit `connect`. `all` includes new and existing instances except exclusions, WebUI and locks
+  to another provider. Connecting doesn't switch models. Selecting a model doesn't grant access.
+  Switch a selected model or lock **before** disconnecting: otherwise those requests fail.
+- To suggest it at `instance add`, use `policy.model_provider = "cli-proxy-api"` with `access = "all"`.
+  Set `policy.model` to a model it serves, or leave it empty when unlocked to start on the first
+  model. The usual `policy.model_lock` and `allowed_models` apply; discovery doesn't extend them.
+  To finish an add waiting for opt-in, connect the pending name and repeat `instance add`.
+  After adding accounts refresh the Webapp's models or run `thinny instance model alice` again.
+  WebUI doesn't read the managed provider. Use the Webapp, not `--frontend webui`.
+- Reserve `port` and `port + 1` on this dedicated server. To change them, apply `off` first.
+  A reverse Incus device connects guest `127.0.0.1:8317` to a separate host gate on
+  `127.0.0.1:8318`, **never to management**. The guest has only its own revocable key in `.env`.
+  Only `GET /v1/models` and `POST /v1/chat/completions` (including streaming) pass. No other APIs,
+  query strings or WebSockets. Restarting the gate on enrollment changes can interrupt streams.
+  If reconciliation fails, fix the error and rerun `thinny config apply`; check `thinny doctor`.
+- Local installation uses the verified Linux amd64/arm64 no-plugin v8 build, Python YAML and
+  bcrypt, and Caddy for the gate (also in remote mode). Local releases follow `[hermes]`
+  `auto_update` and `min_release_age_hours`, including `thinny update --all --dry-run` and `--now`.
+  Backups are private: a container snapshot can hold its old client key. Restore rotates it. A move
+  disconnects first; destination access rules apply. Host OAuth sessions aren't backed up or moved.
+  After a server restore, rejoin Tailscale if needed, set a new remote key or sign back in locally
+  after `thinny config apply`. Uninstall deletes local accounts and data, never the remote service.
 
 ## Shared PBX
 

@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from test_instances import LOCKED, MARK, S, incus, server_disk  # noqa: F401 - incus: the fake Incus fixture
 
-from thinny import host, instances, move, render, trace, update
+from thinny import host, instances, move, proxy, render, trace, update
 from thinny.registry import Instance, Registry, RegistryError
 from thinny.system import CommandError
 
@@ -56,6 +56,15 @@ def refused(reg, message, s=S, access="local", release=RELEASE, disk_gb=30):
         with pytest.raises((CommandError, RegistryError), match=message):
             move.receive(s, reg, "alice", access, "", release, render.BUILT_INS, disk_gb, data)
     assert set(reg.instances) == names
+
+
+def test_receive_removes_old_inference_access_before_start(target, incus):
+    data = json.loads(archive().getvalue())
+    data['devices'][proxy.DEVICE] = {'type': 'proxy', 'connect': 'tcp:127.0.0.1:8317'}
+    data['files']['/home/alice/.hermes/.env'] += f'{proxy.ENV}=stale\n'
+    move.receive(S, target, 'alice', 'local', '', RELEASE, render.BUILT_INS, 30, archive(**data))
+    assert incus.index('incus config device remove alice cli-proxy-api') < incus.index('incus start alice')
+    assert proxy.ENV not in instances.env_values('alice') and not target.get('alice').proxy_key
 
 
 def test_a_moved_instance_keeps_its_users_settings_and_gets_this_servers_port_and_address(target, incus, tmp_path,

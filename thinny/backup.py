@@ -13,6 +13,7 @@ time, ISO 8601."""
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import datetime as dt
 import getpass
 import hashlib
@@ -30,7 +31,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import apply, backup_files, export, host, instances, render, settings, trace, update
+from . import apply, backup_files, export, host, instances, proxy, render, settings, trace, update
 from .registry import NAME_RE, Instance, Registry
 from .settings import Settings, secret
 from .system import STATE_DIR, CommandError, log, printable, run, step, write_file
@@ -529,6 +530,8 @@ def restore(s: Settings, reg: Registry, name: str, source: str | None = None) ->
         if instances.pool_sizes()[instances.pool_of(name)] < marker["disk_gb"] * 2**30:   # a purged name's new disk
             instances.set_limits(name, None, None, marker["disk_gb"])
         import_container(s, marker, marker["archive"], name)
+        if inst.proxy_key:
+            proxy.revoke(reg, [inst])
         inst.state, inst.moved, inst.built_ins = "pending", True, marker["built_ins"]
         reg.save()
         marker["step"] = "finish"
@@ -805,6 +808,11 @@ def restore_all(s: Settings, reg: Registry, source: str | None = None) -> None:
             # Recheck tools and formats before apply. With a leftover stage, only import_container
             # can measure space accurately, after removing both the extraction and the Incus import.
             restore_info(s, f"{run_name}.instance.{name}", name, check_space="stage" not in marker)
+    if s.proxy_access != "off":
+        # A fresh host has neither the previous host's OAuth sessions nor its Tailscale identity.
+        log("CLIProxyAPI deferred: join the tailnet and set this host's key if remote, then run thinny config apply "
+            "and sign in again if local")
+        s = dataclasses.replace(s, proxy_access="off")
     apply.apply(s)   # firewall, profile and units as the restored config.toml says, before any container starts
     for inst in sorted(reg.instances.values(), key=lambda inst: inst.port):
         if not members.get(inst.name):
@@ -816,6 +824,7 @@ def restore_all(s: Settings, reg: Registry, source: str | None = None) -> None:
                 details = restore_info(s, source_name, inst.name)
                 instances.create_pool(inst.name, details["disk_gb"])
             import_container(s, marker, source_name, inst.name)
+        proxy.remove_device(inst.name)
         if inst.moved and inst.state == "pending":
             instances.add(s, reg, inst.name, inst.access, inst.url if inst.access == "url" else "")
     with server_files(s, run_name) as root:
@@ -853,9 +862,15 @@ def restore_files(root: Path) -> None:
     An unfinished update's release is the release, so that every instance only moves forward."""
     def old(path: Path) -> Path:
         return root / str(path).lstrip("/")
-    for path in (settings.CONFIG_TOML, settings.SECRETS_ENV):
-        if old(path).exists():
-            shutil.copy2(old(path), path)
+    if old(settings.CONFIG_TOML).exists():
+        shutil.copy2(old(settings.CONFIG_TOML), settings.CONFIG_TOML)
+    if old(settings.SECRETS_ENV).exists():
+        path = settings.SECRETS_ENV
+        # Like the SSH key to the backups, the remote inference credential belongs to one host.
+        lines = [line for line in old(path).read_text().splitlines() if line.partition('=')[0].strip() != proxy.REMOTE_KEY]
+        if path.exists():
+            lines.extend(line for line in path.read_text().splitlines() if line.partition('=')[0].strip() == proxy.REMOTE_KEY)
+        write_file(path, '\n'.join(lines) + '\n', 0o600)
     for folder in (settings.CONFIG_TOML.parent / "groups", settings.CONFIG_TOML.parent / "instances", trace.DIR):
         if old(folder).exists():
             shutil.copytree(old(folder), folder, dirs_exist_ok=True)
@@ -866,6 +881,7 @@ def restore_files(root: Path) -> None:
             host.write_release(*old(path).read_text().split()[:2], into)
     reg = Registry.load(old(STATE_DIR / "instances.json"))
     for inst in reg.instances.values():
+        inst.proxy_key = ""
         if inst.state == "active":
             inst.state, inst.moved = "pending", True
     reg.save()

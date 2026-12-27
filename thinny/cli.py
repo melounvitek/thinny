@@ -99,7 +99,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("doctor", help="every isolation and health check, with fixes")
     upd = sub.add_parser("update", help="update thinny itself")
     upd.add_argument("--all", action="store_true",
-                     help="then every instance's Hermes and WebUI once min_release_age_hours old, even with "
+                     help="then Hermes, WebUI and local CLIProxyAPI once min_release_age_hours old, even with "
                           "auto_update off")
     upd.add_argument("--now", action="store_true", help="with --all: do not wait for min_release_age_hours")
     upd.add_argument("--dry-run", action="store_true", help="with --all: only report what would happen")
@@ -387,6 +387,9 @@ def main(argv: list[str] | None = None) -> int:
                     existing = reg.instances.get(a.name)
                     allowed = (frontend or (existing.frontend if existing else s.frontend)) == "webapp" and (
                         proxy.eligible(s, existing) if existing else s.proxy_access == "all")
+                    if s.model_provider == proxy.DEVICE and not allowed:
+                        raise CommandError('CLIProxyAPI is the default but unavailable; use access all for new Webapps, '
+                                           'or pick another policy.model_provider and connect after add')
                     provider = ask_provider(f"Which model provider will {a.name} use?", s.model_provider, shared=allowed)
                     s = dataclasses.replace(s, model_provider=provider, model=s.model if provider == s.model_provider else "")
                 shared = a.shared_pbx or (a.name in reg.instances and reg.get(a.name).shared_pbx)

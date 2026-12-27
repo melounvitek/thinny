@@ -8,7 +8,7 @@ from dataclasses import replace
 import pytest
 import yaml
 
-from thinny import host, proxy, settings, update
+from thinny import checks, host, proxy, settings, update
 from thinny.registry import Registry
 from thinny.settings import Settings, SettingsError
 from thinny.system import CommandError
@@ -48,6 +48,22 @@ def test_private_config_preserves_accounts(tmp_path, monkeypatch):
     assert not yaml.safe_load(proxy.config(replace(s, proxy_ui='off'), text, key))['management']['secret-key']
     with pytest.raises(CommandError):
         proxy.config(s, text, '')
+
+
+def test_doctor_checks_gate_isolation_without_showing_keys(monkeypatch):
+    s = Settings(proxy_access='all')
+    proxy.STATE.mkdir()
+    key = proxy.token('upstream')
+    (proxy.STATE / 'gate.env').write_text(f'UPSTREAM={key}\n')
+    (proxy.STATE / 'gate.env').chmod(0o600)
+    proxy.GATE_FILE.write_text(proxy.gate_config(s, '', 0))
+    monkeypatch.setattr(checks.system, 'run', lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0,
+                        'LISTEN 0 100 0.0.0.0:8318 0.0.0.0:*\n' if cmd[0] == 'ss' else 'active\n', ''))
+    monkeypatch.setattr(proxy, 'request', lambda *args, **kwargs: (200, b'{}'))
+    monkeypatch.setattr(proxy, 'verify_listener', lambda *args: None)
+    result = list(checks.inference(s, Registry()))
+    assert key not in str(result) and '8318' in str(result)
+    assert any(level == 'FAIL' and 'anonymous' in message for level, message, _ in result)
 
 
 def test_verified_download(tmp_path, monkeypatch):

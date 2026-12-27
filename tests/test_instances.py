@@ -330,6 +330,7 @@ def shared(incus, monkeypatch):
     clients = []
     monkeypatch.setattr(proxy, "local", lambda s, tag: catalog)
     monkeypatch.setattr(proxy, "models", lambda *a: catalog)
+    monkeypatch.setattr(proxy, "verify_listener", lambda *a: None)
     monkeypatch.setattr(proxy, "gate", lambda s, address, key, values: clients.__setitem__(slice(None), values))
     monkeypatch.setattr(proxy, "stop", lambda user: clients.clear() if user == proxy.GATE else None)
     return catalog, clients
@@ -435,6 +436,17 @@ def test_refuse_to_switch_away_from_selected_model(incus, shared, monkeypatch):
         proxy.apply(dataclasses.replace(s, proxy_url="https://host.tail.ts.net", proxy_ui="off"), reg)
     assert (proxy.STATE / "origin").read_text() == "http://127.0.0.1:8317"
     assert shared[1] == [reg.get("alice").proxy_key]
+
+
+def test_disable_revokes_only_its_key(incus, shared):
+    s = dataclasses.replace(S, proxy_access="all")
+    reg = Registry()
+    for name in ("alice", "bob"):
+        instances.add(s, reg, name, "local")
+    assert len(set(shared[1])) == 2
+    instances.disable(s, reg, "alice")
+    assert not reg.get("alice").proxy_key and shared[1] == [reg.get("bob").proxy_key]
+    assert proxy.DEVICE not in instances.devices("alice")
 
 
 def test_a_new_instance_gets_its_own_container_with_hermes(incus):
