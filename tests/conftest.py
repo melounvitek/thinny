@@ -1,6 +1,14 @@
 import pytest
 
-from thinny import host, instances, settings
+from thinny import host, instances, proxy, settings
+
+
+@pytest.fixture(autouse=True)
+def no_proxy(tmp_path, monkeypatch):
+    monkeypatch.setattr(proxy, 'STATE', tmp_path / 'proxy')
+    monkeypatch.setattr(proxy, 'HOME', tmp_path / 'home')
+    monkeypatch.setattr(proxy, 'BIN', tmp_path / 'bin')
+    monkeypatch.setattr(host, 'SYSTEMD', tmp_path / 'systemd')
 
 
 @pytest.fixture(autouse=True)

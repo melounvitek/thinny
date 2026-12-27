@@ -1,0 +1,249 @@
+"""One optional CLIProxyAPI on the host. Never run its binary or write its mutable files as root."""
+
+from __future__ import annotations
+
+import hashlib
+import http.client
+import importlib.util
+import io
+import json
+import platform
+import re
+import secrets
+import subprocess
+import tarfile
+import time
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from . import host, system
+from .registry import Registry
+from .settings import Settings
+from .system import CommandError, run, write_file
+
+REPO = 'router-for-me/CLIProxyAPI'
+FIRST = 'v8.1.39'
+SERVICE = 'thinny-cli-proxy-api'
+STATE = Path('/var/lib/thinny-proxy')   # root-owned, outside server backups
+HOME = Path('/var/lib/thinny-cli-proxy-api')   # writable by the upstream service only
+BIN = Path('/usr/local/lib/thinny-cli-proxy-api')
+LOGINS = {'openai': 'codex-device', 'anthropic': 'claude', 'copilot': 'copilot', 'antigravity': 'antigravity',
+          'kimi': 'kimi', 'xai': 'xai'}
+
+
+def token(name: str) -> str:
+    path = STATE / name
+    if not path.exists():
+        write_file(path, secrets.token_hex(32) + '\n', 0o600)
+    value = path.read_text().strip()
+    if not re.fullmatch('[a-f0-9]{64}', value):
+        raise CommandError(f'invalid CLIProxyAPI {name} secret')
+    return value
+
+
+def config(s: Settings, text: str, key: str) -> str:
+    import bcrypt
+    import yaml
+
+    if not key:
+        raise CommandError('missing CLIProxyAPI key')
+    try:
+        data = yaml.safe_load(text) if text else {}
+        data['config-version'] = 8
+        data.setdefault('server', {}).update(host='127.0.0.1', port=s.proxy_port, tls={'enable': False},
+                                              discovery={'enabled': False}, **{'trusted-proxies': [], 'commercial-mode': True})
+        data.setdefault('oauth', {})['auth-dir'] = str(HOME / 'auth')
+        data.setdefault('access', {})['api-keys'] = [key]
+        management = data.setdefault('management', {})
+        password = ''
+        if s.proxy_ui != 'off':
+            secret = token('management').encode()
+            password = management.get('secret-key', '')
+            if not re.fullmatch(r'\$2[aby]\$12\$.{53}', password) or not bcrypt.checkpw(secret, password.encode()):
+                password = bcrypt.hashpw(secret, bcrypt.gensalt()).decode()
+        management.update({'secret-key': password, 'disable-control-panel': not password, 'allow-remote': False})
+        obs = data.setdefault('observability', {})
+        obs['pprof'] = {'enable': False}
+        obs.setdefault('logs', {}).update({'debug': False, 'logging-to-file': False, 'request-log': False})
+        return yaml.safe_dump(data, sort_keys=False)
+    except (yaml.YAMLError, ValueError, TypeError, AttributeError):
+        raise CommandError(f'invalid {HOME}/config.yaml') from None
+
+
+def download(url: str) -> bytes:
+    with urllib.request.urlopen(url, timeout=90) as response:
+        return response.read()
+
+
+def install(tag: str, binary: Path) -> None:
+    arch = {'x86_64': 'amd64', 'aarch64': 'aarch64'}.get(platform.machine())
+    if not arch or not re.fullmatch(r'v8\.\d+\.\d+', tag):
+        raise CommandError('CLIProxyAPI needs a stable v8 release on amd64 or arm64')
+    url = f'https://github.com/{REPO}/releases/download/{tag}/'
+    name = f'CLIProxyAPI_{tag[1:]}_linux_{arch}_no-plugin.tar.gz'
+    try:
+        checksums = download(url + 'checksums.txt').decode().splitlines()
+        data = download(url + name)
+        if f'{hashlib.sha256(data).hexdigest()}  {name}' not in checksums:
+            raise CommandError('CLIProxyAPI checksum mismatch')
+        with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as archive:
+            entry = archive.getmember('cli-proxy-api')
+            if not entry.isfile():
+                raise CommandError('invalid CLIProxyAPI binary')
+            tmp = binary.with_suffix('.tmp')
+            tmp.write_bytes(archive.extractfile(entry).read())
+            tmp.chmod(0o755)
+            tmp.replace(binary)
+    except (OSError, KeyError, tarfile.TarError) as e:
+        raise CommandError(f'cannot install CLIProxyAPI {tag}: {e}') from None
+
+
+def request(origin: str, key: str, path: str = '/v1/models') -> tuple[int, bytes]:
+    url = urlsplit(origin)
+    client = http.client.HTTPSConnection if url.scheme == 'https' else http.client.HTTPConnection
+    conn = client(url.hostname, url.port, timeout=5)  # no proxy environment or redirects
+    try:
+        conn.request('GET', path, headers={'Authorization': 'Bearer ' + key} if key else {})
+        response = conn.getresponse()
+        return response.status, response.read(2_000_000)
+    except (OSError, http.client.HTTPException):
+        raise CommandError('CLIProxyAPI is unreachable') from None
+    finally:
+        conn.close()
+
+
+def models(origin: str, key: str) -> list[str]:
+    if not key or request(origin, '')[0] not in (401, 403):
+        raise CommandError('CLIProxyAPI must reject anonymous requests')
+    status, body = request(origin, key)
+    if status != 200:
+        raise CommandError(f'CLIProxyAPI /v1/models failed (HTTP {status})')
+    try:
+        rows = json.loads(body)['data']
+        if isinstance(rows, list) and all(isinstance(row['id'], str) and row['id'].isprintable() for row in rows):
+            return [row['id'] for row in rows]
+    except (KeyError, TypeError, ValueError):
+        pass
+    raise CommandError('invalid CLIProxyAPI model list')
+
+
+def unit(user: str, command: str, options: str) -> str:
+    return f'''[Unit]
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User={user}
+ExecStart={command}
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+StandardOutput=null
+StandardError=null
+{options}
+
+[Install]
+WantedBy=multi-user.target
+'''
+
+
+def account(user: str, home: str = '/nonexistent') -> None:
+    if system.uid_of(user) is None:
+        run(['useradd', '--system', '--home-dir', home, '--shell', '/usr/sbin/nologin', user])
+
+
+def service_cmd(*args: str) -> list[str]:
+    return ['runuser', '-u', SERVICE, '--', 'env', '-i', f'HOME={HOME}', 'PATH=/usr/bin:/bin', *args]
+
+
+def save_config(text: str) -> None:
+    run(service_cmd('sh', '-c', 'umask 077; cat > .config.new && mv -f .config.new config.yaml'), cwd=HOME, input=text)
+
+
+def local(s: Settings, tag: str) -> list[str]:
+    missing = ['python3-' + package for package in ('yaml', 'bcrypt') if not importlib.util.find_spec(package)]
+    if missing:
+        run(['apt-get', 'install', '-y', *missing])
+    account(SERVICE, str(HOME))
+    run(['install', '-d', '-o', SERVICE, '-m', '700', str(HOME)])
+    run(service_cmd('mkdir', '-p', '-m', '700', 'auth'), cwd=HOME)
+    BIN.mkdir(exist_ok=True)
+    binary = BIN / tag
+    if not binary.exists():
+        install(tag, binary)
+    key = token('upstream')
+    previous = run(service_cmd('sh', '-c', 'if test -e config.yaml; then cat config.yaml; fi'), cwd=HOME).stdout
+    text = config(s, previous, key)
+    path = host.SYSTEMD / f'{SERVICE}.service'
+    old_unit = path.read_text() if path.exists() else ''
+    command = f'{binary} -config {HOME}/config.yaml'
+    desired = unit(SERVICE, command, f'WorkingDirectory={HOME}\nReadWritePaths={HOME}')
+    enabled = old_unit and run(['systemctl', 'is-enabled', SERVICE], check=False).returncode == 0
+    changed = previous != text or desired != old_unit
+    try:
+        if changed:
+            if old_unit:
+                run(['systemctl', 'stop', SERVICE])
+            save_config(text)
+        report = run(service_cmd(*command.split(), '-check-config'), cwd=HOME, check=False)
+        if report.returncode:
+            raise CommandError('CLIProxyAPI rejected config.yaml')
+        summary = json.loads(report.stdout)['summary']
+        if summary['host'] != '127.0.0.1' or summary['port'] != s.proxy_port or summary['api_key_count'] != 1 or \
+                summary['management_enabled'] != (s.proxy_ui != 'off') or summary['tls_enabled']:
+            raise CommandError('unsafe CLIProxyAPI config.yaml')
+        if write_file(path, desired):
+            run(['systemctl', 'daemon-reload'])
+        run(['systemctl', 'enable', '--now', SERVICE])
+        for attempt in range(20):
+            try:
+                available = models(f'http://127.0.0.1:{s.proxy_port}', key)
+                break
+            except CommandError:
+                if attempt == 19:
+                    raise
+                time.sleep(0.5)
+    except BaseException:
+        if changed:
+            if path.exists():
+                run(['systemctl', 'disable', '--now', SERVICE])
+            save_config(previous)
+            if old_unit:
+                write_file(path, old_unit)
+                run(['systemctl', 'daemon-reload'])
+                if enabled:
+                    run(['systemctl', 'enable', '--now', SERVICE])
+            else:
+                path.unlink(missing_ok=True)
+        raise
+    host.write_release(tag, hashlib.sha256(binary.read_bytes()).hexdigest(), STATE / 'release')
+    return available
+
+
+def login(s: Settings, provider: str) -> None:
+    release = host.release(STATE / 'release')
+    if s.proxy_access == 'off' or s.proxy_url or not release:
+        raise CommandError('login needs a local CLIProxyAPI; run thinny config apply first')
+    cmd = service_cmd(str(BIN / release[0]), '-config', str(HOME / 'config.yaml'), f'-{LOGINS[provider]}-login', '-no-browser')
+    if subprocess.run(cmd, cwd=HOME, umask=0o077).returncode:
+        raise CommandError('CLIProxyAPI login failed')
+
+
+def apply(s: Settings, reg: Registry) -> None:
+    if s.proxy_access == 'off' or s.proxy_url:
+        if (host.SYSTEMD / f'{SERVICE}.service').exists():
+            run(['systemctl', 'disable', '--now', SERVICE])
+        return
+    if any(i.port in (s.proxy_port, s.proxy_port + 1) for i in reg.current()):
+        raise CommandError('CLIProxyAPI port conflicts with a Webapp')
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    local(s, (host.release(STATE / 'release') or (FIRST,))[0])

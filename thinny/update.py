@@ -12,7 +12,7 @@ import threading
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
-from . import host, instances, render, system
+from . import host, instances, proxy, render, system
 from .registry import Instance, Registry
 from .settings import Settings
 from .system import STATE_DIR, CommandError, as_user, lock, log, write_file
@@ -88,6 +88,15 @@ def run(s: Settings, reg: Registry, *, dry_run: bool = False, manual: bool = Fal
             detail += f"; WebUI {webui_detail}"
             if webui_result in ("ok", "available") and result in ("up-to-date", "waiting"):
                 result = webui_result
+        if s.proxy_access != "off" and not s.proxy_url and (proxy.STATE / "release").exists():
+            outcome, message, tag = due(s, dry_run=dry_run, manual=manual, now=now, repo=proxy.REPO,
+                                        path=proxy.STATE / "release")
+            if outcome == "due":
+                proxy.local(s, tag)
+                outcome, message = "ok", f"updated to {tag}"
+            detail += f"; CLIProxyAPI {message}"
+            if outcome in ("ok", "available") and result in ("up-to-date", "waiting"):
+                result = outcome
         if result == "ok" and REBOOT_REQUIRED.exists():
             detail += "; the OS needs a reboot"
     except Exception as e:  # noqa: BLE001 - any failure must end as FAILED

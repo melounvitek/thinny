@@ -14,7 +14,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import (apply, backup, checks, dashboard, export, host, instances, mail, move, pbx, settings, system, telegram, trace,
+from . import (apply, backup, checks, dashboard, export, host, instances, mail, move, pbx, proxy, settings, system, telegram, trace,
                uninstall, update)
 from .registry import Registry, RegistryError, validate_name
 from .settings import SettingsError, load
@@ -113,6 +113,9 @@ def main(argv: list[str] | None = None) -> int:
     edt.add_argument("--secrets", action="store_true",
                      help="the tokens instead, /etc/thinny/secrets.env (commands read them when they need them)")
     cfg.add_parser("apply", help="bring the server in line with config.toml after editing it")
+    cpa = sub.add_parser("cli-proxy-api", help="shared model accounts")
+    cpa = cpa.add_subparsers(dest="action", required=True, metavar="action")
+    cpa.add_parser("login", help="sign in on this host").add_argument("provider", choices=proxy.LOGINS)
     line = sub.add_parser("pbx", help="optional private shared phone line")
     line = line.add_subparsers(dest="action", required=True, metavar="action")
     for action, help_text in (("connect", "enroll an instance or change its allowed callers, PIN and destination"),
@@ -231,7 +234,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("trace")  # without help, so not listed: thinny-trace.service runs it
     sub.add_parser("metrics")  # without help, so not listed: thinny-metrics.timer runs it
     sub.add_parser("firewall-check")  # without help, so not listed: thinny-firewall.timer runs it
-    for commands in (sub, cfg, inst, grp, bkp, line):   # listed alphabetically in help
+    for commands in (sub, cfg, inst, grp, bkp, line, cpa):   # listed alphabetically in help
         commands._choices_actions.sort(key=lambda action: action.dest)
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["complete"]:   # not listed: the bash completion runs it, as whoever presses Tab
@@ -342,6 +345,8 @@ def main(argv: list[str] | None = None) -> int:
             reg = Registry.load()
             if command == "setup":
                 apply.setup(s)
+            elif command == "cli-proxy-api login":
+                proxy.login(s, a.provider)
             elif command == "pbx connect":
                 if not sys.stdin.isatty():
                     raise CommandError("need a terminal for the PIN and speech key")
