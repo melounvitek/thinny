@@ -669,8 +669,12 @@ def _env_lines(name: str) -> list[str]:
 
 def env_values(name: str) -> dict[str, str]:
     """The instance's .env, the values set_env wrote unquoted, others as they are."""
+    return _parse_env(_env_lines(name))
+
+
+def _parse_env(lines: list[str]) -> dict[str, str]:
     values = {}
-    for key, _, value in (line.partition("=") for line in _env_lines(name)):
+    for key, _, value in (line.partition("=") for line in lines):
         try:
             values[key] = json.loads(value) if value.startswith('"') else value
         except ValueError:
@@ -678,10 +682,13 @@ def env_values(name: str) -> dict[str, str]:
     return values
 
 
-def set_env(name: str, values: dict[str, str], *, remove: set[str] | None = None) -> None:
+def set_env(name: str, values: dict[str, str], *, remove: set[str] | None = None, expected: dict | None = None) -> None:
     """`values` in the instance's .env, in place of what it had for their keys."""
+    lines = _env_lines(name)
+    if expected is not None and _parse_env(lines) != expected:
+        raise CommandError(f"{name}: .env changed or unreadable; retry")
     replaced = values.keys() | (remove or set())
-    lines = [line for line in _env_lines(name) if line.partition("=")[0] not in replaced]
+    lines = [line for line in lines if line.partition("=")[0] not in replaced]
     # Double-quoted with \ and " escaped: Hermes (python-dotenv) and the phone plugin's install script both read
     # a password with $, #, quotes or backslashes so. In single quotes, a closing backslash breaks dotenv.
     write_user_file(name, str(home(name) / ".env"), "\n".join(

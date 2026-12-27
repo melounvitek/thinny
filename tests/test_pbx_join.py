@@ -129,6 +129,8 @@ def gateway(incus, monkeypatch, tmp_path):
     original = incus.answer
 
     def answer(cmd, input=None):
+        if cmd[:4] == ["ip", "-4", "route", "get"]:
+            return f"{cmd[4]} dev {getattr(incus, 'route', 'tailscale0')} table 52", 0
         if cmd[:2] == ["incus", "query"] and cmd[-1] == "/1.0/instances/alice":
             devices = guest["devices"]
             return json.dumps({"devices": devices, "expanded_devices": devices | guest.get("profile", {})}), 0
@@ -188,7 +190,8 @@ def test_join_only_the_selected_guest_and_refresh_without_resetting_voice(gatewa
 
 
 @pytest.mark.parametrize("problem", ["pending", "stopped", "pool", "eth0", "port", "local", "line", "sip", "asterisk",
-                                     "peer", "pin", "dirty", "deps", "disabled", "device", "inherited", "listener", "alias"])
+                                     "peer", "route", "pin", "dirty", "deps", "disabled", "device", "inherited", "listener",
+                                     "alias", "quoted", "other"])
 def test_no_changes_or_prompts_for_incompatible_target(gateway, invite, incus, problem):
     reg, guest = gateway
     inst = reg.get("alice")
@@ -204,12 +207,17 @@ def test_no_changes_or_prompts_for_incompatible_target(gateway, invite, incus, p
         inst.port = 9443
     elif problem == "local":
         inst.pbx = {"token": "existing"}
-    elif problem in ("sip", "line", "alias"):
-        instances.set_env("alice", {{"sip": " export SIP_USER ", "line": "PHONE_PBX_TOKEN", "alias": "export PHONE_PIN"}[problem]: "x"})
+    elif problem == "other":
+        reg.add("bob", "local", S.port_range).remote_pbx = {"id": "jb-hermes"}
+    elif problem in ("sip", "line", "alias", "quoted"):
+        key = {"sip": " export SIP_USER ", "line": "PHONE_PBX_TOKEN", "alias": "export PHONE_PIN", "quoted": "'SIP_USER'"}
+        instances.set_env("alice", {key[problem]: "x"})
     elif problem == "asterisk":
         guest["files"]["/home/alice/.hermes/phone/asterisk/pjsip.conf"] = "local"
     elif problem == "peer":
         incus.peers.clear()
+    elif problem == "route":
+        incus.route = "eth0"
     elif problem == "pin":
         guest["revision"] = "f" * 40
     elif problem == "dirty":
@@ -309,6 +317,27 @@ def test_disconnect_is_local_only_and_preserves_speech_key(joined, incus, capsys
     assert DEVICE not in guest["devices"] and CA not in guest["files"]
     assert guest["hermes_config"]["platforms.phone.enabled"] == "false" and incus.ran("gateway restart")
     assert not incus.ran("nft") and not incus.ran("thinny-pbx")
+
+
+    pbx.disconnect(S, reg, "alice")  # an operator retry must not reconfigure a local PBX or firewall
+
+
+def test_a_failed_env_reread_does_not_replace_other_credentials(gateway, invite, monkeypatch):
+    reg, guest = gateway
+    before = instances.env_values("alice")
+    original = instances._env_lines
+    reads = 0
+
+    def lose_file(name):
+        nonlocal reads
+        reads += 1
+        return original(name) if reads == 1 else []
+
+    with monkeypatch.context() as patch:
+        patch.setattr(instances, "_env_lines", lose_file)
+        with pytest.raises(CommandError):
+            pbx.join(S, reg, "alice", invite, lambda: VOICE)
+    assert instances.env_values("alice") == before and DEVICE not in guest["devices"]
 
 
 def test_changed_device_is_never_replaced_or_removed(joined, invite, incus):

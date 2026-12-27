@@ -267,6 +267,7 @@ def check_leaf(cert: str) -> None:
     with tempfile.NamedTemporaryFile(mode="w") as f:
         f.write(cert)
         f.flush()
+
         def openssl(*args):
             return subprocess.run(["openssl", *args], check=True, capture_output=True, text=True, timeout=10).stdout
 
@@ -314,7 +315,7 @@ def invitation(path: Path) -> dict:
 
 def client_env(name: str) -> dict:
     env = instances.env_values(name)
-    if not env or any(re.match(r"\s*(?:export\s+)?SIP_", key) for key in env):
+    if not env or any(re.match(r"\s*(?:export\s+)?'?SIP_", key) for key in env):
         raise CommandError(f"{name}: need a readable .env without SIP settings")
     if not system.as_user(name, ["test", "-e", str(instances.home(name) / "phone/asterisk/pjsip.conf")],
                           check=False).returncode:
@@ -355,13 +356,14 @@ def join(s: Settings, reg: Registry, name: str, path: Path, ask: Callable[[], di
             or any(i.name != name and i.remote_pbx.get("id") == remote for i in reg.current())):
         raise CommandError("conflicting shared PBX enrollment; disconnect it first")
     peers = (host.tailscale_status() or {}).get("Peer") or {}
-    if not any(ip in (peer.get("TailscaleIPs") or []) for peer in peers.values()):
-        raise CommandError("the invitation must point to a Tailscale peer of this host")
+    if (not any(ip in (peer.get("TailscaleIPs") or []) for peer in peers.values())
+            or not re.search(r"\bdev tailscale0\b", system.run(["ip", "-4", "route", "get", ip]).stdout)):
+        raise CommandError("the invitation must point to a Tailscale peer reachable via tailscale0 on this host")
     if instances.container_state(name) != "RUNNING":
         raise CommandError(f"{name}: container not running")
     device = client_device(inst)
-    if not device and system.as_user(name, ["python3", "-I", "-c", f"import socket; socket.socket().bind(('127.0.0.1', {PBX_PORT}))"],
-                                     check=False).returncode:
+    probe = f"import socket; socket.socket().bind(('127.0.0.1', {PBX_PORT}))"
+    if not device and system.as_user(name, ["python3", "-I", "-c", probe], check=False).returncode:
         raise CommandError(f"{name}: need {LOOPBACK} free in the container")
     env = client_env(name)
     ca = str(instances.home(name) / "pbx.crt")
@@ -400,7 +402,7 @@ def join(s: Settings, reg: Registry, name: str, path: Path, ask: Callable[[], di
             if write_cert:
                 system.write_user_file(name, ca, cert)
             if write_env:
-                instances.set_env(name, values)
+                instances.set_env(name, values, expected=env)
             if not device:
                 system.run(["incus", "config", "device", "add", name, CLIENT_DEVICE, "proxy",
                             *(f"{k}={v}" for k, v in proxy.items() if k != "type")])
@@ -574,7 +576,8 @@ def leave(s: Settings, reg: Registry, inst: Instance, *, disabling: bool) -> Non
             instances.set_config(instances.settings_for(s, inst), name, {"platforms.phone.enabled": "false"})
             keys = {k for k in env if k.startswith("PHONE_PBX_")}
             if keys:
-                instances.set_env(name, {}, remove=keys | {"PHONE_PIN", "PHONE_ALLOWED_CALLERS", "PHONE_HOME_NUMBER"})
+                remove = keys | {"PHONE_PIN", "PHONE_ALLOWED_CALLERS", "PHONE_HOME_NUMBER"}
+                instances.set_env(name, {}, remove=remove, expected=env)
             system.as_user(name, ["rm", "-f", str(instances.home(name) / "pbx.crt")])
             if not disabling:
                 instances.start_or_restart_gateway(s, inst)
@@ -596,6 +599,9 @@ def disconnect(s: Settings, reg: Registry, name: str, *, disabling: bool = False
         return leave(s, reg, inst, disabling=disabling)
     if not inst.shared_pbx:
         raise CommandError(f"{name} is not a shared PBX client")
+    if not inst.pbx and not reg.pbx_id:
+        print(f"{name}: already disconnected locally")
+        return
     # Revocation must also work during an outage. Close the NIC before asking the PBX,
     # and publish even on retry when this instance no longer has a route.
     inst.pbx = {}
