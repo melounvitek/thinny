@@ -8,6 +8,8 @@ def no_proxy(tmp_path, monkeypatch):
     monkeypatch.setattr(proxy, 'STATE', tmp_path / 'proxy')
     monkeypatch.setattr(proxy, 'HOME', tmp_path / 'home')
     monkeypatch.setattr(proxy, 'BIN', tmp_path / 'bin')
+    monkeypatch.setattr(proxy, 'GATE_FILE', tmp_path / 'inference.json')
+    monkeypatch.setattr(host, 'PROXY_PUBLICATION', proxy.STATE / 'publication')
     monkeypatch.setattr(host, 'SYSTEMD', tmp_path / 'systemd')
 
 

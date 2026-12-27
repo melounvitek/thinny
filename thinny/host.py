@@ -33,6 +33,7 @@ INSTALLER_URL = "https://hermes-agent.nousresearch.com/install.sh"
 CATALOG_URL = "https://raw.githubusercontent.com/NousResearch/hermes-agent/main/plugin-catalog/{}.yaml"
 RELEASE_FILE = STATE_DIR / "release"   # "<tag> <commit>": the Hermes release all instances run
 WEBUI_RELEASE_FILE = STATE_DIR / "webui-release"   # the same for WebUI, of the instances that use it
+PROXY_PUBLICATION = Path('/var/lib/thinny-proxy/publication')
 DASHBOARD_STATE = STATE_DIR / "dashboard"   # "<port> <access>" while thinny runs the dashboard (dashboard.py)
 
 
@@ -187,16 +188,19 @@ def reconcile_access(s: Settings, reg: Registry) -> None:
     Tailscale instances; nothing else published in the Webapp port range. The dashboard's port too, like an
     instance's (dashboard.py stops serving an old one over Tailscale)."""
     dashboard_port, dashboard = dashboard_access() or (0, "")
+    proxy_port, proxy = proxy_access() or (0, '')
     lan = [inst.port for inst in reg.current() if inst.access == "lan"]
     if dashboard == "lan":
         lan.append(dashboard_port)
+    if proxy == 'lan':
+        lan.append(proxy_port)
     tunnel = [(inst.url, inst.port) for inst in reg.current() if inst.access == "url"] if s.tunnel_port else []
     if lan or tunnel or CADDYFILE.exists() and "thinny" in CADDYFILE.read_text():
         if (lan or tunnel) and not shutil.which("caddy"):
             log("installing Caddy")
             run(["apt-get", "install", "-y", "-q", "caddy"], env={"DEBIAN_FRONTEND": "noninteractive",
                                                                 "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}, timeout=900)
-        if write_file(CADDYFILE, render.caddyfile(s, lan, tunnel)):
+        if write_file(CADDYFILE, render.caddyfile(s, lan, tunnel, proxy_port)):
             run(["caddy", "validate", "--config", str(CADDYFILE), "--adapter", "caddyfile"], check=False)
             run(["systemctl", "restart", "caddy"])  # no admin API, so no reload
     # Only caddy can read its own copy. A certificate authority Caddy has not created yet is copied
@@ -210,6 +214,8 @@ def reconcile_access(s: Settings, reg: Registry) -> None:
     wanted = {inst.port for inst in reg.current() if inst.access == "tailscale"}
     if dashboard == "tailscale":
         wanted.add(dashboard_port)
+    if proxy == 'tailscale':
+        wanted.add(proxy_port)
     served = tailscale_served_ports()
     low, high = s.port_range
     for port in sorted(wanted - served):
@@ -226,6 +232,13 @@ def tailscale_served_ports() -> set[int]:
         return {int(port) for port in json.loads(out or "{}").get("TCP") or {}}
     except ValueError as e:
         raise CommandError(f"tailscale serve status --json: {e}") from None
+
+
+def proxy_access() -> tuple[int, str] | None:
+    if not PROXY_PUBLICATION.exists():
+        return None
+    port, access = PROXY_PUBLICATION.read_text().split()
+    return int(port), access
 
 
 def dashboard_access() -> tuple[int, str] | None:
