@@ -524,6 +524,8 @@ def apply(s: Settings, reg: Registry, *, adding: Instance | None = None, rotate:
                         system.log(f"{inst.name}: its lock requires CLIProxyAPI but it is off")
             (STATE / "port").unlink(missing_ok=True)
         return []
+    if reg.pbx_ip:
+        host.check_pbx_port(s, reg)
     if any(i.port in (s.proxy_port, s.proxy_port + 1) for i in reg.current()):
         raise CommandError("CLIProxyAPI port conflicts with a Webapp")
     STATE.mkdir(mode=0o700, exist_ok=True)

@@ -187,8 +187,9 @@ def check_pbx_port(s: Settings, reg: Registry) -> None:
     port = render.PBX_PORT
     if (s.port_range[0] <= port <= s.port_range[1] or port == s.tunnel_port
             or s.dashboard_enabled and port == s.dashboard_port or (dashboard_access() or (0,))[0] == port
-            or any(i.port == port for i in reg.instances.values())):
-        raise CommandError(f"reserve TCP {port} for the remote PBX outside Webapp, dashboard and tunnel ports")
+            or s.proxy_access != "off" and port in (s.proxy_port, s.proxy_port + 1)
+            or (proxy_access() or (0,))[0] == port or any(i.port == port for i in reg.instances.values())):
+        raise CommandError(f"reserve TCP {port} for the remote PBX outside Webapp, dashboard, CLIProxyAPI and tunnel ports")
 
 
 def reconcile_access(s: Settings, reg: Registry) -> None:

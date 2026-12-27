@@ -639,13 +639,12 @@ thinny pbx disconnect alice  # revoke route and token; keep the instance and its
 ### Remote PBX gateways
 
 Optional, inbound only. One PBX can also route calls to a gateway on another Thinny PC.
-Inviting an offline gateway still
-changes the menu immediately: for the same mobile, `jb-hermes` is key 1 and `vitek` key 2.
+Inviting an offline gateway still changes the menu immediately: for the same mobile, `jb-hermes` is key 1 and `vitek` key 2.
 Selecting an offline gateway ends the call. Set a distinct `--menu-label` on the local gateway
 first. Work **while the line is idle**: changes can drop calls and restart every local gateway.
 
-1. On the PBX host reserve TCP 9443 outside the Webapp range, dashboard, tunnel and other
-   listeners. Use Tailscale with raw TCP Serve. **Before inviting**, restrict tailnet access to
+1. On the PBX host reserve TCP 9443 outside the Webapp range, dashboard, CLIProxyAPI,
+   inference gate, tunnel and other listeners. Use Tailscale with raw TCP Serve. **Before inviting**, restrict tailnet access to
    this server on TCP 9443 to just the intended gateway hosts. Check the effective ACL/grants,
    including broader allow rules: the default may allow everyone. Thinny cannot verify the policy.
    Verify private Serve and access from allowed and denied hosts before relying on it; the offline

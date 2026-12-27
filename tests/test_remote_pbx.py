@@ -5,7 +5,7 @@ import os
 import pytest
 from test_pbx import ALICE, S, clients, incus, server  # noqa: F401 - fake Incus and shared PBX
 
-from thinny import host, instances, pbx, render, system
+from thinny import host, instances, pbx, proxy, render, system
 from thinny.registry import RegistryError
 from thinny.system import CommandError
 
@@ -116,6 +116,17 @@ def test_remote_preflight_never_adopts_an_existing_listener_or_unsafe_endpoint(c
     with pytest.raises(CommandError):
         pbx.preflight(s, reg)
     assert not incus.ran("serve --bg") and not incus.ran("device add")
+
+
+@pytest.mark.parametrize("port", [9442, 9443])
+def test_pbx_and_inference_ports_cannot_overlap_in_either_order(clients, tailnet, port):
+    reg, _ = clients
+    s = dataclasses.replace(S, proxy_access="all", proxy_port=port)
+    with pytest.raises(CommandError, match="9443"):
+        pbx.preflight(s, reg)
+    reg.pbx_ip = IP
+    with pytest.raises(CommandError, match="9443"):
+        proxy.apply(s, reg)
 
 
 def test_no_takeover_on_drift_or_cleanup(clients, tailnet, incus):
