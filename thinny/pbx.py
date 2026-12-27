@@ -11,6 +11,7 @@ import secrets
 import stat
 import subprocess
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 from . import host, instances, pbx_guest, render, settings, system
@@ -321,6 +322,96 @@ def client_env(name: str) -> dict:
     return env
 
 
+CLIENT_DEVICE = "thinny-phone"
+CLIENT_URL = f"wss://{LOOPBACK}/phone"
+
+
+def client_proxy(ip: str) -> dict:
+    return {"type": "proxy", "bind": "instance", "listen": f"tcp:{LOOPBACK}", "connect": f"tcp:{ip}:{PBX_PORT}"}
+
+
+def client_device(inst: Instance) -> dict | None:
+    """Never take over a profile device, another container or even an identical unmanaged proxy."""
+    name = inst.name
+    info = json.loads(system.run(["incus", "query", f"/1.0/instances/{name}"]).stdout)
+    devices = info["devices"]
+    nic = devices.get("eth0", {})
+    if (name == PBX or inst.port == PBX_PORT or devices.get("root", {}).get("pool") != instances.pool_of(name)
+            or nic.get("ipv4.address") != inst.address or nic.get("host_name") != f"thinny-{inst.port}"):
+        raise CommandError(f"{name}: need its own Thinny container, with port {PBX_PORT} free")
+    device = info["expanded_devices"].get(CLIENT_DEVICE)
+    if device is not None and (not inst.remote_pbx or device != devices.get(CLIENT_DEVICE)
+                               or device != client_proxy(inst.remote_pbx["server_ip"])):
+        raise CommandError(f"{name}: different or unmanaged {CLIENT_DEVICE} device")
+    return device
+
+
+def join(s: Settings, reg: Registry, name: str, path: Path, ask: Callable[[], dict]) -> None:
+    inst = instances._active(reg, name)
+    data = invitation(path)
+    remote, ip = data["id"], data["server_ip"]
+    old = inst.remote_pbx
+    if (inst.pbx or old and old["id"] != remote
+            or any(i.name != name and i.remote_pbx.get("id") == remote for i in reg.current())):
+        raise CommandError("conflicting shared PBX enrollment; disconnect it first")
+    peers = (host.tailscale_status() or {}).get("Peer") or {}
+    if not any(ip in (peer.get("TailscaleIPs") or []) for peer in peers.values()):
+        raise CommandError("the invitation must point to a Tailscale peer of this host")
+    if instances.container_state(name) != "RUNNING":
+        raise CommandError(f"{name}: container not running")
+    device = client_device(inst)
+    if not device and system.as_user(name, ["python3", "-I", "-c", f"import socket; socket.socket().bind(('127.0.0.1', {PBX_PORT}))"],
+                                     check=False).returncode:
+        raise CommandError(f"{name}: need {LOOPBACK} free in the container")
+    env = client_env(name)
+    ca = str(instances.home(name) / "pbx.crt")
+    values = {"PHONE_PBX_INSTANCE": remote, "PHONE_PBX_URL": CLIENT_URL, "PHONE_PBX_CA_FILE": ca,
+              "PHONE_PBX_TOKEN": data["token"], "PHONE_ALLOWED_CALLERS": ",".join(data["route"]["allowed_callers"]),
+              "PHONE_HOME_NUMBER": ""}
+    first = "PHONE_PBX_INSTANCE" not in env
+    if (any(re.match(r"\s*(?:export\s+)?'?PHONE_", k) and k not in values and k != "PHONE_PIN" for k in env)
+            or first and any(k.startswith("PHONE_") for k in env)
+            or not first and (not old or env["PHONE_PBX_INSTANCE"] != remote or env.get("PHONE_PBX_URL") != CLIENT_URL
+                              or env.get("PHONE_PBX_CA_FILE") != ca or not env.get("PHONE_PIN"))):
+        raise CommandError(f"{name}: conflicting phone settings in .env")
+    instances.ensure_phone_client(name, remote=True)
+    policy = instances.settings_for(s, inst)
+    if policy.hermes.get("platforms", {}).get("phone", {}).get("enabled") is False:
+        raise CommandError(f"{name}: the policy disables phone calls")
+    if first:
+        values.update(ask())
+    cert = data["certificate"]
+    write_env = any(env.get(k) != v for k, v in values.items())
+    write_cert = system.read_user_file(name, ca) != cert
+    proxy = client_proxy(ip)
+    membership = {"id": remote, "server_ip": ip, "revision": PIN}
+    if old != membership or device != proxy or write_env or write_cert or name in instances._pending():
+        # Detach the old destination while it still matches the registry. Persist ownership before adding a device.
+        if device and device != proxy:
+            system.run(["incus", "config", "device", "remove", name, CLIENT_DEVICE])
+            device = None
+        inst.shared_pbx = True
+        inst.remote_pbx = membership | {"pending": "join"}
+        reg.save()
+        instances.mark_restart([name])
+        try:
+            if first:
+                instances.configure_voice(policy, name)
+            if write_cert:
+                system.write_user_file(name, ca, cert)
+            if write_env:
+                instances.set_env(name, values)
+            if not device:
+                system.run(["incus", "config", "device", "add", name, CLIENT_DEVICE, "proxy",
+                            *(f"{k}={v}" for k, v in proxy.items() if k != "type")])
+            instances.start_or_restart_gateway(s, inst)
+        except CommandError:
+            raise CommandError(f"{name}: remote PBX join unfinished; check the device and gateway, then retry thinny pbx join") from None
+        inst.remote_pbx = membership
+        reg.save()
+    print(f"{name}: configured for inbound calls as {remote}; check the gateway log for the connection")
+
+
 def sync_client(s: Settings, inst: Instance, cert: str, phone: dict | None = None) -> None:
     name = inst.name
     ca = str(instances.home(name) / "pbx.crt")
@@ -360,6 +451,8 @@ def change(s: Settings, reg: Registry, inst: Instance, new: dict) -> str:
 
 def connect(s: Settings, reg: Registry, name: str, phone: dict, *, menu_label: str | None = None) -> None:
     inst = instances._active(reg, name)
+    if inst.remote_pbx:
+        raise CommandError(f"{name}: disconnect the remote PBX first")
     policy = route(inst.pbx, phone, menu_label)
     client_env(name)
     instances.ensure_phone_client(name)

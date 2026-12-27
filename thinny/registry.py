@@ -43,6 +43,7 @@ class Instance:
     pbx: dict = field(default_factory=dict, repr=False)   # shared line's route and token; never the PIN
     shared_pbx: bool = False        # skip local telephony packages, even before connecting or after disconnecting
     redesign: bool | None = None    # the webapp.redesign thinny last set in its Webapp; None: none yet
+    remote_pbx: dict = field(default_factory=dict)   # client of another server; credentials stay in the guest
 
 
 def validate_name(name: str) -> None:
@@ -78,7 +79,7 @@ class Registry:
         # Any account may read the update status next to it (extras/nightly-watch), not list the directory.
         path.parent.mkdir(parents=True, exist_ok=True)
         path.parent.chmod(0o711)
-        data = {"instances": {inst.name: {k: v for k, v in asdict(inst).items() if k != "name"}
+        data = {"instances": {inst.name: {k: v for k, v in asdict(inst).items() if k != "name" and (k != "remote_pbx" or v)}
                               for inst in sorted(self.instances.values(), key=lambda inst: inst.port)}}
         if self.pbx_id:
             data["pbx_id"] = self.pbx_id

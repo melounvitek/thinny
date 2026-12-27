@@ -418,6 +418,15 @@ def test_pbx_connect_never_asks_for_sip(server, terminal, monkeypatch, args, lab
     assert [prompt.split()[0] for prompt in hidden] == ["PIN", "OpenAI"]
 
 
+def test_pbx_join_prompts_only_for_local_secrets(server, terminal, monkeypatch):
+    joined = []
+    monkeypatch.setattr(cli.pbx, "join", lambda s, reg, name, path, ask: joined.append((name, path, ask())))
+    hidden = answering(monkeypatch, "123456", "voice-key")
+    assert cli.main(["pbx", "join", "alice", "/root/jb.json"]) == 0
+    assert joined == [("alice", Path("/root/jb.json"), {"PHONE_PIN": "123456", "VOICE_TOOLS_OPENAI_KEY": "voice-key"})]
+    assert [prompt.split()[0] for prompt in hidden] == ["PIN", "OpenAI"]
+
+
 def test_remote_invite_requires_acl_confirmation_and_asks_only_for_inbound_callers(server, terminal, monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(cli.pbx, "invite", lambda s, reg, *args, **kw: calls.append((args, kw)))

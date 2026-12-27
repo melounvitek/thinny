@@ -4,7 +4,10 @@ import subprocess
 
 import pytest
 
-from thinny import pbx
+from test_instances import S, incus  # noqa: F401 - fake Incus
+
+from thinny import host, instances, pbx, render, system
+from thinny.registry import Registry, RegistryError
 from thinny.system import CommandError
 
 IP = "100.80.1.5"
@@ -96,3 +99,154 @@ def test_require_one_dual_san_leaf(invite, cert, bad):
     with pytest.raises(CommandError) as error:
         pbx.invitation(invite)
     assert TOKEN not in str(error.value)
+
+
+SAVE = Registry.save
+VOICE = {"PHONE_PIN": "087643", "VOICE_TOOLS_OPENAI_KEY": "speech-secret"}
+PROXY = {"type": "proxy", "bind": "instance", "listen": "tcp:127.0.0.1:9443", "connect": f"tcp:{IP}:9443"}
+DEVICE = "thinny-phone"
+CA = "/home/alice/.hermes/pbx.crt"
+NEW_IP = "100.80.1.6"
+
+
+def no_prompt():
+    pytest.fail("unexpected prompt")
+
+
+@pytest.fixture
+def gateway(incus, monkeypatch, tmp_path):
+    reg = Registry()
+    incus.registry = tmp_path / "private/registry"
+    monkeypatch.setattr(Registry, "save", lambda self: SAVE(self, incus.registry))
+    instances.add(S, reg, "alice", "local")  # an existing instance without SIP
+    guest = incus.containers["alice"]
+    guest["devices"]["root"] = {"type": "disk", "pool": "thinny-alice"}
+    incus.calls.clear()
+    incus.peers = [IP, NEW_IP]
+    monkeypatch.setattr(host, "tailscale_status", lambda: {"Peer": {"server": {"TailscaleIPs": incus.peers}}})
+    original = incus.answer
+
+    def answer(cmd, input=None):
+        if cmd[:2] == ["incus", "query"] and cmd[-1] == "/1.0/instances/alice":
+            devices = guest["devices"]
+            return json.dumps({"devices": devices, "expanded_devices": devices | guest.get("profile", {})}), 0
+        if cmd[:4] == ["incus", "config", "device", "remove"]:
+            del guest["devices"][cmd[5]]
+            return "", 0
+        if cmd[:3] == ["incus", "exec", "alice"]:
+            if cmd[-1].endswith("/phone/asterisk/pjsip.conf") and "test" in cmd:
+                return "", int(cmd[-1] not in guest["files"])
+            if cmd[-2:] == ["rev-parse", "HEAD"]:
+                return guest.get("revision", pbx.PIN), 0
+            if "diff" in cmd:
+                return "", int(guest.get("dirty", False))
+            if "websockets" in str(cmd):
+                return "", int(guest.get("broken", False))
+            if cmd[-3:] == ["plugins", "list", "--json"]:
+                return json.dumps([{"name": "model-guard", "status": "enabled"},
+                                   {"name": "hermes-3310", "status": guest.get("plugin", "enabled")}]), 0
+            if "socket" in cmd[-1]:
+                return "", int(guest.get("busy", False))
+        return original(cmd, input)
+
+    monkeypatch.setattr(incus, "answer", answer)
+    return reg, guest
+
+
+def test_join_only_the_selected_guest_and_refresh_without_resetting_voice(gateway, invite, cert, incus, capsys):
+    reg, guest = gateway
+    old = instances.env_values("alice")
+    before = render.firewall("eth0", [], reg)
+    pbx.join(S, reg, "alice", invite, lambda: VOICE)
+    env = instances.env_values("alice")
+    assert env == old | VOICE | {"PHONE_PBX_INSTANCE": "jb-hermes", "PHONE_PBX_TOKEN": TOKEN,
+                                 "PHONE_PBX_URL": "wss://127.0.0.1:9443/phone", "PHONE_PBX_CA_FILE": CA,
+                                 "PHONE_ALLOWED_CALLERS": "420777000111", "PHONE_HOME_NUMBER": ""}
+    assert guest["files"][CA] == cert and guest["devices"][DEVICE] == PROXY
+    assert guest["hermes_config"]["platforms.phone.enabled"] == "true" and incus.ran("gateway restart")
+    reg = Registry.load(incus.registry)
+    inst = reg.get("alice")
+    assert inst.shared_pbx and inst.remote_pbx["id"] == "jb-hermes" and not inst.pbx and not reg.remotes
+    assert render.firewall("eth0", [], reg) == before
+    assert not any(incus.ran(c) for c in ("docker", "nft", "asterisk.sh", "tailscale serve", "incus exec thinny-pbx"))
+    for secret in [TOKEN, *VOICE.values()]:
+        assert secret not in repr(incus.calls) + repr(capsys.readouterr()) + system.LOG_FILE.read_text() + incus.registry.read_text()
+    guest["hermes_config"]["tts.provider"] = "custom"
+    instances.set_env("alice", {"PHONE_PIN": "999999"})
+    incus.calls.clear()
+    pbx.join(S, reg, "alice", invite, no_prompt)
+    assert not any(incus.ran(c) for c in ("device add", "gateway restart", "config set", "cat >"))
+    new = leaf()
+    invite.write_text(json.dumps(json.loads(invite.read_text()) | {"server_ip": NEW_IP, "certificate": new, "token": "cd" * 32}))
+    pbx.join(S, reg, "alice", invite, no_prompt)
+    assert guest["devices"][DEVICE] == PROXY | {"connect": f"tcp:{NEW_IP}:9443"}
+    assert guest["files"][CA] == new and incus.ran("gateway restart")
+    assert guest["hermes_config"]["tts.provider"] == "custom"
+    assert instances.env_values("alice") == env | {"PHONE_PIN": "999999", "PHONE_PBX_TOKEN": "cd" * 32}
+
+
+@pytest.mark.parametrize("problem", ["pending", "stopped", "pool", "eth0", "port", "local", "line", "sip", "asterisk",
+                                     "peer", "pin", "dirty", "deps", "disabled", "device", "inherited", "listener", "alias"])
+def test_no_changes_or_prompts_for_incompatible_target(gateway, invite, incus, problem):
+    reg, guest = gateway
+    inst = reg.get("alice")
+    if problem == "pending":
+        inst.state = "pending"
+    elif problem == "stopped":
+        guest["state"] = "STOPPED"
+    elif problem == "pool":
+        guest["devices"]["root"]["pool"] = "foreign"
+    elif problem == "eth0":
+        del guest["devices"]["eth0"]
+    elif problem == "port":
+        inst.port = 9443
+    elif problem == "local":
+        inst.pbx = {"token": "existing"}
+    elif problem in ("sip", "line", "alias"):
+        instances.set_env("alice", {{"sip": " export SIP_USER ", "line": "PHONE_PBX_TOKEN", "alias": "export PHONE_PIN"}[problem]: "x"})
+    elif problem == "asterisk":
+        guest["files"]["/home/alice/.hermes/phone/asterisk/pjsip.conf"] = "local"
+    elif problem == "peer":
+        incus.peers.clear()
+    elif problem == "pin":
+        guest["revision"] = "f" * 40
+    elif problem == "dirty":
+        guest["dirty"] = True
+    elif problem == "deps":
+        guest["broken"] = True
+    elif problem == "disabled":
+        guest["plugin"] = "disabled"
+    elif problem == "device":
+        guest["devices"][DEVICE] = PROXY
+    elif problem == "inherited":
+        guest["profile"] = {DEVICE: PROXY}
+    else:
+        guest["busy"] = True
+    before = json.dumps(guest)
+    incus.calls.clear()
+    with pytest.raises((CommandError, RegistryError)):
+        pbx.join(S, reg, "alice", invite, no_prompt)
+    assert not inst.remote_pbx and json.dumps(guest) == before and not instances._pending()
+
+
+@pytest.mark.parametrize("failure", ["voice", "cert", "env", "proxy", "restart"])
+def test_join_can_resume_at_each_boundary_without_leaking_guest_errors(gateway, invite, incus, monkeypatch, failure):
+    reg, guest = gateway
+    match = {"voice": "hermes config set", "cert": CA, "env": ".env", "proxy": "device add", "restart": "gateway restart"}
+    original = incus.answer
+
+    def fail(cmd, input=None):
+        if match[failure] in " ".join(cmd) and (failure not in ("cert", "env") or input):
+            raise CommandError(TOKEN)
+        return original(cmd, input)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(incus, "answer", fail)
+        with pytest.raises(CommandError) as error:
+            pbx.join(S, reg, "alice", invite, lambda: VOICE)
+        assert TOKEN not in str(error.value)
+    reg = Registry.load(incus.registry)
+    assert reg.get("alice").remote_pbx
+    pbx.join(S, reg, "alice", invite, no_prompt if "PHONE_PIN" in instances.env_values("alice") else lambda: VOICE)
+    assert guest["devices"][DEVICE] == PROXY and not instances._pending()
+    assert instances.env_values("alice")["PHONE_PIN"] == VOICE["PHONE_PIN"] and incus.ran("gateway restart")

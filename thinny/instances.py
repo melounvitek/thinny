@@ -1039,14 +1039,27 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
                   "<its user's address>")
 
 
-def ensure_phone_client(name: str) -> None:
+def ensure_phone_client(name: str, *, remote: bool = False) -> None:
     """Hermes currently includes websockets in core. Check the actual environment after every rebuild."""
     client = home(name) / "plugins/hermes-3310/pbx_client.py"
     if as_user(name, ["test", "-f", str(client)], check=False).returncode:
         raise CommandError(f"{name}: update the 3310 plugin first with thinny update --all")
     check = "import websockets; raise SystemExit(not 14 <= int(websockets.__version__.split('.')[0]) < 17)"
+    if remote:
+        git = ["git", "-C", str(client.parent)]
+        head = as_user(name, [*git, "rev-parse", "HEAD"], check=False)
+        if (head.returncode or head.stdout.strip() != pbx.PIN
+                or as_user(name, [*git, "diff", "--quiet", "HEAD"], check=False).returncode):
+            raise CommandError(f"{name}: need the clean pinned 3310 checkout; run thinny update --all")
+        try:
+            enabled = plugin_states(name).get("hermes-3310") == "enabled"
+        except (CommandError, ValueError, TypeError, KeyError):
+            enabled = False
+        if not enabled:
+            raise CommandError(f"{name}: enable the hermes-3310 plugin first")
+        check = "from websockets.asyncio.client import connect; import numpy, onnxruntime; from piper import PiperVoice; " + check
     if hermes_python(name, check, check=False).returncode:
-        raise CommandError(f"{name}: shared PBX needs websockets>=14,<17 in Hermes; run thinny update --all")
+        raise CommandError(f"{name}: shared PBX needs voice packages and websockets>=14,<17 in Hermes; run thinny update --all")
 
 
 def configure_voice(s: Settings, name: str) -> None:

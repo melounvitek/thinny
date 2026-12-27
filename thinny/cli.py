@@ -130,6 +130,9 @@ def main(argv: list[str] | None = None) -> int:
         remote = line.add_parser(action, help=help_text)
         remote.add_argument("name")
         remote.add_argument("--output", type=Path, required=True, help="new private invitation file (contains a token)")
+    join = line.add_parser("join", help="join or refresh an inbound-only line on another PBX host")
+    join.add_argument("name")
+    join.add_argument("invitation", type=Path, help="private JSON from thinny pbx invite or export")
     invite = line.choices["invite"]
     invite.add_argument("--menu-label", required=True, help="public name spoken for shared callers")
     invite.add_argument("--acl-confirmed", action="store_true", required=True,
@@ -361,6 +364,8 @@ def main(argv: list[str] | None = None) -> int:
                 if not sys.stdin.isatty():
                     raise CommandError("need a terminal for the PIN and speech key")
                 pbx.connect(s, reg, a.name, ask_voice(shared=True), menu_label=a.menu_label)
+            elif command == "pbx join":
+                pbx.join(s, reg, a.name, a.invitation, ask_remote_voice)
             elif command == "pbx invite":
                 if not sys.stdin.isatty():
                     raise CommandError("need a terminal for the allowed callers")
@@ -643,10 +648,21 @@ def ask_phone(name: str) -> dict[str, str] | None:
     return {"SIP_SERVER": server, "SIP_USER": user, "SIP_PASSWORD": ask_secret("SIP password"), **ask_voice()}
 
 
-def ask_voice(*, shared: bool = False) -> dict[str, str]:
+def ask_pin() -> str:
     while not re.fullmatch(r"[0-9]{4,32}", pin := ask_secret("PIN callers type before talking, 4 to 32 digits "
                                                           "(better 6 or more)")):
         print("The PIN must be 4 to 32 digits.")
+    return pin
+
+
+def ask_remote_voice() -> dict[str, str]:
+    if not sys.stdin.isatty():
+        raise CommandError("need a terminal for the PIN and speech key")
+    return {"PHONE_PIN": ask_pin(), "VOICE_TOOLS_OPENAI_KEY": ask_secret("OpenAI API key, for speech recognition on calls")}
+
+
+def ask_voice(*, shared: bool = False) -> dict[str, str]:
+    pin = ask_pin()
     callers = ask("Numbers that may call, with the country code (e.g. 420777000111; several: comma-separated)")
     first = re.sub(r"\D", "", callers.split(",")[0]).removeprefix("00")
     home = ask("Number Hermes calls you on, as your provider dials it" + (" (- for inbound only)" if shared else ""),
