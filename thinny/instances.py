@@ -1060,12 +1060,6 @@ def ensure_phone_client(name: str, *, remote: bool = False) -> None:
         if (head.returncode or head.stdout.strip() != pbx.PIN
                 or as_user(name, [*git, "diff", "--quiet", "HEAD"], check=False).returncode):
             raise CommandError(f"{name}: need the clean pinned 3310 checkout; run thinny update --all")
-        try:
-            enabled = plugin_states(name).get("hermes-3310") == "enabled"
-        except (CommandError, ValueError, TypeError, KeyError):
-            enabled = False
-        if not enabled:
-            raise CommandError(f"{name}: enable the hermes-3310 plugin first")
         check = "from websockets.asyncio.client import connect; import numpy, onnxruntime; from piper import PiperVoice; " + check
     if hermes_python(name, check, check=False).returncode:
         raise CommandError(f"{name}: shared PBX needs voice packages and websockets>=14,<17 in Hermes; run thinny update --all")
@@ -1345,7 +1339,7 @@ def disable(s: Settings, reg: Registry, name: str) -> None:
         try:
             pbx.disconnect(s, reg, name, disabling=True)
         except CommandError:
-            log(f"{name}: could not finish revoking the shared line; retry thinny pbx disconnect {name}")
+            log(f"{name}: shared line cleanup incomplete; retry thinny pbx disconnect {name}")
     if container_state(name) is not None:
         stop(name)
     inst.state = "disabled"

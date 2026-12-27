@@ -1,6 +1,8 @@
 import json
 import os
+import socket
 import subprocess
+from unittest.mock import patch
 
 import pytest
 
@@ -302,6 +304,10 @@ def test_status_and_update_check_the_client_without_a_local_pbx(joined, incus, c
         update.install(S, reg.get("alice"), "v3", "abc123")
     assert incus.ran("websockets") and not incus.ran("docker")
     guest["broken"] = False
+    guest["plugin"] = "disabled"
+    update.install(S, reg.get("alice"), "v3", "abc123")  # an opt-out cannot hold back other gateways
+    assert pbx.status(reg) == 1
+    guest["plugin"] = "enabled"
     del guest["devices"][DEVICE]
     assert pbx.status(reg) == 1 and "join" in capsys.readouterr().out
     assert any("alice" in message and "join" in fix for _, message, fix in checks.shared_pbx(S, reg))
@@ -317,9 +323,24 @@ def test_disconnect_is_local_only_and_preserves_speech_key(joined, incus, capsys
     assert DEVICE not in guest["devices"] and CA not in guest["files"]
     assert guest["hermes_config"]["platforms.phone.enabled"] == "false" and incus.ran("gateway restart")
     assert not incus.ran("nft") and not incus.ran("thinny-pbx")
-
-
     pbx.disconnect(S, reg, "alice")  # an operator retry must not reconfigure a local PBX or firewall
+
+
+def test_rejoin_can_probe_the_previous_proxy_port_during_time_wait(joined, invite, incus, monkeypatch):
+    reg, _ = joined
+    pbx.disconnect(S, reg, "alice")
+    original = incus.answer
+
+    def answer(cmd, input=None):
+        if "socket" in cmd[-1] and "-c" in cmd:
+            with patch("socket.socket") as sock:
+                exec(cmd[-1], {})
+                sock.return_value.setsockopt.assert_called_once_with(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.return_value.bind.assert_called_once_with(("127.0.0.1", 9443))
+        return original(cmd, input)
+
+    monkeypatch.setattr(incus, "answer", answer)
+    pbx.join(S, reg, "alice", invite, lambda: VOICE)
 
 
 def test_a_failed_env_reread_does_not_replace_other_credentials(gateway, invite, monkeypatch):
@@ -373,6 +394,22 @@ def test_disconnect_retry_keeps_ownership_until_cleanup_succeeds(joined, invite,
     pbx.disconnect(S, reg, "alice")
     assert DEVICE not in guest["devices"] and CA not in guest["files"]
     assert not instances._pending() and not reg.get("alice").remote_pbx
+
+
+def test_disable_can_finish_local_cleanup_after_stopping_a_broken_guest(joined, monkeypatch):
+    reg, guest = joined
+
+    def fail(*a, **kw):
+        raise CommandError("broken guest")
+
+    with monkeypatch.context() as m:
+        m.setattr(instances, "set_env", fail)
+        m.setattr(instances, "settings_for", lambda *a: pytest.fail("disable must not need a valid policy"))
+        instances.disable(S, reg, "alice")
+    assert guest["state"] == "STOPPED" and DEVICE not in guest["devices"]
+    assert reg.get("alice").remote_pbx["pending"] == "disconnect"
+    pbx.disconnect(S, reg, "alice")
+    assert not reg.get("alice").remote_pbx
 
 
 @pytest.mark.parametrize("stopped", [True, False])

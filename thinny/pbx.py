@@ -347,6 +347,16 @@ def client_device(inst: Instance) -> dict | None:
     return device
 
 
+def check_gateway(name: str) -> None:
+    instances.ensure_phone_client(name, remote=True)
+    try:
+        enabled = instances.plugin_states(name).get("hermes-3310") == "enabled"
+    except (CommandError, ValueError, TypeError, KeyError):
+        enabled = False
+    if not enabled:
+        raise CommandError(f"{name}: enable the hermes-3310 plugin first")
+
+
 def join(s: Settings, reg: Registry, name: str, path: Path, ask: Callable[[], dict]) -> None:
     inst = instances._active(reg, name)
     data = invitation(path)
@@ -362,7 +372,9 @@ def join(s: Settings, reg: Registry, name: str, path: Path, ask: Callable[[], di
     if instances.container_state(name) != "RUNNING":
         raise CommandError(f"{name}: container not running")
     device = client_device(inst)
-    probe = f"import socket; socket.socket().bind(('127.0.0.1', {PBX_PORT}))"
+    # A previous proxy can leave connections in TIME_WAIT even though its listener is gone.
+    probe = ("import socket; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); "
+             f"s.bind(('127.0.0.1', {PBX_PORT}))")
     if not device and system.as_user(name, ["python3", "-I", "-c", probe], check=False).returncode:
         raise CommandError(f"{name}: need {LOOPBACK} free in the container")
     env = client_env(name)
@@ -371,12 +383,12 @@ def join(s: Settings, reg: Registry, name: str, path: Path, ask: Callable[[], di
               "PHONE_PBX_TOKEN": data["token"], "PHONE_ALLOWED_CALLERS": ",".join(data["route"]["allowed_callers"]),
               "PHONE_HOME_NUMBER": ""}
     first = "PHONE_PBX_INSTANCE" not in env
-    if (any(re.match(r"\s*(?:export\s+)?'?PHONE_", k) and k not in values and k != "PHONE_PIN" for k in env)
-            or first and any(k.startswith("PHONE_") for k in env)
-            or not first and (not old or env["PHONE_PBX_INSTANCE"] != remote or env.get("PHONE_PBX_URL") != CLIENT_URL
-                              or env.get("PHONE_PBX_CA_FILE") != ca or not env.get("PHONE_PIN"))):
+    phone = {k for k in env if re.match(r"\s*(?:export\s+)?'?PHONE_", k)}
+    allowed = set() if first else values.keys() | {"PHONE_PIN"}
+    if phone - allowed or not first and (not old or env["PHONE_PBX_INSTANCE"] != remote or not env.get("PHONE_PIN")
+                                         or env.get("PHONE_PBX_URL") != CLIENT_URL or env.get("PHONE_PBX_CA_FILE") != ca):
         raise CommandError(f"{name}: conflicting phone settings in .env")
-    instances.ensure_phone_client(name, remote=True)
+    check_gateway(name)
     policy = instances.settings_for(s, inst)
     if policy.hermes.get("platforms", {}).get("phone", {}).get("enabled") is False:
         raise CommandError(f"{name}: the policy disables phone calls")
@@ -558,6 +570,7 @@ def rotate(s: Settings, reg: Registry, name: str) -> None:
 
 
 def leave(s: Settings, reg: Registry, inst: Instance, *, disabling: bool) -> None:
+    disabling = disabling or inst.state == "disabled"
     name, remote = inst.name, inst.remote_pbx["id"]
     print(f"{name}: local cleanup only. To revoke access run thinny pbx disconnect {remote} on the PBX server.")
     state = instances.container_state(name)
@@ -573,7 +586,7 @@ def leave(s: Settings, reg: Registry, inst: Instance, *, disabling: bool) -> Non
                 raise CommandError("cannot identify the remote settings")
             if not disabling:
                 instances.mark_restart([name])
-            instances.set_config(instances.settings_for(s, inst), name, {"platforms.phone.enabled": "false"})
+                instances.set_config(instances.settings_for(s, inst), name, {"platforms.phone.enabled": "false"})
             keys = {k for k in env if k.startswith("PHONE_PBX_")}
             if keys:
                 remove = keys | {"PHONE_PIN", "PHONE_ALLOWED_CALLERS", "PHONE_HOME_NUMBER"}
@@ -670,7 +683,7 @@ def remote_clients(reg: Registry):
                 if (client_device(inst) and env.get("PHONE_PBX_INSTANCE") == remote["id"] and env.get("PHONE_PBX_TOKEN")
                         and env.get("PHONE_PBX_URL") == CLIENT_URL and env.get("PHONE_PBX_CA_FILE") == ca
                         and hashlib.sha256(system.read_user_file(name, ca).encode()).hexdigest() == remote["trust"]):
-                    instances.ensure_phone_client(name, remote=True)
+                    check_gateway(name)
                     fix = ""
             except (CommandError, ValueError):
                 pass
