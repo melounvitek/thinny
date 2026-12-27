@@ -276,58 +276,58 @@ def timer(unit: str) -> tuple[str, dt.datetime | None]:
 
 
 def inference(s: Settings, reg: Registry):
-    fix = 'thinny config apply'
-    env = proxy.STATE / 'gate.env'
-    if s.proxy_access == 'off':
+    fix = "thinny config apply"
+    env = proxy.STATE / "gate.env"
+    if s.proxy_access == "off":
         if env.exists() or host.proxy_access() or any(i.proxy_key for i in reg.instances.values()):
-            yield fail('CLIProxyAPI is off but inference access remains', fix)
+            yield fail("CLIProxyAPI is off but inference access remains", fix)
         return
     port = s.proxy_port
     for unit in ([proxy.GATE] if s.proxy_url else [proxy.GATE, proxy.SERVICE]):
-        if system.run(['systemctl', 'is-active', unit], check=False).stdout.strip() != 'active':
-            yield fail(f'{unit} is not active', fix)
-    for line in system.run(['ss', '-Hltnp']).stdout.splitlines():
-        address, _, number = line.split()[3].rpartition(':')
+        if system.run(["systemctl", "is-active", unit], check=False).stdout.strip() != "active":
+            yield fail(f"{unit} is not active", fix)
+    for line in system.run(["ss", "-Hltnp"]).stdout.splitlines():
+        address, _, number = line.split()[3].rpartition(":")
         if number == str(port + 1) or number == str(port) and not s.proxy_url:
-            if number == str(port) and (s.proxy_ui == 'lan' and address.strip('[]') == s.lan_address and '"caddy"' in line
-                                        or s.proxy_ui == 'tailscale' and '"tailscaled"' in line):
+            if number == str(port) and (s.proxy_ui == "lan" and address.strip("[]") == s.lan_address and '"caddy"' in line
+                                        or s.proxy_ui == "tailscale" and '"tailscaled"' in line):
                 continue
-            if address != '127.0.0.1':
-                yield fail(f'CLIProxyAPI exposed at {address}:{number}', fix)
-    if host.proxy_access() != ((port, s.proxy_ui) if s.proxy_ui in ('lan', 'tailscale') else None):
-        yield fail('CLIProxyAPI publication differs from config.toml', fix)
-    origin = f'http://127.0.0.1:{port + 1}'
+            if address != "127.0.0.1":
+                yield fail(f"CLIProxyAPI exposed at {address}:{number}", fix)
+    if host.proxy_access() != ((port, s.proxy_ui) if s.proxy_ui in ("lan", "tailscale") else None):
+        yield fail("CLIProxyAPI publication differs from config.toml", fix)
+    origin = f"http://127.0.0.1:{port + 1}"
     try:
-        if proxy.request(origin, '')[0] != 403:
-            yield fail('inference gate permits anonymous requests', fix)
+        if proxy.request(origin, "")[0] != 403:
+            yield fail("inference gate permits anonymous requests", fix)
         proxy.verify_listener(proxy.GATE, port + 1)
         if s.proxy_url:
             address, key, available = proxy.remote(s)
         else:
             proxy.verify_listener(proxy.SERVICE, port)
-            address, key = '', (proxy.STATE / 'upstream').read_text().strip()
-            available = proxy.models(f'http://127.0.0.1:{port}', key)
+            address, key = "", (proxy.STATE / "upstream").read_text().strip()
+            available = proxy.models(f"http://127.0.0.1:{port}", key)
         clients = [i.proxy_key for i in reg.current() if i.proxy_key]
         if len(set(clients + [key])) != len(clients) + 1 or not env.exists() or env.stat().st_mode & 0o777 != 0o600 or \
                 env.read_text() != proxy.gate_env(key, clients) or proxy.GATE_FILE.read_text() != proxy.gate_config(s, address, len(clients)):
-            yield fail('inference credentials or routes differ from the registry', fix)
+            yield fail("inference credentials or routes differ from the registry", fix)
         for inst in active(reg):
             device = instances.devices(inst.name).get(proxy.DEVICE)
-            if bool(inst.proxy_key) != proxy.eligible(s, inst) or (instances.env_values(inst.name).get(proxy.ENV) or '') != inst.proxy_key or \
+            if bool(inst.proxy_key) != proxy.eligible(s, inst) or (instances.env_values(inst.name).get(proxy.ENV) or "") != inst.proxy_key or \
                     device != (proxy.device(s) if inst.proxy_key else None):
-                yield fail(f'{inst.name}: CLIProxyAPI enrollment mismatch', fix)
+                yield fail(f"{inst.name}: CLIProxyAPI enrollment mismatch", fix)
             if inst.proxy_key:
                 if proxy.request(origin, inst.proxy_key)[0] != 200 or any(
                         proxy.request(origin, inst.proxy_key, path)[0] != 403
-                        for path in ('/management.html', '/v8/management/config', '/v1/models?key=test')):
-                    yield fail(f'{inst.name}: inference gate authentication or isolation failed', fix)
+                        for path in ("/management.html", "/v8/management/config", "/v1/models?key=test")):
+                    yield fail(f"{inst.name}: inference gate authentication or isolation failed", fix)
             policy = instances.settings_for(s, inst)
             if policy.model_lock and policy.model_provider == proxy.PROVIDER and (
                     not inst.proxy_key or not set(policy.allowed_models) <= set(available)):
-                yield fail(f'{inst.name}: CLIProxyAPI lock has unavailable models', 'check enrollment and sign-ins')
-        yield ok(f'CLIProxyAPI: {len(available)} models') if available else warn('CLIProxyAPI has no models; sign in on its host')
+                yield fail(f"{inst.name}: CLIProxyAPI lock has unavailable models", "check enrollment and sign-ins")
+        yield ok(f"CLIProxyAPI: {len(available)} models") if available else warn("CLIProxyAPI has no models; sign in on its host")
     except (system.CommandError, OSError) as exc:
-        yield fail(f'CLIProxyAPI: {exc}', fix)
+        yield fail(f"CLIProxyAPI: {exc}", fix)
 
 
 def shared_pbx(s: Settings, reg: Registry):
@@ -377,7 +377,7 @@ def table_parts(text: str) -> tuple[dict[str, list[str]], dict[str, str]]:
 def caddy(s: Settings, reg: Registry):
     """Caddy serves LAN instances, the dashboard on the LAN and, with a tunnel port, url instances."""
     lan = any(inst.access == "lan" for inst in active(reg)) or any(
-        site and site[1] == 'lan' for site in (host.dashboard_access(), host.proxy_access()))
+        site and site[1] == "lan" for site in (host.dashboard_access(), host.proxy_access()))
     tunnel = s.tunnel_port and any(inst.access == "url" for inst in active(reg))
     if not (lan or tunnel):
         return
@@ -577,10 +577,10 @@ def overview(s: Settings, reg: Registry):
     yield ok(f"Hermes release of all instances: {(host.release() or ('none yet',))[0]}")
     if webui := host.release(host.WEBUI_RELEASE_FILE):
         yield ok(f"WebUI release of the instances that use it: {webui[0]}")
-    if s.proxy_access != 'off':
-        target = s.proxy_url or (host.release(proxy.STATE / 'release') or ('not installed',))[0]
+    if s.proxy_access != "off":
+        target = s.proxy_url or (host.release(proxy.STATE / "release") or ("not installed",))[0]
         count = sum(bool(i.proxy_key) for i in active(reg))
-        yield ok(f'CLIProxyAPI {target}: {s.proxy_access}, {count} connected; thinny cli-proxy-api status')
+        yield ok(f"CLIProxyAPI {target}: {s.proxy_access}, {count} connected; thinny cli-proxy-api status")
     yield update_status(UPDATE_STATUS, dt.datetime.now(dt.UTC))
     yield from backups(s, reg)
     yield schedule(s, system.run(["apt-config", "dump"], check=False).stdout)

@@ -388,8 +388,8 @@ def main(argv: list[str] | None = None) -> int:
                     allowed = (frontend or (existing.frontend if existing else s.frontend)) == "webapp" and (
                         proxy.eligible(s, existing) if existing else s.proxy_access == "all")
                     if s.model_provider == proxy.DEVICE and not allowed:
-                        raise CommandError('CLIProxyAPI is the default but unavailable; use access all for new Webapps, '
-                                           'or pick another policy.model_provider and connect after add')
+                        raise CommandError("CLIProxyAPI is the default but unavailable; use access all for new Webapps, "
+                                           "or pick another policy.model_provider and connect after add")
                     provider = ask_provider(f"Which model provider will {a.name} use?", s.model_provider, shared=allowed)
                     s = dataclasses.replace(s, model_provider=provider, model=s.model if provider == s.model_provider else "")
                 shared = a.shared_pbx or (a.name in reg.instances and reg.get(a.name).shared_pbx)

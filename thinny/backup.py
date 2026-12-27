@@ -867,10 +867,10 @@ def restore_files(root: Path) -> None:
     if old(settings.SECRETS_ENV).exists():
         path = settings.SECRETS_ENV
         # Like the SSH key to the backups, the remote inference credential belongs to one host.
-        lines = [line for line in old(path).read_text().splitlines() if line.partition('=')[0].strip() != proxy.REMOTE_KEY]
+        lines = [line for line in old(path).read_text().splitlines() if line.partition("=")[0].strip() != proxy.REMOTE_KEY]
         if path.exists():
-            lines.extend(line for line in path.read_text().splitlines() if line.partition('=')[0].strip() == proxy.REMOTE_KEY)
-        write_file(path, '\n'.join(lines) + '\n', 0o600)
+            lines.extend(line for line in path.read_text().splitlines() if line.partition("=")[0].strip() == proxy.REMOTE_KEY)
+        write_file(path, "\n".join(lines) + "\n", 0o600)
     for folder in (settings.CONFIG_TOML.parent / "groups", settings.CONFIG_TOML.parent / "instances", trace.DIR):
         if old(folder).exists():
             shutil.copytree(old(folder), folder, dirs_exist_ok=True)

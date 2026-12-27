@@ -4,6 +4,7 @@ there, where the instance gets that server's port, address and settings and keep
 from __future__ import annotations
 
 import os
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -47,8 +48,9 @@ def move(s: Settings, reg: Registry, names: list[str], to: str) -> None:
     for inst in targets:
         name = inst.name
         log(f"{name}: moving to {to} (its container stops for a few minutes)")
-        if inst.proxy_key:
-            proxy.change(s, reg, name, 'disconnect')  # no live host credentials or devices in the archive
+        enrolled = bool(inst.proxy_key)
+        if enrolled:
+            proxy.detach(s, reg, inst)  # revoke without changing the enrollment decision
         instances.stop(name)
         try:
             with tempfile.TemporaryDirectory(dir=STATE_DIR) as private:   # the archive holds the instance's secrets
@@ -66,6 +68,12 @@ def move(s: Settings, reg: Registry, names: list[str], to: str) -> None:
         elif remote(to, receive_args(inst, release, disks[name], check=True)) == 0:   # it did not get there
             run(["incus", "config", "unset", name, "boot.autostart"])
             run(["incus", "start", name])
+            if enrolled and proxy.eligible(s, inst):
+                inst.proxy_key = secrets.token_hex(32)
+                reg.save()
+                proxy.rekey(reg)
+                proxy.guest(s, inst)
+                instances.restart_all(s, [], reg)
             raise CommandError(f"moving {name} failed; it runs here again")
         else:
             raise CommandError(

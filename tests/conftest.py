@@ -1,16 +1,28 @@
 import pytest
 
-from thinny import host, instances, proxy, settings
+from thinny import host, instances, proxy, settings, system
+
+
+@pytest.fixture(autouse=True)
+def no_live_services(monkeypatch):
+    execute = system.run_bytes
+
+    def guarded(cmd, **kw):
+        if cmd[0] in ("tailscale", "incus", "systemctl", "apt-get", "useradd", "userdel", "nft", "runuser"):
+            pytest.fail(f"unmocked {cmd[0]} command")
+        return execute(cmd, **kw)
+
+    monkeypatch.setattr(system, "run_bytes", guarded)
 
 
 @pytest.fixture(autouse=True)
 def no_proxy(tmp_path, monkeypatch):
-    monkeypatch.setattr(proxy, 'STATE', tmp_path / 'proxy')
-    monkeypatch.setattr(proxy, 'HOME', tmp_path / 'home')
-    monkeypatch.setattr(proxy, 'BIN', tmp_path / 'bin')
-    monkeypatch.setattr(proxy, 'GATE_FILE', tmp_path / 'inference.json')
-    monkeypatch.setattr(host, 'PROXY_PUBLICATION', proxy.STATE / 'publication')
-    monkeypatch.setattr(host, 'SYSTEMD', tmp_path / 'systemd')
+    monkeypatch.setattr(proxy, "STATE", tmp_path / "proxy")
+    monkeypatch.setattr(proxy, "HOME", tmp_path / "home")
+    monkeypatch.setattr(proxy, "BIN", tmp_path / "bin")
+    monkeypatch.setattr(proxy, "GATE_FILE", tmp_path / "inference.json")
+    monkeypatch.setattr(host, "PROXY_PUBLICATION", proxy.STATE / "publication")
+    monkeypatch.setattr(host, "SYSTEMD", tmp_path / "systemd")
 
 
 @pytest.fixture(autouse=True)

@@ -157,7 +157,7 @@ def dashboard_files(tmp_path, monkeypatch):
 def server(tmp_path, monkeypatch):
     """A server with alice, Tailscale running and 513 GB free; the admin at a terminal."""
     srv = Server()
-    for module in (dashboard, instances, system):
+    for module in (dashboard, host, instances, system):
         monkeypatch.setattr(module, "run", srv.run)
     monkeypatch.setattr(dashboard, "load", lambda: srv.settings)
     monkeypatch.setattr(cli.os, "geteuid", lambda: 0)   # as root: cli.main would run itself again with sudo

@@ -502,8 +502,9 @@ web_ui = "off"                              # or omit this line for a remote ser
 
 Run `thinny config apply` after a key change. The peer must appear in this host's Tailscale status
 with a Tailscale IPv4 address and a trusted certificate for that name. thinny checks `/v1/models`
-with and without the key before switching. It won't fall back to local accounts or change, publish,
-update or sign in to a remote server. Switching stops the local service but keeps its sign-ins.
+with and without the key before switching. If an unchanged peer is offline, thinny warns and keeps
+its last verified destination so unrelated work and revocations can continue. It won't fall back
+to local accounts or change, publish, update or sign in to a remote server. Switching stops the local service but keeps its sign-ins.
 **Set Tailscale grants/ACLs**: allow this host to reach the remote port, and only administrators to
 reach management. Deny both to instances' own independent Tailscale clients. thinny cannot control
 those identities, subnet routers or their tailnet permissions.

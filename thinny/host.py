@@ -33,7 +33,7 @@ INSTALLER_URL = "https://hermes-agent.nousresearch.com/install.sh"
 CATALOG_URL = "https://raw.githubusercontent.com/NousResearch/hermes-agent/main/plugin-catalog/{}.yaml"
 RELEASE_FILE = STATE_DIR / "release"   # "<tag> <commit>": the Hermes release all instances run
 WEBUI_RELEASE_FILE = STATE_DIR / "webui-release"   # the same for WebUI, of the instances that use it
-PROXY_PUBLICATION = Path('/var/lib/thinny-proxy/publication')
+PROXY_PUBLICATION = Path("/var/lib/thinny-proxy/publication")
 DASHBOARD_STATE = STATE_DIR / "dashboard"   # "<port> <access>" while thinny runs the dashboard (dashboard.py)
 
 
@@ -188,11 +188,11 @@ def reconcile_access(s: Settings, reg: Registry) -> None:
     Tailscale instances; nothing else published in the Webapp port range. The dashboard's port too, like an
     instance's (dashboard.py stops serving an old one over Tailscale)."""
     dashboard_port, dashboard = dashboard_access() or (0, "")
-    proxy_port, proxy = proxy_access() or (0, '')
+    proxy_port, proxy = proxy_access() or (0, "")
     lan = [inst.port for inst in reg.current() if inst.access == "lan"]
     if dashboard == "lan":
         lan.append(dashboard_port)
-    if proxy == 'lan':
+    if proxy == "lan":
         lan.append(proxy_port)
     tunnel = [(inst.url, inst.port) for inst in reg.current() if inst.access == "url"] if s.tunnel_port else []
     if lan or tunnel or CADDYFILE.exists() and "thinny" in CADDYFILE.read_text():
@@ -214,7 +214,7 @@ def reconcile_access(s: Settings, reg: Registry) -> None:
     wanted = {inst.port for inst in reg.current() if inst.access == "tailscale"}
     if dashboard == "tailscale":
         wanted.add(dashboard_port)
-    if proxy == 'tailscale':
+    if proxy == "tailscale":
         wanted.add(proxy_port)
     served = tailscale_served_ports()
     low, high = s.port_range
@@ -223,6 +223,17 @@ def reconcile_access(s: Settings, reg: Registry) -> None:
     for port in sorted(served - wanted):
         if low <= port <= high:
             run(["tailscale", "serve", f"--https={port}", "off"])
+
+
+def unpublish(published: tuple[int, str] | None, what: str) -> None:
+    """Serve remembers sites even while stopped. Don't forget the port until Tailscale does."""
+    if not published or published[1] != "tailscale":
+        return
+    if tailscale_status() is None:
+        raise CommandError(f"Tailscale is not running, so thinny cannot stop serving {what} at port "
+                           f"{published[0]}: start it, then run this again")
+    if published[0] in tailscale_served_ports():
+        run(["tailscale", "serve", f"--https={published[0]}", "off"])
 
 
 def tailscale_served_ports() -> set[int]:

@@ -62,7 +62,7 @@ def run() -> None:
     if proxy.STATE.exists():
         proxy.stop(proxy.GATE)
         proxy.stop(proxy.SERVICE)
-        dashboard.unpublish(host.proxy_access())
+        host.unpublish(host.proxy_access(), "CLIProxyAPI")
         for user in (proxy.GATE, proxy.SERVICE):
             (host.SYSTEMD / f"{user}.service").unlink(missing_ok=True)
             marker = proxy.STATE / f"created-{user}"

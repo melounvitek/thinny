@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from test_instances import LOCKED, MARK, S, incus, server_disk  # noqa: F401 - incus: the fake Incus fixture
+from test_instances import LOCKED, MARK, S, incus, server_disk, shared  # noqa: F401 - incus: the fake Incus fixture
 
 from thinny import host, instances, move, proxy, render, trace, update
 from thinny.registry import Instance, Registry, RegistryError
@@ -294,6 +294,21 @@ def source(incus, tmp_path, monkeypatch):
 
 def receive(name, *args):
     return ["instance", "receive", name, *args]
+
+
+def test_failed_move_restores_enrollment_even_during_outage(source, incus, shared, monkeypatch):
+    reg, other = source
+    s = dataclasses.replace(S, proxy_access="all")
+    proxy.apply(s, reg)
+    alice = reg.get("alice")
+    incus.containers["alice"]["unit"] = True
+    before = alice.proxy_key
+    other.fails.add("alice")
+    monkeypatch.setattr(proxy, "local", lambda *a: pytest.fail("upstream is down"))
+    with pytest.raises(CommandError, match="it runs here again"):
+        move.move(s, reg, ["alice"], "admin@new")
+    assert alice.proxy_override is None and alice.proxy_key and alice.proxy_key != before
+    assert shared[1] == [alice.proxy_key] and instances.env_values("alice")[proxy.ENV] == alice.proxy_key
 
 
 def test_every_active_instance_moves_one_at_a_time_and_stays_here_disabled(source, incus, tmp_path):

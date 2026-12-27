@@ -331,7 +331,11 @@ def shared(incus, monkeypatch):
     monkeypatch.setattr(proxy, "local", lambda s, tag: catalog)
     monkeypatch.setattr(proxy, "models", lambda *a: catalog)
     monkeypatch.setattr(proxy, "verify_listener", lambda *a: None)
-    monkeypatch.setattr(proxy, "gate", lambda s, address, key, values: clients.__setitem__(slice(None), values))
+    def gate(s, address, key, values, **kw):
+        system.write_file(proxy.STATE / "gate.env", proxy.gate_env(key, values), 0o600)
+        clients[:] = values
+
+    monkeypatch.setattr(proxy, "gate", gate)
     monkeypatch.setattr(proxy, "stop", lambda user: clients.clear() if user == proxy.GATE else None)
     return catalog, clients
 
@@ -438,13 +442,68 @@ def test_refuse_to_switch_away_from_selected_model(incus, shared, monkeypatch):
     assert shared[1] == [reg.get("alice").proxy_key]
 
 
-def test_disable_revokes_only_its_key(incus, shared):
+def test_empty_catalog_and_disconnected_model_still_list_alternatives(incus, shared, capsys):
+    s = dataclasses.replace(S, proxy_access="all")
+    reg = Registry()
+    instances.add(s, reg, "alice", "local")
+    c = incus.containers["alice"]
+    c["models"] = {"openai-codex": ["another-model"]}
+    shared[0].clear()
+    capsys.readouterr()
+    instances.default_model(s, reg, "alice")
+    out = capsys.readouterr().out
+    assert "another-model" in out and "no models" in out
+    c["hermes_config"]["model.provider"] = proxy.PROVIDER
+    proxy.change(s, reg, "alice", "disconnect")
+    instances.default_model(s, reg, "alice")
+    out = capsys.readouterr().out
+    assert "another-model" in out and "not enrolled" in out
+
+
+def test_connect_pending_describes_how_to_finish(incus, shared, capsys):
+    s = dataclasses.replace(S, proxy_access="opt-in", model_provider=proxy.DEVICE, model="first")
+    reg = Registry()
+    with pytest.raises(CommandError, match="connect"):
+        instances.add(s, reg, "alice", "local")
+    proxy.change(s, reg, "alice", "connect")
+    assert "finish with thinny instance add alice" in capsys.readouterr().out
+    instances.add(s, reg, "alice", "local")
+    assert shared[1] == [reg.get("alice").proxy_key]
+
+
+def test_sleeping_peer_does_not_block_reconciliation_or_direct_models(incus, shared, monkeypatch, capsys):
+    reg = Registry()
+    s = dataclasses.replace(S, proxy_access="all", proxy_ui="off", proxy_url="https://peer.work.ts.net")
+    monkeypatch.setenv(proxy.REMOTE_KEY, "dedicated")
+    monkeypatch.setattr(proxy, "remote", lambda s: ("100.64.1.1", "dedicated", ["first"]))
+    proxy.apply(s, reg)
+
+    def offline(s):
+        raise proxy.Unreachable("offline")
+
+    monkeypatch.setattr(proxy, "remote", offline)
+    proxy.apply(s, reg)
+    assert "offline" in capsys.readouterr().err
+    instances.add(s, reg, "alice", "local")
+    assert reg.get("alice").proxy_key and reg.get("alice").state == "active"
+    with pytest.raises(CommandError, match="offline"):
+        instances.add(dataclasses.replace(s, model_provider=proxy.DEVICE), reg, "bob", "local")
+    with pytest.raises(CommandError, match="offline"):
+        proxy.apply(dataclasses.replace(s, proxy_url="https://other.work.ts.net"), reg)
+    monkeypatch.setenv(proxy.REMOTE_KEY, "different")
+    with pytest.raises(CommandError, match="offline"):
+        proxy.apply(s, reg)
+
+
+def test_disable_revokes_only_its_key(incus, shared, monkeypatch):
     s = dataclasses.replace(S, proxy_access="all")
     reg = Registry()
     for name in ("alice", "bob"):
         instances.add(s, reg, name, "local")
     assert len(set(shared[1])) == 2
+    monkeypatch.setattr(proxy, "local", lambda *a: pytest.fail("must revoke independently of the upstream"))
     instances.disable(s, reg, "alice")
+    assert reg.get("alice").proxy_override is None
     assert not reg.get("alice").proxy_key and shared[1] == [reg.get("bob").proxy_key]
     assert proxy.DEVICE not in instances.devices("alice")
 

@@ -968,7 +968,7 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
         raise CommandError(f"CLIProxyAPI needs the Webapp and enrollment: thinny cli-proxy-api connect {name}; "
                            f"then repeat thinny instance add {name}")
     if proxy.eligible(s, inst) or inst.proxy_key:
-        available = proxy.apply(s, reg, adding=inst)
+        available = proxy.apply(s, reg, adding=inst, require_models=sharing)
         if sharing:
             model = s.model if s.model_lock else managed_model.get("default") or s.model
             if not model and not s.model_lock and available:
@@ -1300,9 +1300,15 @@ def default_model(s: Settings, reg: Registry, name: str, model: str | None = Non
     for key in (proxy.PROVIDER, proxy.DEVICE):
         available.pop(key, None)   # never trust a stale custom-provider cache for enrollment
     if selecting or not model and inst.proxy_key:
-        available[proxy.PROVIDER] = proxy.catalog(s, inst)
-        if not available[proxy.PROVIDER]:
-            raise CommandError('CLIProxyAPI has no models; sign in on the proxy host')
+        try:
+            offered = proxy.catalog(s, inst)
+            if not offered:
+                raise CommandError("CLIProxyAPI has no models; sign in on the proxy host")
+            available[proxy.PROVIDER] = offered
+        except CommandError as exc:
+            if model:
+                raise
+            available[proxy.PROVIDER] = [str(exc)]
     if not model:
         print(f"{name}: new chats start on {default} ({_provider_name(uses)})" if default else
               f"{name}: no model is set for new chats; pick one: thinny instance model {name} <model>")
@@ -1372,7 +1378,7 @@ def disable(s: Settings, reg: Registry, name: str) -> None:
         except CommandError:
             log(f"{name}: could not finish revoking the shared line; retry thinny pbx disconnect {name}")
     if inst.proxy_key:
-        proxy.change(s, reg, name, "disconnect")
+        proxy.detach(s, reg, inst)
     if container_state(name) is not None:
         stop(name)
     inst.state = "disabled"
@@ -1411,7 +1417,7 @@ def remove(s: Settings, reg: Registry, name: str, purge: bool = False, keep_mail
         raise CommandError("nothing removed")
 
     if inst.proxy_key:
-        proxy.change(s, reg, name, "disconnect")
+        proxy.detach(s, reg, inst)
     if inst.mailbox:   # first: when Purelymail fails, the instance stays as it is
         if not keep_mailbox and not inst.own_mailbox:
             purelymail.delete(inst.mailbox)

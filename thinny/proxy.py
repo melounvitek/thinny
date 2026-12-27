@@ -14,6 +14,7 @@ import re
 import secrets
 import shutil
 import socket
+import ssl
 import subprocess
 import tarfile
 import time
@@ -26,29 +27,34 @@ from .registry import Instance, Registry
 from .settings import Settings
 from .system import CommandError, run, write_file
 
-REPO = 'router-for-me/CLIProxyAPI'
-FIRST = 'v8.1.39'
-SERVICE = 'thinny-cli-proxy-api'
-GATE = 'thinny-inference'
-GATE_FILE = Path('/etc/thinny/inference.json')
-REMOTE_KEY = 'THINNY_CLI_PROXY_API_KEY'
-DEVICE = 'cli-proxy-api'
-PROVIDER = 'custom:cli-proxy-api'
-ENV = 'THINNY_INFERENCE_KEY'
-STATE = Path('/var/lib/thinny-proxy')   # root-owned, outside server backups
-HOME = Path('/var/lib/thinny-cli-proxy-api')   # writable by the upstream service only
-BIN = Path('/usr/local/lib/thinny-cli-proxy-api')
-LOGINS = {'openai': 'codex-device', 'anthropic': 'claude', 'copilot': 'copilot', 'antigravity': 'antigravity',
-          'kimi': 'kimi', 'xai': 'xai'}
+REPO = "router-for-me/CLIProxyAPI"
+FIRST = "v8.1.39"
+STABLE = re.compile(r"v8\.\d+\.\d+")
+SERVICE = "thinny-cli-proxy-api"
+GATE = "thinny-inference"
+GATE_FILE = Path("/etc/thinny/inference.json")
+REMOTE_KEY = "THINNY_CLI_PROXY_API_KEY"
+DEVICE = "cli-proxy-api"
+PROVIDER = "custom:cli-proxy-api"
+ENV = "THINNY_INFERENCE_KEY"
+STATE = Path("/var/lib/thinny-proxy")   # root-owned, outside server backups
+HOME = Path("/var/lib/thinny-cli-proxy-api")   # writable by the upstream service only
+BIN = Path("/usr/local/lib/thinny-cli-proxy-api")
+LOGINS = {"openai": "codex-device", "anthropic": "claude", "copilot": "copilot", "antigravity": "antigravity",
+          "kimi": "kimi", "xai": "xai"}
+
+
+class Unreachable(CommandError):
+    """A temporary connection failure, not a failed credential or a bad response."""
 
 
 def token(name: str) -> str:
     path = STATE / name
     if not path.exists():
-        write_file(path, secrets.token_hex(32) + '\n', 0o600)
+        write_file(path, secrets.token_hex(32) + "\n", 0o600)
     value = path.read_text().strip()
-    if not re.fullmatch('[a-f0-9]{64}', value):
-        raise CommandError(f'invalid CLIProxyAPI {name} secret')
+    if not re.fullmatch("[a-f0-9]{64}", value):
+        raise CommandError(f"invalid CLIProxyAPI {name} secret")
     return value
 
 
@@ -57,29 +63,29 @@ def config(s: Settings, text: str, key: str) -> str:
     import yaml
 
     if not key:
-        raise CommandError('missing CLIProxyAPI key')
+        raise CommandError("missing CLIProxyAPI key")
     try:
         data = yaml.safe_load(text) if text else {}
         original = copy.deepcopy(data)
-        data['config-version'] = 8
-        data.setdefault('server', {}).update(host='127.0.0.1', port=s.proxy_port, tls={'enable': False},
-                                              discovery={'enabled': False}, **{'trusted-proxies': [], 'commercial-mode': True})
-        data.setdefault('oauth', {})['auth-dir'] = str(HOME / 'auth')
-        data.setdefault('access', {})['api-keys'] = [key]
-        management = data.setdefault('management', {})
-        password = ''
-        if s.proxy_ui != 'off':
-            secret = token('management').encode()
-            password = management.get('secret-key', '')
-            if not re.fullmatch(r'\$2[aby]\$12\$.{53}', password) or not bcrypt.checkpw(secret, password.encode()):
+        data["config-version"] = 8
+        data.setdefault("server", {}).update(host="127.0.0.1", port=s.proxy_port, tls={"enable": False},
+                                              discovery={"enabled": False}, **{"trusted-proxies": [], "commercial-mode": True})
+        data.setdefault("oauth", {})["auth-dir"] = str(HOME / "auth")
+        data.setdefault("access", {})["api-keys"] = [key]
+        management = data.setdefault("management", {})
+        password = ""
+        if s.proxy_ui != "off":
+            secret = token("management").encode()
+            password = management.get("secret-key", "")
+            if not re.fullmatch(r"\$2[aby]\$12\$.{53}", password) or not bcrypt.checkpw(secret, password.encode()):
                 password = bcrypt.hashpw(secret, bcrypt.gensalt()).decode()
-        management.update({'secret-key': password, 'disable-control-panel': not password, 'allow-remote': False})
-        obs = data.setdefault('observability', {})
-        obs['pprof'] = {'enable': False}
-        obs.setdefault('logs', {}).update({'debug': False, 'logging-to-file': False, 'request-log': False})
+        management.update({"secret-key": password, "disable-control-panel": not password, "allow-remote": False})
+        obs = data.setdefault("observability", {})
+        obs["pprof"] = {"enable": False}
+        obs.setdefault("logs", {}).update({"debug": False, "logging-to-file": False, "request-log": False})
         return text if data == original else yaml.safe_dump(data, sort_keys=False)
     except (yaml.YAMLError, ValueError, TypeError, AttributeError):
-        raise CommandError(f'invalid {HOME}/config.yaml') from None
+        raise CommandError(f"invalid {HOME}/config.yaml") from None
 
 
 def download(url: str) -> bytes:
@@ -88,61 +94,66 @@ def download(url: str) -> bytes:
 
 
 def install(tag: str, binary: Path) -> None:
-    arch = {'x86_64': 'amd64', 'aarch64': 'aarch64'}.get(platform.machine())
-    if not arch or not re.fullmatch(r'v8\.\d+\.\d+', tag):
-        raise CommandError('CLIProxyAPI needs a stable v8 release on amd64 or arm64')
-    url = f'https://github.com/{REPO}/releases/download/{tag}/'
-    name = f'CLIProxyAPI_{tag[1:]}_linux_{arch}_no-plugin.tar.gz'
+    arch = {"x86_64": "amd64", "aarch64": "aarch64"}.get(platform.machine())
+    if not arch:
+        raise CommandError("CLIProxyAPI needs amd64 or arm64")
+    url = f"https://github.com/{REPO}/releases/download/{tag}/"
+    name = f"CLIProxyAPI_{tag[1:]}_linux_{arch}_no-plugin.tar.gz"
     try:
-        checksums = download(url + 'checksums.txt').decode().splitlines()
+        checksums = download(url + "checksums.txt").decode().splitlines()
         data = download(url + name)
-        if f'{hashlib.sha256(data).hexdigest()}  {name}' not in checksums:
-            raise CommandError('CLIProxyAPI checksum mismatch')
-        with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as archive:
-            entry = archive.getmember('cli-proxy-api')
+        if f"{hashlib.sha256(data).hexdigest()}  {name}" not in checksums:
+            raise CommandError("CLIProxyAPI checksum mismatch")
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+            entry = archive.getmember("cli-proxy-api")
             if not entry.isfile():
-                raise CommandError('invalid CLIProxyAPI binary')
-            tmp = binary.with_suffix('.tmp')
+                raise CommandError("invalid CLIProxyAPI binary")
+            tmp = binary.with_suffix(".tmp")
             tmp.write_bytes(archive.extractfile(entry).read())
             tmp.chmod(0o755)
             tmp.replace(binary)
     except (OSError, KeyError, tarfile.TarError) as e:
-        raise CommandError(f'cannot install CLIProxyAPI {tag}: {e}') from None
+        raise CommandError(f"cannot install CLIProxyAPI {tag}: {e}") from None
 
 
-def request(origin: str, key: str, path: str = '/v1/models', *, address: str = '') -> tuple[int, bytes]:
+def request(origin: str, key: str, path: str = "/v1/models", *, address: str = "") -> tuple[int, bytes]:
     url = urlsplit(origin)
-    client = http.client.HTTPSConnection if url.scheme == 'https' else http.client.HTTPConnection
+    client = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
     conn = client(url.hostname, url.port, timeout=5)  # no proxy environment or redirects
     if address:  # dial the peer IP directly, retaining the MagicDNS name for TLS and Host
         conn._create_connection = lambda target, *args: socket.create_connection((address, target[1]), *args)
     try:
-        conn.request('GET', path, headers={'Authorization': 'Bearer ' + key} if key else {})
+        conn.request("GET", path, headers={"Authorization": "Bearer " + key} if key else {})
         response = conn.getresponse()
         return response.status, response.read(2_000_000)
+    except ssl.SSLError:
+        raise CommandError("CLIProxyAPI TLS verification failed") from None
     except (OSError, http.client.HTTPException):
-        raise CommandError('CLIProxyAPI is unreachable') from None
+        raise Unreachable("CLIProxyAPI is unreachable") from None
     finally:
         conn.close()
 
 
-def models(origin: str, key: str, address: str = '') -> list[str]:
-    if not key or request(origin, '', address=address)[0] not in (401, 403):
-        raise CommandError('CLIProxyAPI must reject anonymous requests')
+def models(origin: str, key: str, address: str = "") -> list[str]:
+    anonymous = request(origin, "", address=address)[0]
+    if anonymous in (502, 503, 504):
+        raise Unreachable(f"CLIProxyAPI is unavailable (HTTP {anonymous})")
+    if not key or anonymous not in (401, 403):
+        raise CommandError("CLIProxyAPI must reject anonymous requests")
     status, body = request(origin, key, address=address)
     if status != 200:
-        raise CommandError(f'CLIProxyAPI /v1/models failed (HTTP {status})')
+        raise CommandError(f"CLIProxyAPI /v1/models failed (HTTP {status})")
     try:
-        rows = json.loads(body)['data']
-        if isinstance(rows, list) and all(isinstance(row['id'], str) and row['id'].isprintable() for row in rows):
-            return [row['id'] for row in rows]
+        rows = json.loads(body)["data"]
+        if isinstance(rows, list) and all(isinstance(row["id"], str) and row["id"].isprintable() for row in rows):
+            return [row["id"] for row in rows]
     except (KeyError, TypeError, ValueError):
         pass
-    raise CommandError('invalid CLIProxyAPI model list')
+    raise CommandError("invalid CLIProxyAPI model list")
 
 
 def unit(user: str, command: str, options: str) -> str:
-    return f'''[Unit]
+    return f"""[Unit]
 After=network-online.target
 Wants=network-online.target
 
@@ -167,75 +178,75 @@ StandardError=null
 
 [Install]
 WantedBy=multi-user.target
-'''
+"""
 
 
-def account(user: str, home: str = '/nonexistent') -> None:
-    marker = STATE / f'created-{user}'
+def account(user: str, home: str = "/nonexistent") -> None:
+    marker = STATE / f"created-{user}"
     if system.uid_of(user) is None:
-        run(['useradd', '--system', '--home-dir', home, '--shell', '/usr/sbin/nologin', user])
+        run(["useradd", "--system", "--home-dir", home, "--shell", "/usr/sbin/nologin", user])
         write_file(marker, str(system.uid_of(user)), 0o600)
     elif not marker.exists() or marker.read_text() != str(system.uid_of(user)):
-        raise CommandError(f'{user} already exists and is not thinny’s service account')
+        raise CommandError(f"{user} already exists and is not thinny’s service account")
 
 
 def service_cmd(*args: str) -> list[str]:
-    return ['runuser', '-u', SERVICE, '--', 'env', '-i', f'HOME={HOME}', 'PATH=/usr/bin:/bin', *args]
+    return ["runuser", "-u", SERVICE, "--", "env", "-i", f"HOME={HOME}", "PATH=/usr/bin:/bin", *args]
 
 
 def save_config(text: str) -> None:
-    run(service_cmd('sh', '-c', 'umask 077; cat > .config.new && mv -f .config.new config.yaml'), cwd=HOME, input=text)
+    run(service_cmd("sh", "-c", "umask 077; cat > .config.new && mv -f .config.new config.yaml"), cwd=HOME, input=text)
 
 
 def local(s: Settings, tag: str) -> list[str]:
-    missing = ['python3-' + package for package in ('yaml', 'bcrypt') if not importlib.util.find_spec(package)]
+    missing = ["python3-" + package for package in ("yaml", "bcrypt") if not importlib.util.find_spec(package)]
     if missing:
-        run(['apt-get', 'install', '-y', *missing])
+        run(["apt-get", "install", "-y", *missing])
     account(SERVICE, str(HOME))
-    run(['install', '-d', '-o', SERVICE, '-m', '700', str(HOME)])
-    run(service_cmd('mkdir', '-p', '-m', '700', 'auth'), cwd=HOME)
+    run(["install", "-d", "-o", SERVICE, "-m", "700", str(HOME)])
+    run(service_cmd("mkdir", "-p", "-m", "700", "auth"), cwd=HOME)
     BIN.mkdir(exist_ok=True)
-    if not re.fullmatch(r'v8\.\d+\.\d+', tag):
-        raise CommandError('CLIProxyAPI needs a stable v8 release')
+    if not STABLE.fullmatch(tag):
+        raise CommandError("CLIProxyAPI needs a stable v8 release")
     binary = BIN / tag
     if not binary.exists():
         install(tag, binary)
     digest = hashlib.sha256(binary.read_bytes()).hexdigest()
-    current = host.release(STATE / 'release')
+    current = host.release(STATE / "release")
     if current and current[0] == tag and current[1] != digest:
-        raise CommandError('CLIProxyAPI binary differs from the verified release')
-    key = token('upstream')
-    previous = run(service_cmd('sh', '-c', 'if test -e config.yaml; then cat config.yaml; fi'), cwd=HOME).stdout
+        raise CommandError("CLIProxyAPI binary differs from the verified release")
+    key = token("upstream")
+    previous = run(service_cmd("sh", "-c", "if test -e config.yaml; then cat config.yaml; fi"), cwd=HOME).stdout
     text = config(s, previous, key)
-    path = host.SYSTEMD / f'{SERVICE}.service'
-    old_unit = path.read_text() if path.exists() else ''
-    command = f'{binary} -config {HOME}/config.yaml'
-    desired = unit(SERVICE, command, f'WorkingDirectory={HOME}\nReadWritePaths={HOME}')
-    enabled = old_unit and run(['systemctl', 'is-enabled', SERVICE], check=False).returncode == 0
+    path = host.SYSTEMD / f"{SERVICE}.service"
+    old_unit = path.read_text() if path.exists() else ""
+    command = f"{binary} -config {HOME}/config.yaml"
+    desired = unit(SERVICE, command, f"WorkingDirectory={HOME}\nReadWritePaths={HOME}")
+    enabled = old_unit and run(["systemctl", "is-enabled", SERVICE], check=False).returncode == 0
     changed = previous != text or desired != old_unit
     try:
         if changed:
             if old_unit:
-                run(['systemctl', 'stop', SERVICE])
+                run(["systemctl", "stop", SERVICE])
             save_config(text)
-        report = run(service_cmd(*command.split(), '-check-config'), cwd=HOME, check=False)
+        report = run(service_cmd(*command.split(), "-check-config"), cwd=HOME, check=False)
         if report.returncode:
-            raise CommandError('CLIProxyAPI rejected config.yaml')
+            raise CommandError("CLIProxyAPI rejected config.yaml")
         try:
-            summary = json.loads(report.stdout)['summary']
+            summary = json.loads(report.stdout)["summary"]
         except (ValueError, KeyError, TypeError):
-            raise CommandError('invalid CLIProxyAPI validation report') from None
-        expected = {'host': '127.0.0.1', 'port': s.proxy_port, 'api_key_count': 1, 'tls_enabled': False,
-                    'management_enabled': s.proxy_ui != 'off', 'auth_dir': str(HOME / 'auth'), 'plugins_enabled': False}
+            raise CommandError("invalid CLIProxyAPI validation report") from None
+        expected = {"host": "127.0.0.1", "port": s.proxy_port, "api_key_count": 1, "tls_enabled": False,
+                    "management_enabled": s.proxy_ui != "off", "auth_dir": str(HOME / "auth"), "plugins_enabled": False}
         if not isinstance(summary, dict) or not expected.items() <= summary.items():
-            raise CommandError('unsafe CLIProxyAPI config.yaml')
+            raise CommandError("unsafe CLIProxyAPI config.yaml")
         if write_file(path, desired):
-            run(['systemctl', 'daemon-reload'])
-        run(['systemctl', 'enable', '--now', SERVICE])
+            run(["systemctl", "daemon-reload"])
+        run(["systemctl", "enable", "--now", SERVICE])
         for attempt in range(20):
             try:
                 verify_listener(SERVICE, s.proxy_port)
-                available = models(f'http://127.0.0.1:{s.proxy_port}', key)
+                available = models(f"http://127.0.0.1:{s.proxy_port}", key)
                 break
             except CommandError:
                 if attempt == 19:
@@ -244,123 +255,127 @@ def local(s: Settings, tag: str) -> list[str]:
     except BaseException:
         if changed:
             if path.exists():
-                run(['systemctl', 'disable', '--now', SERVICE])
+                run(["systemctl", "disable", "--now", SERVICE])
             save_config(previous)
             if old_unit:
                 write_file(path, old_unit)
-                run(['systemctl', 'daemon-reload'])
+                run(["systemctl", "daemon-reload"])
                 if enabled:
-                    run(['systemctl', 'enable', '--now', SERVICE])
+                    run(["systemctl", "enable", "--now", SERVICE])
             else:
                 path.unlink(missing_ok=True)
         raise
-    host.write_release(tag, digest, STATE / 'release')
+    if current != (tag, digest):
+        host.write_release(tag, digest, STATE / "release")
+        for old in BIN.iterdir():
+            if STABLE.fullmatch(old.name) and old.name != tag and (not current or old.name != current[0]):
+                old.unlink()
     return available
 
 
 def login(s: Settings, provider: str) -> None:
-    release = host.release(STATE / 'release')
-    if s.proxy_access == 'off' or s.proxy_url or not release:
-        raise CommandError('login needs a local CLIProxyAPI; for a remote server sign in there')
-    cmd = service_cmd(str(BIN / release[0]), '-config', str(HOME / 'config.yaml'), f'-{LOGINS[provider]}-login', '-no-browser')
+    release = host.release(STATE / "release")
+    if s.proxy_access == "off" or s.proxy_url or not release:
+        raise CommandError("login needs a local CLIProxyAPI; for a remote server sign in there")
+    cmd = service_cmd(str(BIN / release[0]), "-config", str(HOME / "config.yaml"), f"-{LOGINS[provider]}-login", "-no-browser")
     if subprocess.run(cmd, cwd=HOME, umask=0o077).returncode:
-        raise CommandError('CLIProxyAPI login failed')
+        raise CommandError("CLIProxyAPI login failed")
 
 
 def remote(s: Settings) -> tuple[str, str, list[str]]:
     key = settings.secret(REMOTE_KEY)
-    if not re.fullmatch(r'[A-Za-z0-9._~+/=-]+', key):
-        raise CommandError(f'set a dedicated {REMOTE_KEY} in secrets.env')
+    if not re.fullmatch(r"[A-Za-z0-9._~+/=-]+", key):
+        raise CommandError(f"set a dedicated {REMOTE_KEY} in secrets.env")
     name = urlsplit(s.proxy_url).hostname
-    peers = (host.tailscale_status() or {}).get('Peer') or {}
+    peers = (host.tailscale_status() or {}).get("Peer") or {}
     for peer in peers.values():
-        if peer.get('DNSName', '').rstrip('.').lower() == name:
-            for address in peer.get('TailscaleIPs', []):
-                if ipaddress.ip_address(address) in ipaddress.ip_network('100.64.0.0/10'):
+        if peer.get("DNSName", "").rstrip(".").lower() == name:
+            for address in peer.get("TailscaleIPs", []):
+                if ipaddress.ip_address(address) in ipaddress.ip_network("100.64.0.0/10"):
                     return address, key, models(s.proxy_url, key, address)
-    raise CommandError('CLIProxyAPI must be a peer on this host’s Tailscale network')
+    raise Unreachable("CLIProxyAPI must be a peer on this host’s Tailscale network")
 
 
 def gate_config(s: Settings, address: str, count: int) -> str:
     # Caddy 2.6 (Ubuntu/Debian) can disable autosave only in its native JSON config.
-    deny = {'handle': [{'handler': 'static_response', 'status_code': 403}]}
+    deny = {"handle": [{"handler": "static_response", "status_code": 403}]}
     routes = [deny]
     if count:
         url = urlsplit(s.proxy_url)
-        target = f'{address}:{url.port or 443}' if address else f'127.0.0.1:{s.proxy_port}'
+        target = f"{address}:{url.port or 443}" if address else f"127.0.0.1:{s.proxy_port}"
         allowed = {
-            'header': {'Authorization': [f'Bearer {{env.CLIENT_{i}}}' for i in range(count)]},
-            'not': [{'header': {name: ['*']}} for name in ('Upgrade', 'Trailer')],
-            'expression': '({http.request.method} == "GET" && {http.request.orig_uri} == "/v1/models") || '
+            "header": {"Authorization": [f"Bearer {{env.CLIENT_{i}}}" for i in range(count)]},
+            "not": [{"header": {name: ["*"]}} for name in ("Upgrade", "Trailer")],
+            "expression": '({http.request.method} == "GET" && {http.request.orig_uri} == "/v1/models") || '
                           '({http.request.method} == "POST" && {http.request.orig_uri} == "/v1/chat/completions")',
         }
-        headers = {'Host': [url.netloc or target], 'Content-Type': ['application/json'],
-                   'Authorization': ['Bearer {env.UPSTREAM}']}
-        reject = {'handle': [{'handler': 'static_response', 'status_code': 502}]}
+        headers = {"Host": [url.netloc or target], "Content-Type": ["application/json"],
+                   "Authorization": ["Bearer {env.UPSTREAM}"]}
+        reject = {"handle": [{"handler": "static_response", "status_code": 502}]}
         forward = {
-            'handler': 'reverse_proxy', 'upstreams': [{'dial': target}],
-            'headers': {'request': {'delete': ['X-*'], 'set': headers}},
-            'handle_response': [{'match': {'status_code': [3]}, 'routes': [reject]}],
+            "handler": "reverse_proxy", "upstreams": [{"dial": target}],
+            "headers": {"request": {"delete": ["X-*"], "set": headers}},
+            "handle_response": [{"match": {"status_code": [3]}, "routes": [reject]}],
         }
         if address:
-            forward['transport'] = {'protocol': 'http', 'tls': {'server_name': url.hostname}}
+            forward["transport"] = {"protocol": "http", "tls": {"server_name": url.hostname}}
         # Match every header by substring; a single '*' panics in 2.6.2.
-        strip = {'handler': 'headers', 'request': {'delete': ['**']}}
-        routes.insert(0, {'match': [allowed], 'handle': [strip, forward], 'terminal': True})
-    site = {'listen': [f'127.0.0.1:{s.proxy_port + 1}'], 'automatic_https': {'disable': True}, 'routes': routes}
-    return json.dumps({'admin': {'disabled': True, 'config': {'persist': False}},
-                       'apps': {'http': {'servers': {'inference': site}}}}, indent=2) + '\n'
+        strip = {"handler": "headers", "request": {"delete": ["**"]}}
+        routes.insert(0, {"match": [allowed], "handle": [strip, forward], "terminal": True})
+    site = {"listen": [f"127.0.0.1:{s.proxy_port + 1}"], "automatic_https": {"disable": True}, "routes": routes}
+    return json.dumps({"admin": {"disabled": True, "config": {"persist": False}},
+                       "apps": {"http": {"servers": {"inference": site}}}}, indent=2) + "\n"
 
 
 def stop(user: str) -> None:
-    if (host.SYSTEMD / f'{user}.service').exists():
-        run(['systemctl', 'disable', '--now', user])
+    if (host.SYSTEMD / f"{user}.service").exists():
+        run(["systemctl", "disable", "--now", user])
 
 
 def gate_env(key: str, clients: list[str]) -> str:
-    return f'UPSTREAM={key}\n' + ''.join(f'CLIENT_{i}={value}\n' for i, value in enumerate(clients))
+    return f"UPSTREAM={key}\n" + "".join(f"CLIENT_{i}={value}\n" for i, value in enumerate(clients))
 
 
-def gate(s: Settings, address: str, key: str, clients: list[str]) -> None:
+def gate(s: Settings, address: str, key: str, clients: list[str], *, probe: bool = True) -> None:
     if not key or not all(clients):
-        raise CommandError('empty inference credential')
-    if not shutil.which('caddy'):
-        run(['apt-get', 'install', '-y', 'caddy'])
+        raise CommandError("empty inference credential")
+    if not shutil.which("caddy"):
+        run(["apt-get", "install", "-y", "caddy"])
     account(GATE)
-    env = STATE / 'gate.env'
-    options = f'EnvironmentFile={env}\nIPAddressDeny=any\nIPAddressAllow=localhost'
+    env = STATE / "gate.env"
+    options = f"EnvironmentFile={env}\nIPAddressDeny=any\nIPAddressAllow=localhost"
     if address:
-        options += f' {address}/32'
-    command = f'/usr/bin/caddy run --config {GATE_FILE}'
-    path = host.SYSTEMD / f'{GATE}.service'
+        options += f" {address}/32"
+    command = f"/usr/bin/caddy run --config {GATE_FILE}"
+    path = host.SYSTEMD / f"{GATE}.service"
     text = gate_config(s, address, len(clients))
     changed = write_file(env, gate_env(key, clients), 0o600)
     changed = write_file(GATE_FILE, text) or changed
     if write_file(path, unit(GATE, command, options)):
-        run(['systemctl', 'daemon-reload'])
+        run(["systemctl", "daemon-reload"])
         changed = True
     if changed:
-        run(['systemctl', 'restart', GATE])
-    run(['systemctl', 'enable', '--now', GATE])
-    ready(s, clients)
+        run(["systemctl", "restart", GATE])
+    run(["systemctl", "enable", "--now", GATE])
+    ready(s, clients if probe else [])
 
 
 def verify_listener(service: str, port: int) -> None:
     # Never send credentials to an unrelated service already using our loopback port.
-    pid = run(['systemctl', 'show', '-p', 'MainPID', '--value', service]).stdout.strip()
-    listeners = run(['ss', '-Hltnp', f'sport = :{port}']).stdout.splitlines()
-    if not pid.isdigit() or pid == '0' or not any(line.split()[3] == f'127.0.0.1:{port}' and f'pid={pid},' in line
+    pid = run(["systemctl", "show", "-p", "MainPID", "--value", service]).stdout.strip()
+    listeners = run(["ss", "-Hltnp", f"sport = :{port}"]).stdout.splitlines()
+    if not pid.isdigit() or pid == "0" or not any(line.split()[3] == f"127.0.0.1:{port}" and f"pid={pid}," in line
                                                 for line in listeners):
-        raise CommandError(f'{service} is not listening on 127.0.0.1:{port}')
+        raise CommandError(f"{service} is not listening on 127.0.0.1:{port}")
 
 
 def ready(s: Settings, clients: list[str]) -> None:
-    origin = f'http://127.0.0.1:{s.proxy_port + 1}'
+    origin = f"http://127.0.0.1:{s.proxy_port + 1}"
     for attempt in range(20):
         try:
             verify_listener(GATE, s.proxy_port + 1)
-            if request(origin, '')[0] != 403:
-                raise CommandError('inference gate permits anonymous access')
+            if request(origin, "")[0] != 403:
+                raise CommandError("inference gate permits anonymous access")
             if clients:
                 models(origin, clients[0])
             return
@@ -375,44 +390,40 @@ def publish(s: Settings, reg: Registry, desired: tuple[int, str] | None) -> None
     published = host.proxy_access()
     if desired == published:
         return
-    if published and published[1] == 'tailscale':
-        if not host.tailscale_status():
-            raise CommandError('start Tailscale to stop publishing CLIProxyAPI')
-        if published[0] in host.tailscale_served_ports():
-            run(['tailscale', 'serve', f'--https={published[0]}', 'off'])
+    host.unpublish(published, "CLIProxyAPI")
     if desired:
-        write_file(host.PROXY_PUBLICATION, f'{desired[0]} {desired[1]}\n')
+        write_file(host.PROXY_PUBLICATION, f"{desired[0]} {desired[1]}\n")
     else:
         host.PROXY_PUBLICATION.unlink(missing_ok=True)
     host.reconcile_access(s, reg)
 
 
 def eligible(s: Settings, inst: Instance) -> bool:
-    if s.proxy_access == 'off' or inst.frontend != 'webapp' or inst.state not in ('active', 'pending'):
+    if s.proxy_access == "off" or inst.frontend != "webapp" or inst.state not in ("active", "pending"):
         return False
     if inst.lock is None:
         if s.model_lock and s.model_provider not in (DEVICE, PROVIDER):
             return False
     elif inst.lock and inst.lock_provider not in (DEVICE, PROVIDER):
         return False
-    return inst.proxy_override if inst.proxy_override is not None else s.proxy_access == 'all'
+    return inst.proxy_override if inst.proxy_override is not None else s.proxy_access == "all"
 
 
 def catalog(s: Settings, inst: Instance) -> list[str]:
     if not inst.proxy_key or not eligible(s, inst):
-        raise CommandError(f'not enrolled: thinny cli-proxy-api connect {inst.name}')
+        raise CommandError(f"not enrolled: thinny cli-proxy-api connect {inst.name}")
     verify_listener(GATE, s.proxy_port + 1)
-    return models(f'http://127.0.0.1:{s.proxy_port + 1}', inst.proxy_key)
+    return models(f"http://127.0.0.1:{s.proxy_port + 1}", inst.proxy_key)
 
 
 def device(s: Settings) -> dict[str, str]:
-    return {'type': 'proxy', 'bind': 'instance', 'listen': f'tcp:127.0.0.1:{s.proxy_port}',
-            'connect': f'tcp:127.0.0.1:{s.proxy_port + 1}'}
+    return {"type": "proxy", "bind": "instance", "listen": f"tcp:127.0.0.1:{s.proxy_port}",
+            "connect": f"tcp:127.0.0.1:{s.proxy_port + 1}"}
 
 
 def remove_device(name: str) -> None:
     if DEVICE in instances.devices(name):
-        instances.run(['incus', 'config', 'device', 'remove', name, DEVICE])
+        instances.run(["incus", "config", "device", "remove", name, DEVICE])
 
 
 def guest(s: Settings, inst: Instance) -> None:
@@ -422,32 +433,70 @@ def guest(s: Settings, inst: Instance) -> None:
         return
     if inst.proxy_key:
         props = device(s)
-        instances.ensure_device(name, DEVICE, props.pop('type'), *(f'{k}={v}' for k, v in props.items()))
+        instances.ensure_device(name, DEVICE, props.pop("type"), *(f"{k}={v}" for k, v in props.items()))
     else:
         remove_device(name)
-    if state == 'RUNNING':
+    if state == "RUNNING":
         current = instances.env_values(name).get(ENV)
         if current != (inst.proxy_key or None):
-            if inst.state == 'active':
+            if inst.state == "active":
                 instances.mark_restart([name])
             instances.set_env(name, {ENV: inst.proxy_key} if inst.proxy_key else {}, remove={ENV})
 
 
-def revoke(reg: Registry, revoked: list[Instance]) -> None:
-    # Stop accepting the old keys before touching guests, the network or a new configuration.
-    if revoked:
-        (STATE / 'gate.env').unlink(missing_ok=True)
+def previous_target() -> tuple[Settings, str, str] | None:
+    # Use only the last applied destination for revocations, even if config.toml has changed.
+    try:
+        origin = (STATE / "origin").read_text()
+        port = int((STATE / "port").read_text())
+        address, fingerprint = (STATE / "peer").read_text().split("\n")
+        key = (STATE / "gate.env").read_text().partition("\n")[0].removeprefix("UPSTREAM=")
+        # Never combine an earlier target with a key from an interrupted switch.
+        if fingerprint != hashlib.sha256(f"{origin}\n{key}".encode()).hexdigest():
+            return None
+    except FileNotFoundError:
+        return None
+    return Settings(proxy_url=origin if address else "", proxy_port=port), address, key
+
+
+def rekey(reg: Registry) -> None:
+    """Replace gate membership without any dependency on the upstream being awake."""
+    try:
+        target = previous_target()
+        if target:
+            gate(*target, [i.proxy_key for i in reg.current() if i.proxy_key], probe=False)
+            return
+    except BaseException:
+        (STATE / "gate.env").unlink(missing_ok=True)
         stop(GATE)
+        raise
+    (STATE / "gate.env").unlink(missing_ok=True)
+    stop(GATE)
+
+
+def revoke(reg: Registry, revoked: list[Instance]) -> None:
+    if revoked:
         for inst in revoked:
-            inst.proxy_key = ''
-        reg.save()
+            inst.proxy_key = ""
+        try:
+            rekey(reg)
+        finally:
+            reg.save()
+
+
+def detach(s: Settings, reg: Registry, inst: Instance) -> None:
+    revoke(reg, [inst])
+    try:
+        guest(s, inst)
+    except CommandError:
+        system.log(f"{inst.name}: CLIProxyAPI key revoked; guest cleanup failed, retry thinny config apply")
 
 
 def check_switch(s: Settings, reg: Registry, available: list[str]) -> None:
     for inst in reg.current():
-        if inst.state == 'active' and inst.proxy_key:
-            if instances.container_state(inst.name) != 'RUNNING':
-                raise CommandError(f'cannot verify {inst.name}’s model while stopped; not switching')
+        if inst.state == "active" and inst.proxy_key:
+            if instances.container_state(inst.name) != "RUNNING":
+                raise CommandError(f"cannot verify {inst.name}’s model while stopped; not switching")
             provider, model = instances.model_of(s, reg, inst.name)
             policy = instances.settings_for(s, inst)
             required = policy.allowed_models if policy.model_lock else [model]
@@ -455,46 +504,57 @@ def check_switch(s: Settings, reg: Registry, available: list[str]) -> None:
                 raise CommandError(f'{inst.name}: new CLIProxyAPI lacks {", ".join(missing)}; not switching')
 
 
-def apply(s: Settings, reg: Registry, *, adding: Instance | None = None, rotate: str = '') -> list[str]:
+def apply(s: Settings, reg: Registry, *, adding: Instance | None = None, rotate: str = "",
+          require_models: bool = False) -> list[str]:
     revoked = [i for i in reg.instances.values() if i.proxy_key and (not eligible(s, i) or i.name == rotate)]
     revoke(reg, revoked)
-    if s.proxy_access == 'off':
-        if (STATE / 'port').exists() or host.proxy_access():
+    if s.proxy_access == "off":
+        if (STATE / "port").exists() or host.proxy_access():
             stop(GATE)
-            (STATE / 'gate.env').unlink(missing_ok=True)
+            (STATE / "gate.env").unlink(missing_ok=True)
             stop(SERVICE)
             publish(s, reg, None)
-            (STATE / 'origin').unlink(missing_ok=True)
-        if revoked or (STATE / 'port').exists():
+            (STATE / "origin").unlink(missing_ok=True)
+        if revoked or (STATE / "port").exists():
             for inst in reg.current():
-                if inst.state == 'active' or inst in revoked:
+                if inst.state == "active" or inst in revoked:
                     guest(s, inst)
                     policy = instances.settings_for(s, inst)
                     if policy.model_lock and policy.model_provider == PROVIDER:
-                        system.log(f'{inst.name}: its lock requires CLIProxyAPI but it is off')
-            (STATE / 'port').unlink(missing_ok=True)
+                        system.log(f"{inst.name}: its lock requires CLIProxyAPI but it is off")
+            (STATE / "port").unlink(missing_ok=True)
         return []
     if any(i.port in (s.proxy_port, s.proxy_port + 1) for i in reg.current()):
-        raise CommandError('CLIProxyAPI port conflicts with a Webapp')
+        raise CommandError("CLIProxyAPI port conflicts with a Webapp")
     STATE.mkdir(mode=0o700, exist_ok=True)
     # In particular, never put management on the port a guest still forwards to.
-    port = STATE / 'port'
+    port = STATE / "port"
     if port.exists() and port.read_text() != str(s.proxy_port):
-        raise CommandError('apply with cli_proxy_api.access off before changing its port')
+        raise CommandError("apply with cli_proxy_api.access off before changing its port")
     write_file(port, str(s.proxy_port), 0o600)
-    marker = STATE / 'origin'
-    origin = s.proxy_url or f'http://127.0.0.1:{s.proxy_port}'
+    marker = STATE / "origin"
+    origin = s.proxy_url or f"http://127.0.0.1:{s.proxy_port}"
+    previous = previous_target()
     switched = marker.exists() and marker.read_text() != origin
-    desired = (s.proxy_port, s.proxy_ui) if s.proxy_ui in ('lan', 'tailscale') and not s.proxy_url else None
+    probe = True
+    desired = (s.proxy_port, s.proxy_ui) if s.proxy_ui in ("lan", "tailscale") and not s.proxy_url else None
     if s.proxy_url:
-        address, key, available = remote(s)
+        try:
+            address, key, available = remote(s)
+        except Unreachable as exc:
+            if require_models or not previous or switched or previous[2] != settings.secret(REMOTE_KEY):
+                raise
+            system.log(f"{exc}; keeping the last verified CLIProxyAPI destination")
+            _, address, key = previous
+            available, probe = [], False
+        switched = switched or bool(previous and previous[2] != key)
     else:
-        if s.proxy_ui == 'tailscale':
+        if s.proxy_ui == "tailscale":
             system.tailscale_name()
         if desired != host.proxy_access():
             publish(s, reg, None)
-        available = local(s, (host.release(STATE / 'release') or (FIRST,))[0])
-        address, key = '', token('upstream')
+        available = local(s, (host.release(STATE / "release") or (FIRST,))[0])
+        address, key = "", token("upstream")
     if switched:
         try:
             check_switch(s, reg, available)
@@ -503,56 +563,71 @@ def apply(s: Settings, reg: Registry, *, adding: Instance | None = None, rotate:
                 stop(SERVICE)
             raise
     for inst in reg.current():
-        if (inst.state == 'active' or inst is adding) and eligible(s, inst) and not inst.proxy_key:
+        if (inst.state == "active" or inst is adding) and eligible(s, inst) and not inst.proxy_key:
             inst.proxy_key = secrets.token_hex(32)
     reg.save()
-    gate(s, address, key, [i.proxy_key for i in reg.current() if i.proxy_key])
+    gate(s, address, key, [i.proxy_key for i in reg.current() if i.proxy_key], probe=probe)
+    fingerprint = hashlib.sha256(f"{origin}\n{key}".encode()).hexdigest()
+    write_file(STATE / "peer", f"{address}\n{fingerprint}", 0o600)
     write_file(marker, origin, 0o600)
-    if s.proxy_url and (STATE / 'release').exists():
+    if s.proxy_url and (STATE / "release").exists():
         stop(SERVICE)
     publish(s, reg, desired)
     for inst in reg.current():
-        if inst.state == 'active' or inst in revoked:
+        if inst.state == "active" or inst in revoked:
             guest(s, inst)
             policy = instances.settings_for(s, inst)
             if not inst.proxy_key and policy.model_lock and policy.model_provider == PROVIDER:
-                system.log(f'{inst.name}: its lock requires CLIProxyAPI but it is disconnected')
+                system.log(f"{inst.name}: its lock requires CLIProxyAPI but it is disconnected")
     return available
 
 
 def change(s: Settings, reg: Registry, name: str, action: str) -> None:
     inst = reg.get(name)
-    if inst.state not in ('active', 'pending'):
-        raise CommandError(f'{name} is {inst.state}')
+    if inst.state not in ("active", "pending"):
+        raise CommandError(f"{name} is {inst.state}")
     previous = inst.proxy_override
-    inst.proxy_override = {'connect': True, 'disconnect': False, 'reset': None}[action]
-    if action == 'connect' and not eligible(s, inst):
+    inst.proxy_override = {"connect": True, "disconnect": False, "reset": None}[action]
+    if action == "connect" and not eligible(s, inst):
         inst.proxy_override = previous
-        raise CommandError('cannot connect: CLIProxyAPI is off, a lock uses another provider, or this is WebUI')
+        raise CommandError("cannot connect: CLIProxyAPI is off, a lock uses another provider, or this is WebUI")
     reg.save()
-    apply(s, reg, rotate=name if action == 'reset' else '')
-    if inst.state == 'active' and instances.container_state(name) == 'RUNNING':
+    if not eligible(s, inst):
+        if inst.proxy_key:
+            detach(s, reg, inst)
+        policy = instances.settings_for(s, inst)
+        if policy.model_lock and policy.model_provider == PROVIDER:
+            system.log(f"{name}: its lock requires CLIProxyAPI but it is disconnected")
+    elif inst.state == "pending" and not inst.proxy_key:
+        print(f"{name}: access granted; finish with thinny instance add {name}")
+        return
+    else:
+        apply(s, reg, rotate=name if action == "reset" else "")
+    if inst.state == "active" and instances.container_state(name) == "RUNNING":
         instances.update_policy(s, inst)
         instances.restart_all(s, [], reg)
     print(f'{name}: CLIProxyAPI {"connected" if inst.proxy_key else "disconnected"}')
 
 
 def status(s: Settings, reg: Registry) -> None:
-    print(f'CLIProxyAPI: {s.proxy_access}')
-    if s.proxy_access != 'off':
+    print(f"CLIProxyAPI: {s.proxy_access}")
+    if s.proxy_access != "off":
+        target = previous_target()
+        if not target or target[0].proxy_url != s.proxy_url or target[0].proxy_port != s.proxy_port:
+            print("Configuration not applied; check thinny doctor before using this address.")
         if s.proxy_url:
-            print(f'Remote: {s.proxy_url} (manage accounts there)')
+            print(f"Remote: {s.proxy_url} (manage accounts there)")
         else:
-            release = host.release(STATE / 'release')
+            release = host.release(STATE / "release")
             print(f'Local: {release[0] if release else "not installed"}')
-            if s.proxy_ui != 'off':
-                domain = {'lan': s.lan_address, 'local': 'localhost'}.get(s.proxy_ui) or system.tailscale_name()
-                scheme = 'http' if s.proxy_ui == 'local' else 'https'
-                print(f'Management: {scheme}://{host.render.host_for_url(domain)}:{s.proxy_port}/management.html')
-                print(f'Password: sudo cat {STATE}/management')
-                if s.proxy_ui == 'local':
-                    print(f'ssh -L {s.proxy_port}:127.0.0.1:{s.proxy_port} <you>@<server>')
+            if s.proxy_ui != "off":
+                domain = {"lan": s.lan_address, "local": "localhost"}.get(s.proxy_ui) or system.tailscale_name()
+                scheme = "http" if s.proxy_ui == "local" else "https"
+                print(f"Management: {scheme}://{host.render.host_for_url(domain)}:{s.proxy_port}/management.html")
+                print(f"Password: sudo cat {STATE}/management")
+                if s.proxy_ui == "local":
+                    print(f"ssh -L {s.proxy_port}:127.0.0.1:{s.proxy_port} <you>@<server>")
     for inst in reg.current():
-        override = {None: 'default', True: 'opted in', False: 'excluded'}[inst.proxy_override]
-        state = 'connected' if inst.proxy_key else 'disconnected'
-        print(f'{inst.name}: {state} ({override})')
+        override = {None: "default", True: "opted in", False: "excluded"}[inst.proxy_override]
+        state = "connected" if inst.proxy_key else "disconnected"
+        print(f"{inst.name}: {state} ({override})")

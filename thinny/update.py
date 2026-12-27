@@ -157,6 +157,10 @@ def due(s: Settings, *, dry_run: bool, manual: bool, now: bool, repo: str = host
     """(result, detail, tag) for the latest stable release (of Hermes, or of `repo` with its release in `path`) that is
     old enough, or with `now` the latest: up-to-date, waiting, available or due."""
     releases = host.stable_releases(repo)
+    if repo == proxy.REPO:
+        releases = [(tag, date) for tag, date in releases if proxy.STABLE.fullmatch(tag)]
+        if not releases:
+            return "waiting", "no supported stable v8 release listed", ""
     running = (host.release(path) or ("nothing",))[0]
     clock = dt.datetime.now(dt.UTC)
     latest, published = releases[0]
