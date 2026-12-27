@@ -437,9 +437,8 @@ def test_remote_policy_and_menu_survive_local_changes_without_firewall_access(cl
     pbx.disconnect(S, reg, "alice")
     assert deployments[-1]["instances"] == {"jb-hermes": {"allowed_callers": ["420777000111"]}}
     assert render.firewall("eth0", [], reg) == before == render.firewall("eth0", [], Registry(pbx_id="owned"))
-    assert pbx.status(reg) == 0
-    report = capsys.readouterr().out
-    assert "jb-hermes" in report and "service active" in report
+    assert pbx.status(reg) == 1  # restored without the server's private forward
+    assert "remote" in capsys.readouterr().out
 
 
 def test_the_limit_is_nine_choices_per_number_not_per_pbx(server):
@@ -539,9 +538,10 @@ def test_setup_migrates_all_local_gateways_and_names_remote_trust_refreshes(clie
     for name in ("alice", "bob-b"):
         assert incus.containers[name]["files"][instances.env_values(name)["PHONE_PBX_CA_FILE"]] == "new certificate\n"
     reg.remotes["jb-hermes"] = {"allowed_callers": ["123"], "token": "a" * 64, "trust": "previous"}
-    pbx.setup(S, reg)
+    with pytest.raises(CommandError, match="allow-remote"):
+        pbx.setup(S, reg)
     assert deployments[-1]["remote"]
-    assert "refresh" in capsys.readouterr().err.split("jb-hermes")[-2]
+    assert "refresh PBX trust (thinny pbx export): jb-hermes" in capsys.readouterr().err
 
 
 def test_one_broken_client_cannot_block_certificate_renewal_for_another(clients, incus):

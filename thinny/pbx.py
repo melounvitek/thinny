@@ -5,12 +5,14 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import os
 import re
 import secrets
+import tempfile
 from pathlib import Path
 
 from . import host, instances, pbx_guest, render, settings, system
-from .registry import Instance, Registry
+from .registry import Instance, Registry, validate_name
 from .render import PBX, PBX_IP, PBX_PORT
 from .settings import Settings
 from .system import CommandError, in_container
@@ -136,7 +138,9 @@ def deploy(reg: Registry, sip: dict | None = None, caller_id: str | None = None,
     data = {"bind": PBX_IP, "port": PBX_PORT, "instances": routes, "tokens": tokens, "sip": sip, "caller_id": caller_id}
     if allow_remote or reg.remotes:
         data["remote"] = True
-    result = in_container(PBX, ["python3", "-I", INSTALLER], input=json.dumps(data), check=False, timeout=1800)
+    # Killing incus exec need not stop an old installer. Serialize guest writes even after host interruption.
+    result = in_container(PBX, ["flock", "/run/thinny-pbx.lock", "python3", "-I", INSTALLER],
+                          input=json.dumps(data), check=False, timeout=1800)
     if result.returncode or not result.stdout:
         raise CommandError("shared PBX configuration failed; check routes, menu voice download, TLS, 3310 pin and "
                            "Docker in thinny-pbx; retry thinny pbx setup")
@@ -212,10 +216,17 @@ def setup(s: Settings, reg: Registry, *, allow_remote: bool = False) -> None:
     if failed:
         raise CommandError(f"PBX provisioned but could not sync {', '.join(failed)}; check their .env and gateways, "
                            "then retry thinny pbx setup")
+    if reg.remotes and not reg.pbx_ip:
+        if not allow_remote:
+            raise CommandError("verify the restored server's tailnet ACL, then run thinny pbx setup --allow-remote")
+        reg.pbx_ip = preflight(s, reg)
+        reg.save()
+    if reg.pbx_ip:
+        reconcile_remote(s, reg)
     print("Shared PBX provisioned. Check registration with: thinny pbx status")
 
 
-def route(inst: Instance, phone: dict, menu_label: str | None) -> dict:
+def route(previous: dict, phone: dict, menu_label: str | None) -> dict:
     """Canonical numbers for both ends. 3310's --check rejects unsafe domestic aliases."""
     callers = []
     for raw in phone["PHONE_ALLOWED_CALLERS"].split(","):
@@ -225,9 +236,9 @@ def route(inst: Instance, phone: dict, menu_label: str | None) -> dict:
         if match[1] in callers:
             raise CommandError("list each caller only once per instance")
         callers.append(match[1])
-    result = {"allowed_callers": callers, "token": inst.pbx.get("token") or secrets.token_hex(32)}
+    result = {"allowed_callers": callers, "token": previous.get("token") or secrets.token_hex(32)}
     if menu_label is None:
-        menu_label = inst.pbx.get("menu_label")
+        menu_label = previous.get("menu_label")
     if menu_label is not None:
         if len(menu_label) > 40 or not all(word.isalpha() for word in re.split("[ -]", menu_label)):
             raise CommandError("--menu-label must be 1–40 letters with single spaces or hyphens between words")
@@ -288,7 +299,7 @@ def change(s: Settings, reg: Registry, inst: Instance, new: dict) -> str:
 
 def connect(s: Settings, reg: Registry, name: str, phone: dict, *, menu_label: str | None = None) -> None:
     inst = instances._active(reg, name)
-    policy = route(inst, phone, menu_label)
+    policy = route(inst.pbx, phone, menu_label)
     client_env(name)
     instances.ensure_phone_client(name)
     cert = change(s, reg, inst, policy)
@@ -296,7 +307,90 @@ def connect(s: Settings, reg: Registry, name: str, phone: dict, *, menu_label: s
     print(f"{name} enrolled in the shared PBX")
 
 
+def invite(s: Settings, reg: Registry, name: str, output: Path, *, callers: str | None = None,
+           menu_label: str | None = None) -> None:
+    """Without new callers, export the current credential. Never rotate implicitly."""
+    validate_name(name)
+    if callers is None:
+        if name not in reg.remotes:
+            raise CommandError(f"{name} is not a remote PBX gateway")
+        policy = reg.remotes[name]
+    else:
+        if name in reg.instances or name in reg.remotes or name == PBX:
+            raise CommandError(f"{name} is already in use; use thinny pbx export for an existing remote")
+        policy = route({}, {"PHONE_ALLOWED_CALLERS": callers, "PHONE_HOME_NUMBER": ""}, menu_label)
+    if os.path.lexists(output) or not output.parent.is_dir():
+        raise CommandError("choose a new invitation file in an existing private directory")
+    if issue := maintenance(reg, remote=True):
+        raise CommandError(f"{issue}; run thinny pbx setup --allow-remote")
+    ip = preflight(s, reg)
+    result = in_container(PBX, ["openssl", "x509", "-in", str(pbx_guest.HOME / "cert.pem"), "-outform", "PEM"], check=False)
+    cert = result.stdout
+    if result.returncode or not re.fullmatch(r"-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n", cert):
+        raise CommandError("cannot export the public PBX certificate")
+    if callers is not None:
+        reg.remotes[name] = policy
+        try:
+            if deploy(reg) != cert:
+                raise CommandError("PBX certificate changed; run thinny pbx setup")
+        except BaseException:
+            del reg.remotes[name]
+            raise
+        reg.pbx_ip = ip
+        reg.save()
+        publish(s, reg)
+    data = {"version": 1, "id": name, "token": policy["token"], "server_ip": ip, "certificate": cert,
+            "revision": PIN, "route": {k: policy[k] for k in ("allowed_callers", "menu_label")}}
+    try:
+        # Publish only a complete private file. link, unlike replace, cannot clobber even a dangling symlink.
+        with tempfile.NamedTemporaryFile(dir=output.parent, mode="w") as f:
+            os.fchmod(f.fileno(), 0o600)
+            json.dump(data, f)
+            f.write("\n")
+            f.flush()
+            os.link(f.name, output)
+    except OSError:
+        raise CommandError(f"cannot write invitation; retry thinny pbx export {name} with a new --output") from None
+    policy["trust"] = hashlib.sha256(cert.encode()).hexdigest()
+    reg.save()
+    print(f"{name}: private invitation written. Transfer securely and delete; the token is reusable.")
+
+
+def reconcile_remote(s: Settings, reg: Registry) -> None:
+    if reg.remotes:
+        publish(s, reg)
+    else:
+        unpublish(reg)
+        reg.pbx_ip = ""
+        reg.save()
+
+
+def revoke(s: Settings, reg: Registry, name: str, *, replace: bool) -> None:
+    # Cut the shared path before persisting revocation. Never reopen it until the guest accepted the new policy.
+    cleanup_error = None
+    if reg.pbx_ip:
+        try:
+            unpublish(reg)
+        except CommandError as e:
+            cleanup_error = e
+    if replace:
+        reg.remotes[name]["token"] = secrets.token_hex(32)
+    else:
+        del reg.remotes[name]
+    reg.save()
+    if owned(reg) != "RUNNING":
+        raise CommandError("remote policy saved; PBX offline, run thinny pbx setup before using the shared line")
+    deploy(reg)
+    if cleanup_error:
+        raise CommandError(f"remote policy saved; {cleanup_error}; retry thinny pbx setup")
+    if reg.pbx_ip:
+        reconcile_remote(s, reg)
+    print(f"{name}: remote token replaced; use thinny pbx export" if replace else f"{name}: remote route revoked")
+
+
 def rotate(s: Settings, reg: Registry, name: str) -> None:
+    if name in reg.remotes:
+        return revoke(s, reg, name, replace=True)
     inst = instances._active(reg, name)
     if not inst.pbx:
         raise CommandError(f"{name} is not enrolled")
@@ -306,6 +400,8 @@ def rotate(s: Settings, reg: Registry, name: str) -> None:
 
 
 def disconnect(s: Settings, reg: Registry, name: str, *, disabling: bool = False) -> None:
+    if name in reg.remotes:
+        return revoke(s, reg, name, replace=False)
     inst = reg.get(name)
     if not inst.shared_pbx:
         raise CommandError(f"{name} is not a shared PBX client")
@@ -330,7 +426,7 @@ def disconnect(s: Settings, reg: Registry, name: str, *, disabling: bool = False
     print(f"{name} disconnected from the shared PBX")
 
 
-def maintenance(reg: Registry) -> str:
+def maintenance(reg: Registry, *, remote: bool = False) -> str:
     if not reg.pbx_id or owned(reg) != "RUNNING":
         return "shared PBX not running"
     for stamp in ("version", "asterisk-version"):
@@ -340,6 +436,22 @@ def maintenance(reg: Registry) -> str:
     if in_container(PBX, ["openssl", "x509", "-in", str(pbx_guest.HOME / "cert.pem"), "-checkend", "2592000",
                           "-noout"], check=False).returncode:
         return "shared PBX certificate missing or expires within 30 days"
+    if remote or reg.remotes:
+        cert = str(pbx_guest.HOME / "cert.pem")
+        for ip in (PBX_IP, "127.0.0.1"):
+            if in_container(PBX, ["openssl", "verify", "-CAfile", cert, "-verify_ip", ip, cert], check=False).returncode:
+                return "shared PBX certificate needs both local and remote addresses"
+        revision = in_container(PBX, ["git", "-C", str(pbx_guest.ROOT), "rev-parse", "HEAD"], check=False)
+        if revision.returncode or revision.stdout.strip() != PIN:
+            return "remote PBX checkout differs from thinny's 3310 pin"
+    if reg.pbx_ip and not reg.remotes:
+        return "remote PBX cleanup pending"
+    if reg.remotes:
+        try:
+            if not reg.pbx_ip or not proxy_installed(reg) or not endpoint(reg)[1]:
+                return "remote PBX transport not ready"
+        except CommandError as e:
+            return str(e)
     return ""
 
 

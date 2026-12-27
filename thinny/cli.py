@@ -121,9 +121,18 @@ def main(argv: list[str] | None = None) -> int:
         line.add_parser(action, help=help_text).add_argument("name")
     line.choices["connect"].add_argument("--menu-label", help="public name spoken before the PIN for shared callers "
                                         "(default: keep the current label)")
+    for action, help_text in (("invite", "enroll an inbound-only remote gateway over private TCP Serve"),
+                              ("export", "reissue a remote invitation without changing its token")):
+        remote = line.add_parser(action, help=help_text)
+        remote.add_argument("name")
+        remote.add_argument("--output", type=Path, required=True, help="new private invitation file (contains a token)")
+    invite = line.choices["invite"]
+    invite.add_argument("--menu-label", required=True, help="public name spoken for shared callers")
+    invite.add_argument("--acl-confirmed", action="store_true", required=True,
+                        help="confirm tailnet policy restricts TCP 9443 to intended gateway hosts only")
     setup = line.add_parser("setup", help="provision or reconcile the shared PBX in its own Incus container")
     setup.add_argument("--allow-remote", action="store_true", help="prepare the loopback TLS certificate and resync "
-                       "local gateways before inviting a remote; does not by itself publish a port")
+                       "local gateways; after restore, confirm the ACL and enable existing remote routes")
     line.add_parser("status", help="shared PBX service, SIP registration and enrolled instances")
     inst = sub.add_parser("instance", help="instances, one container each")
     inst = inst.add_subparsers(dest="action", required=True, metavar="action")
@@ -348,6 +357,13 @@ def main(argv: list[str] | None = None) -> int:
                 if not sys.stdin.isatty():
                     raise CommandError("need a terminal for the PIN and speech key")
                 pbx.connect(s, reg, a.name, ask_voice(shared=True), menu_label=a.menu_label)
+            elif command == "pbx invite":
+                if not sys.stdin.isatty():
+                    raise CommandError("need a terminal for the allowed callers")
+                callers = ask("Numbers that may call, including country code (comma-separated)")
+                pbx.invite(s, reg, a.name, a.output, callers=callers, menu_label=a.menu_label)
+            elif command == "pbx export":
+                pbx.invite(s, reg, a.name, a.output)
             elif command == "pbx disconnect":
                 pbx.disconnect(s, reg, a.name)
             elif command == "pbx rotate":

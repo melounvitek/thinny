@@ -418,6 +418,20 @@ def test_pbx_connect_never_asks_for_sip(server, terminal, monkeypatch, args, lab
     assert [prompt.split()[0] for prompt in hidden] == ["PIN", "OpenAI"]
 
 
+def test_remote_invite_requires_acl_confirmation_and_asks_only_for_inbound_callers(server, terminal, monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(cli.pbx, "invite", lambda s, reg, *args, **kw: calls.append((args, kw)))
+    path = tmp_path / "invite"
+    args = ["pbx", "invite", "jb-hermes", "--output", str(path), "--menu-label", "Jana"]
+    with pytest.raises(SystemExit):
+        cli.main(args)
+    hidden = answering(monkeypatch, "+420777000111")
+    assert cli.main([*args, "--acl-confirmed"]) == 0
+    assert cli.main(["pbx", "export", "jb-hermes", "--output", str(path)]) == 0
+    assert not hidden and calls == [(("jb-hermes", path), {"callers": "+420777000111", "menu_label": "Jana"}),
+                                    (("jb-hermes", path), {})]
+
+
 def test_instance_add_connects_no_phone_line_unless_asked_to(server, terminal, phones, monkeypatch):
     answering(monkeypatch, "", "", "")
     assert cli.main(["instance", "add", "alice", "--access", "local"]) == 0
