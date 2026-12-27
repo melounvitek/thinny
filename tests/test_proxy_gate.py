@@ -67,6 +67,7 @@ def test_local_publication_and_cleanup(monkeypatch, tmp_path):
     monkeypatch.setattr(host, "CADDYFILE", tmp_path / "Caddyfile")
     monkeypatch.setattr(host, "caddy_root_ca", lambda: tmp_path / "absent")
     monkeypatch.setattr(host, "tailscale_status", lambda: None)
+    monkeypatch.setattr(host.shutil, "which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(host, "run", lambda *args, **kw: None)
     proxy.publish(s, Registry(), (8317, "lan"))
     text = host.CADDYFILE.read_text()

@@ -69,11 +69,15 @@ def move(s: Settings, reg: Registry, names: list[str], to: str) -> None:
             run(["incus", "config", "unset", name, "boot.autostart"])
             run(["incus", "start", name])
             if enrolled and proxy.eligible(s, inst):
-                inst.proxy_key = secrets.token_hex(32)
-                reg.save()
-                proxy.rekey(reg)
-                proxy.guest(s, inst)
-                instances.restart_all(s, [], reg)
+                try:
+                    instances.in_container(name, ["systemctl", "is-system-running", "--wait"], check=False, timeout=300)
+                    inst.proxy_key = secrets.token_hex(32)
+                    reg.save()
+                    proxy.rekey(reg)
+                    proxy.guest(s, inst)
+                    instances.restart_all(s, [], reg)
+                except (CommandError, OSError):
+                    log(f"{name}: could not restore CLIProxyAPI enrollment; retry thinny config apply")
             raise CommandError(f"moving {name} failed; it runs here again")
         else:
             raise CommandError(

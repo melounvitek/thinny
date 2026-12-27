@@ -229,6 +229,9 @@ def unpublish(published: tuple[int, str] | None, what: str) -> None:
     """Serve remembers sites even while stopped. Don't forget the port until Tailscale does."""
     if not published or published[1] != "tailscale":
         return
+    if not shutil.which("tailscale"):
+        log(f"Tailscale is not installed; check Serve port {published[0]} if you reinstall it")
+        return
     if tailscale_status() is None:
         raise CommandError(f"Tailscale is not running, so thinny cannot stop serving {what} at port "
                            f"{published[0]}: start it, then run this again")

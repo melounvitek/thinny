@@ -1257,7 +1257,7 @@ def lock(s: Settings, reg: Registry, name: str, models: list[str]) -> None:
     inst.lock, inst.lock_provider = models or [model], provider
     reg.save()  # first: its config loses its model on the way, so a failure leaves the lock for apply to finish
     if inst.proxy_key and not proxy.eligible(s, inst):
-        proxy.apply(s, reg)
+        proxy.detach(s, reg, inst)
     update_policy(s, inst)
     restart_all(s, [], reg)
     print(f"{name} is locked to {provider}: {', '.join(inst.lock)}")

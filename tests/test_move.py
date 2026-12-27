@@ -311,6 +311,22 @@ def test_failed_move_restores_enrollment_even_during_outage(source, incus, share
     assert shared[1] == [alice.proxy_key] and instances.env_values("alice")[proxy.ENV] == alice.proxy_key
 
 
+def test_reenrollment_error_does_not_hide_failed_move(source, incus, shared, monkeypatch, capsys):
+    reg, other = source
+    s = dataclasses.replace(S, proxy_access="all")
+    proxy.apply(s, reg)
+    other.fails.add("alice")
+
+    def fail_restart(*args):
+        raise CommandError("no user manager")
+
+    monkeypatch.setattr(instances, "restart_all", fail_restart)
+    with pytest.raises(CommandError, match="moving alice failed; it runs here again"):
+        move.move(s, reg, ["alice"], "admin@new")
+    assert incus.index("incus start alice") < incus.where("systemctl is-system-running --wait")
+    assert "thinny config apply" in capsys.readouterr().err
+
+
 def test_every_active_instance_moves_one_at_a_time_and_stays_here_disabled(source, incus, tmp_path):
     reg, other = source
     move.move(S, reg, [], "admin@new")

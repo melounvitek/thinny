@@ -628,6 +628,15 @@ def test_the_dashboard_shows_the_subscription_usage_only_while_thinnys_file_of_i
     assert len({panel["id"] for panel in board["panels"]}) == len(board["panels"])
 
 
+def test_uninstalled_tailscale_does_not_block_dashboard_cleanup(server, monkeypatch):
+    server.answers = ["y"]
+    dashboard.apply(dataclasses.replace(ON, dashboard_access="tailscale"), Registry.load())
+    server.tailscale = None
+    monkeypatch.setattr(host.shutil, "which", lambda name: None)
+    dashboard.apply(S, Registry.load())
+    assert host.dashboard_access() is None
+
+
 def test_it_waits_for_tailscale_rather_than_forget_what_tailscale_serves(server, monkeypatch):
     srv = server
     srv.answers = ["y"]

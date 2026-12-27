@@ -140,7 +140,8 @@ def server(tmp_path, monkeypatch):
     return srv
 
 
-def test_uninstall_removes_proxy_and_sign_ins(server):
+def test_uninstall_removes_proxy_and_sign_ins(server, monkeypatch):
+    monkeypatch.setattr(host.shutil, "which", lambda name: f"/usr/bin/{name}")
     write(proxy.HOME / 'auth' / 'account.json')
     write(proxy.BIN / 'v8.1.39')
     write(proxy.STATE / 'upstream')

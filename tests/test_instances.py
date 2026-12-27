@@ -495,6 +495,16 @@ def test_sleeping_peer_does_not_block_reconciliation_or_direct_models(incus, sha
         proxy.apply(s, reg)
 
 
+def test_lock_away_from_proxy_does_not_require_it(incus, shared, monkeypatch):
+    s = dataclasses.replace(S, proxy_access="all")
+    reg = Registry()
+    instances.add(s, reg, "alice", "local")
+    monkeypatch.setattr(proxy, "local", lambda *a: pytest.fail("must not need proxy to lock"))
+    instances.lock(s, reg, "alice", ["direct-model"])
+    assert not shared[1] and not reg.get("alice").proxy_key
+    assert "direct-model" in (host.POLICIES / "alice/config.yaml").read_text()
+
+
 def test_disable_revokes_only_its_key(incus, shared, monkeypatch):
     s = dataclasses.replace(S, proxy_access="all")
     reg = Registry()
