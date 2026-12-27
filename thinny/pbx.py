@@ -8,11 +8,13 @@ import json
 import os
 import re
 import secrets
+import stat
+import subprocess
 import tempfile
 from pathlib import Path
 
 from . import host, instances, pbx_guest, render, settings, system
-from .registry import Instance, Registry, validate_name
+from .registry import NAME_RE, Instance, Registry, validate_name
 from .render import PBX, PBX_IP, PBX_PORT
 from .settings import Settings
 from .system import CommandError, in_container
@@ -257,6 +259,56 @@ def route(previous: dict, phone: dict, menu_label: str | None) -> dict:
             raise CommandError("the outbound destination must be one of this instance's callers, international digits only")
         result["home_number"] = home
     return result
+
+
+def check_leaf(cert: str) -> None:
+    """Only the single public, self-signed server leaf as emitted by setup, never a CA or bundle."""
+    with tempfile.NamedTemporaryFile(mode="w") as f:
+        f.write(cert)
+        f.flush()
+        def openssl(*args):
+            return subprocess.run(["openssl", *args], check=True, capture_output=True, text=True, timeout=10).stdout
+
+        if openssl("x509", "-in", f.name, "-outform", "PEM") != cert or \
+                openssl("x509", "-in", f.name, "-noout", "-ext", "basicConstraints").split()[-2:] != ["critical", "CA:FALSE"]:
+            raise ValueError
+        for ip in (PBX_IP, "127.0.0.1"):
+            openssl("verify", "-trusted", f.name, "-check_ss_sig", "-purpose", "sslserver", "-verify_ip", ip, f.name)
+
+
+def invitation(path: Path) -> dict:
+    def unique(pairs):
+        if len(pairs) != len(dict(pairs)):
+            raise ValueError
+        return dict(pairs)
+
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+                raise ValueError
+            raw = f.read(65537)
+            if len(raw) > 65536:
+                raise ValueError
+        data = json.loads(raw.decode(), object_pairs_hook=unique)
+        if (data.keys() != {"version", "id", "token", "server_ip", "certificate", "revision", "route"}
+                or type(data["version"]) is not int or data["version"] != 1 or data["revision"] != PIN
+                or not NAME_RE.fullmatch(data["id"]) or data["id"] == PBX or not re.fullmatch("[0-9a-f]{64}", data["token"])
+                or not isinstance(data["server_ip"], str) or data["server_ip"] == "100.100.100.100"
+                or ipaddress.IPv4Address(data["server_ip"]) not in ipaddress.ip_network("100.64.0.0/10")):
+            raise ValueError
+        policy = data["route"]
+        numbers = policy["allowed_callers"]
+        phone = {"PHONE_ALLOWED_CALLERS": ",".join(numbers), "PHONE_HOME_NUMBER": ""}
+        if (policy.keys() != {"allowed_callers", "menu_label"} or not isinstance(policy["menu_label"], str)
+                or route(data, phone, policy["menu_label"])["allowed_callers"] != numbers
+                or any(n.startswith("420") and len(n) == 12 and n[3:] in numbers for n in numbers)):
+            raise ValueError
+        check_leaf(data["certificate"])
+        return data
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, subprocess.SubprocessError, CommandError):
+        raise CommandError("need a private root-owned PBX invitation (0600) from a matching 3310 revision with a valid "
+                           "server certificate; check openssl and request a fresh thinny pbx export") from None
 
 
 def client_env(name: str) -> dict:
