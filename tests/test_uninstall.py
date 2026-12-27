@@ -236,6 +236,30 @@ def test_uninstall_takes_the_dashboard_back_and_leaves_its_packages(server, monk
     assert thinny_files() == []
 
 
+def test_uninstall_waits_for_private_pbx_cleanup_even_without_the_guest(server, monkeypatch):
+    reg = Registry.load()
+    reg.pbx_id, reg.pbx_ip = "owned", "100.80.1.5"
+    reg.save(system.STATE_DIR / "instances.json")
+    assert cli.main(["uninstall"]) == 1
+    assert server.containers and Registry.load().pbx_ip
+    server.answers.append("office-server")
+    server.tailscale["Self"] = {"TailscaleIPs": [reg.pbx_ip]}
+    original = server.answer
+    server.served.clear()
+    serve = {"TCP": {"9443": {"TCPForward": "127.0.0.1:9443"}}}
+
+    def answer(cmd):
+        if cmd[:3] == ["tailscale", "serve", "status"]:
+            return json.dumps(serve), 0
+        if cmd == ["tailscale", "serve", "--tcp=9443", "off"]:
+            serve.clear()
+            return "", 0
+        return original(cmd)
+
+    monkeypatch.setattr(server, "answer", answer)
+    assert cli.main(["uninstall"]) == 0 and not serve
+
+
 def test_tailscale_stops_serving_only_the_instances_ports(server):
     srv = server
     srv.served = {443, 9121, 9123, 9150}   # bob's (disabled), dave's (pending) and two of the admin's

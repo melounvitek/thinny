@@ -45,6 +45,7 @@ class Instance:
     proxy_key: str = field(default="", repr=False)   # only for this instance's inference gate
     shared_pbx: bool = False        # skip local telephony packages, even before connecting or after disconnecting
     redesign: bool | None = None    # the webapp.redesign thinny last set in its Webapp; None: none yet
+    remote_pbx: dict = field(default_factory=dict)   # client of another server; credentials stay in the guest
 
 
 def validate_name(name: str) -> None:
@@ -57,6 +58,8 @@ def validate_name(name: str) -> None:
 class Registry:
     def __init__(self, instances: dict[str, Instance] | None = None, pbx_id: str = ""):
         self.instances = instances or {}
+        self.pbx_ip = ""   # the Tailscale node where we manage the private TCP forward, until cleanup succeeds
+        self.remotes: dict[str, dict] = {}   # PBX routes, not tenants
         self.pbx_id = pbx_id   # matches user.thinny.pbx on the dedicated Incus container
 
     @classmethod
@@ -65,17 +68,26 @@ class Registry:
             data = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return cls()
-        return cls({name: Instance(name=name, **fields) for name, fields in data["instances"].items()},
-                   data.get("pbx_id", ""))
+        data = data.get("registry_v2", data)
+        reg = cls({name: Instance(name=name, **fields) for name, fields in data["instances"].items()},
+                  data.get("pbx_id", ""))
+        reg.pbx_ip = data.get("pbx_ip", "")
+        reg.remotes = data.get("remotes", {})
+        if reg.remotes.keys() & reg.instances.keys():
+            raise RegistryError("a remote PBX ID is also a local instance")
+        return reg
 
     def save(self, path: Path = REGISTRY) -> None:
         # Any account may read the update status next to it (extras/nightly-watch), not list the directory.
         path.parent.mkdir(parents=True, exist_ok=True)
         path.parent.chmod(0o711)
-        data = {"instances": {inst.name: {k: v for k, v in asdict(inst).items() if k != "name"}
+        data = {"instances": {inst.name: {k: v for k, v in asdict(inst).items() if k != "name" and (k != "remote_pbx" or v)}
                               for inst in sorted(self.instances.values(), key=lambda inst: inst.port)}}
         if self.pbx_id:
             data["pbx_id"] = self.pbx_id
+        if self.remotes or self.pbx_ip:
+            # Older versions require top-level instances. Fail closed instead of silently dropping credentials.
+            data = {"registry_v2": {**data, "remotes": self.remotes, "pbx_ip": self.pbx_ip}}
         tmp = path.with_name(path.name + ".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -91,7 +103,7 @@ class Registry:
 
     def add(self, name: str, access: str, port_range: tuple[int, int]) -> Instance:
         validate_name(name)
-        if name in self.instances:
+        if name in self.instances or name in self.remotes:
             raise RegistryError(f"{name!r} already exists")
         instance = Instance(name=name, port=self.next_port(port_range), access=access, address=self.next_address())
         self.instances[name] = instance

@@ -331,6 +331,8 @@ def inference(s: Settings, reg: Registry):
 
 
 def shared_pbx(s: Settings, reg: Registry):
+    for message, fix in pbx.remote_clients(reg):
+        yield fail(message, fix) if fix else ok(message)
     if reg.pbx_id:
         issue = pbx.maintenance(reg)
         yield fail(issue, "thinny pbx setup") if issue else ok("shared PBX version and certificate current")

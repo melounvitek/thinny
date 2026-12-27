@@ -418,6 +418,29 @@ def test_pbx_connect_never_asks_for_sip(server, terminal, monkeypatch, args, lab
     assert [prompt.split()[0] for prompt in hidden] == ["PIN", "OpenAI"]
 
 
+def test_pbx_join_prompts_only_for_local_secrets(server, terminal, monkeypatch):
+    joined = []
+    monkeypatch.setattr(cli.pbx, "join", lambda s, reg, name, path, ask: joined.append((name, path, ask())))
+    hidden = answering(monkeypatch, "123456", "voice-key")
+    assert cli.main(["pbx", "join", "alice", "/root/jb.json"]) == 0
+    assert joined == [("alice", Path("/root/jb.json"), {"PHONE_PIN": "123456", "VOICE_TOOLS_OPENAI_KEY": "voice-key"})]
+    assert [prompt.split()[0] for prompt in hidden] == ["PIN", "OpenAI"]
+
+
+def test_remote_invite_requires_acl_confirmation_and_asks_only_for_inbound_callers(server, terminal, monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(cli.pbx, "invite", lambda s, reg, *args, **kw: calls.append((args, kw)))
+    path = tmp_path / "invite"
+    args = ["pbx", "invite", "jb-hermes", "--output", str(path), "--menu-label", "Jana"]
+    with pytest.raises(SystemExit):
+        cli.main(args)
+    hidden = answering(monkeypatch, "+420777000111")
+    assert cli.main([*args, "--acl-confirmed"]) == 0
+    assert cli.main(["pbx", "export", "jb-hermes", "--output", str(path)]) == 0
+    assert not hidden and calls == [(("jb-hermes", path), {"callers": "+420777000111", "menu_label": "Jana"}),
+                                    (("jb-hermes", path), {})]
+
+
 def test_instance_add_connects_no_phone_line_unless_asked_to(server, terminal, phones, monkeypatch):
     answering(monkeypatch, "", "", "")
     assert cli.main(["instance", "add", "alice", "--access", "local"]) == 0
@@ -987,6 +1010,11 @@ def test_tab_completes_the_names_of_instances_for_root(monkeypatch, capsys):
                     "bob": Instance("bob", 9121, "local", state="disabled"),
                     "carol": Instance("carol", 9122, "local", state="removed")})
     monkeypatch.setattr(Registry, "load", classmethod(lambda cls, path=None: reg))
+    reg.remotes["jb-hermes"] = {"token": "test-secret"}
+    assert tab(capsys, "pbx", "invite", "") == []
+    assert tab(capsys, "pbx", "export", "") == ["jb-hermes"]
+    for action in ("rotate", "disconnect"):
+        assert tab(capsys, "pbx", action, "") == ["alice", "bob", "jb-hermes"]
     assert tab(capsys, "instance", "login", "") == ["alice", "bob"]
     assert tab(capsys, "instance", "resize", "--cpu", "4", "") == ["alice", "bob"]
     assert tab(capsys, "instance", "usage", "") == ["alice", "bob"]

@@ -27,7 +27,7 @@ def move(s: Settings, reg: Registry, names: list[str], to: str) -> None:
     for inst in targets:
         if inst.state != "active":
             raise RegistryError(f"{inst.name} is {inst.state}")
-        if inst.pbx:
+        if inst.pbx or inst.remote_pbx:
             raise CommandError(f"disconnect the shared line first: thinny pbx disconnect {inst.name}")
     if update.UNFINISHED.exists():
         raise CommandError("an update is unfinished on this server; run thinny update --all on both servers first")
@@ -122,7 +122,7 @@ def receive(s: Settings, reg: Registry, name: str, access: str, url: str, releas
     the Hermes `release` and `built_ins` it has, the size of its disk, and its `mailbox`, which thinny created for
     it unless `own_mailbox`.
     Without an archive, only check that it could (with room for `disk_gb` GiB of disks)."""
-    if name in reg.instances:
+    if name in reg.instances or name in reg.remotes:
         raise CommandError(f"{name} exists on this server too; names are not reused")
     instances.check_free_name(name)
     instances.check_access(s, reg, name, access, url)

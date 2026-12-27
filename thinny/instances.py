@@ -677,8 +677,12 @@ def _env_lines(name: str) -> list[str]:
 
 def env_values(name: str) -> dict[str, str]:
     """The instance's .env, the values set_env wrote unquoted, others as they are."""
+    return _parse_env(_env_lines(name))
+
+
+def _parse_env(lines: list[str]) -> dict[str, str]:
     values = {}
-    for key, _, value in (line.partition("=") for line in _env_lines(name)):
+    for key, _, value in (line.partition("=") for line in lines):
         try:
             values[key] = json.loads(value) if value.startswith('"') else value
         except ValueError:
@@ -686,10 +690,13 @@ def env_values(name: str) -> dict[str, str]:
     return values
 
 
-def set_env(name: str, values: dict[str, str], *, remove: set[str] | None = None) -> None:
+def set_env(name: str, values: dict[str, str], *, remove: set[str] | None = None, expected: dict | None = None) -> None:
     """`values` in the instance's .env, in place of what it had for their keys."""
+    lines = _env_lines(name)
+    if expected is not None and _parse_env(lines) != expected:
+        raise CommandError(f"{name}: .env changed or unreadable; retry")
     replaced = values.keys() | (remove or set())
-    lines = [line for line in _env_lines(name) if line.partition("=")[0] not in replaced]
+    lines = [line for line in lines if line.partition("=")[0] not in replaced]
     # Double-quoted with \ and " escaped: Hermes (python-dotenv) and the phone plugin's install script both read
     # a password with $, #, quotes or backslashes so. In single quotes, a closing backslash breaks dotenv.
     write_user_file(name, str(home(name) / ".env"), "\n".join(
@@ -1035,7 +1042,9 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
     print(f"  Password: {password}   (shown once; reset with: thinny instance reset-password {name})" if password
           else "  Password: unchanged (reset with: thinny instance reset-password " + name + ")")
     _print_access_hint(s, inst)
-    if inst.shared_pbx:
+    if inst.remote_pbx:
+        print(f"Remote phone proxy detached. Rotate the token on the PBX server, then: thinny pbx join {name} <fresh-export>")
+    elif inst.shared_pbx:
         print(f"Connect the shared phone line with: thinny pbx connect {name}")
     if inst.moved and s.model_provider == proxy.PROVIDER:
         print(f"Check {name}'s CLIProxyAPI enrollment and host sign-ins: thinny cli-proxy-api status")
@@ -1066,14 +1075,21 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
                   "<its user's address>")
 
 
-def ensure_phone_client(name: str) -> None:
+def ensure_phone_client(name: str, *, remote: bool = False) -> None:
     """Hermes currently includes websockets in core. Check the actual environment after every rebuild."""
     client = home(name) / "plugins/hermes-3310/pbx_client.py"
     if as_user(name, ["test", "-f", str(client)], check=False).returncode:
         raise CommandError(f"{name}: update the 3310 plugin first with thinny update --all")
     check = "import websockets; raise SystemExit(not 14 <= int(websockets.__version__.split('.')[0]) < 17)"
+    if remote:
+        git = ["git", "-C", str(client.parent)]
+        head = as_user(name, [*git, "rev-parse", "HEAD"], check=False)
+        if (head.returncode or head.stdout.strip() != pbx.PIN
+                or as_user(name, [*git, "diff", "--quiet", "HEAD"], check=False).returncode):
+            raise CommandError(f"{name}: need the clean pinned 3310 checkout; run thinny update --all")
+        check = "from websockets.asyncio.client import connect; import numpy, onnxruntime; from piper import PiperVoice; " + check
     if hermes_python(name, check, check=False).returncode:
-        raise CommandError(f"{name}: shared PBX needs websockets>=14,<17 in Hermes; run thinny update --all")
+        raise CommandError(f"{name}: shared PBX needs voice packages and websockets>=14,<17 in Hermes; run thinny update --all")
 
 
 def configure_voice(s: Settings, name: str) -> None:
@@ -1098,6 +1114,8 @@ def connect_phone(s: Settings, name: str, phone: dict[str, str]) -> bool:
 
 def check_access(s: Settings, reg: Registry, name: str, access: str, url: str) -> None:
     """Refuse an access method this server cannot give the instance."""
+    if reg.pbx_ip:
+        host.check_pbx_port(s, reg)
     if access not in ACCESS_METHODS:
         raise CommandError(f"access must be one of {', '.join(ACCESS_METHODS)}")
     if access == "url":
@@ -1110,6 +1128,8 @@ def check_access(s: Settings, reg: Registry, name: str, access: str, url: str) -
 
 def check_name(reg: Registry, name: str) -> None:
     """Refuse a name `add` cannot take. The name of an unfinished add passes: the add resumes."""
+    if name in reg.remotes:
+        raise CommandError(f"{name} already exists as a remote PBX gateway")
     inst = reg.instances.get(name)
     if inst is None:
         validate_name(name)
@@ -1372,11 +1392,11 @@ def disable(s: Settings, reg: Registry, name: str) -> None:
         return
     if inst.state == "removed":
         raise RegistryError(f"{name} is removed")
-    if inst.pbx:
+    if inst.pbx or inst.remote_pbx:
         try:
             pbx.disconnect(s, reg, name, disabling=True)
         except CommandError:
-            log(f"{name}: could not finish revoking the shared line; retry thinny pbx disconnect {name}")
+            log(f"{name}: shared line cleanup incomplete; retry thinny pbx disconnect {name}")
     if inst.proxy_key:
         proxy.detach(s, reg, inst)
     if container_state(name) is not None:
@@ -1438,6 +1458,7 @@ def remove(s: Settings, reg: Registry, name: str, purge: bool = False, keep_mail
         del reg.instances[name]
     else:
         inst.state = "removed"
+        inst.remote_pbx = {}
     host.reconcile_access(s, reg)   # a pending instance's Webapp may be published
     reg.save()   # last: a failure leaves a remove to run again
     print(f"{name} {'purged' if purge else 'removed'}. Its access trace stays in {kept}.")
@@ -1488,7 +1509,9 @@ def list_instances(reg: Registry, group: str | None = None) -> None:
         """Whether its gateway is active (None: a disabled or removed instance shows none), its disk use and size,
         and whether it has a phone line (as add or the Webapp sets one up)."""
         try:
-            phone = "shared" if inst.pbx else "yes" if env_values(inst.name).get("SIP_USER") else "-"
+            phone = "remote" if inst.remote_pbx else "shared" if inst.pbx else "-"
+            if phone == "-" and env_values(inst.name).get("SIP_USER"):
+                phone = "yes"
         except CommandError:   # its users' .env, too large or not text
             phone = "?"
         return (None if inst.state in ("disabled", "removed") else gateway_active(inst.name), disk_use(inst.name),

@@ -8,7 +8,7 @@ import pytest
 from test_instances import S, incus  # noqa: F401 - the fake Incus fixture
 
 from thinny import backup, checks, host, instances, move, pbx, pbx_guest, render, settings, system, update
-from thinny.registry import Registry
+from thinny.registry import Registry, RegistryError
 from thinny.system import CommandError
 
 
@@ -201,6 +201,37 @@ def test_deployment_uses_the_installer_and_starts_only_after_check(tmp_path, mon
     assert "systemctl disable --now hermes-3310-pbx" in calls and not (home / "tokens.env").read_text()
 
 
+def test_only_setup_migrates_a_valid_local_leaf_and_keeps_both_ips_on_renewal(tmp_path, monkeypatch):
+    monkeypatch.setattr(pbx_guest, "HOME", tmp_path)
+    monkeypatch.setattr(pbx_guest, "UNIT", tmp_path / "pbx.service")
+    monkeypatch.setattr(pbx_guest.subprocess, "check_output", lambda *a, **kw: "abc")
+    expiring = False
+
+    def run(*cmd, **kw):
+        if "-checkend" in cmd and expiring:
+            return subprocess.CompletedProcess(cmd, 1)
+        if cmd[0] == "openssl":
+            return subprocess.run(cmd, check=kw.get("check", True), capture_output=True)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(pbx_guest, "run", run)
+    monkeypatch.setattr(pbx_guest, "as_pbx", run)
+    data = {"bind": render.PBX_IP, "port": 9443, "instances": {}, "tokens": {}, "sip": {"SIP_USER": "test"}}
+    cert = tmp_path / "cert.pem"
+    local = pbx_guest.configure(data)
+    verify = ["openssl", "verify", "-CAfile", cert, "-verify_ip"]
+    assert run(*verify, "127.0.0.1", cert, check=False).returncode
+    assert pbx_guest.configure(data | {"sip": None, "remote": True}) == local
+    data["remote"] = True
+    dual = pbx_guest.configure(data)
+    assert dual != local and pbx_guest.configure(data) == dual
+    expiring = True
+    assert pbx_guest.configure(data) != dual
+    for ip in (render.PBX_IP, "127.0.0.1"):
+        run(*verify, ip, cert)
+    assert "PRIVATE" not in cert.read_text()
+
+
 def test_guest_provisions_local_speech_before_check_only_for_a_menu(tmp_path, monkeypatch):
     monkeypatch.setattr(pbx_guest, "HOME", tmp_path)
     monkeypatch.setattr(pbx_guest, "UNIT", tmp_path / "pbx.service")
@@ -373,6 +404,43 @@ def test_a_menu_needs_an_explicit_label_on_the_previous_gateway_too(clients):
     assert not reg.get("bob-b").pbx
 
 
+def test_remote_routes_survive_registry_writes_without_becoming_tenants(tmp_path):
+    path = tmp_path / "instances.json"
+    reg = Registry()
+    reg.pbx_id = "owned"
+    reg.add("alice", "local", S.port_range)
+    reg.save(path)
+    original = path.read_text()
+    reg = Registry.load(path)
+    reg.remotes["jb-hermes"] = {"token": "test-secret"}
+    reg.save(path)
+    assert "instances" not in json.loads(path.read_text())  # old writers must fail closed
+    loaded = Registry.load(path)
+    assert loaded.remotes == reg.remotes and list(loaded.instances) == ["alice"]
+    with pytest.raises(RegistryError, match="jb-hermes"):
+        loaded.add("jb-hermes", "local", S.port_range)
+    loaded.remotes.clear()
+    loaded.save(path)
+    assert path.read_text() == original
+
+
+def test_remote_policy_and_menu_survive_local_changes_without_firewall_access(clients, capsys):
+    reg, deployments = clients
+    reg.remotes["jb-hermes"] = {"allowed_callers": ["420777000111"], "menu_label": "Jana", "token": "a" * 64}
+    before = render.firewall("eth0", [], reg)
+    with pytest.raises(CommandError, match="menu.label"):
+        pbx.connect(S, reg, "alice", ALICE, menu_label="JANA")
+    pbx.connect(S, reg, "alice", ALICE, menu_label="Vítek")
+    pbx.rotate(S, reg, "alice")
+    assert deployments[-1]["instances"]["jb-hermes"] == {"allowed_callers": ["420777000111"], "menu_label": "Jana"}
+    assert deployments[-1]["tokens"]["PBX_TOKEN_jb_hermes"] == "a" * 64
+    pbx.disconnect(S, reg, "alice")
+    assert deployments[-1]["instances"] == {"jb-hermes": {"allowed_callers": ["420777000111"]}}
+    assert render.firewall("eth0", [], reg) == before == render.firewall("eth0", [], Registry(pbx_id="owned"))
+    assert pbx.status(reg) == 1  # restored without the server's private forward
+    assert "remote" in capsys.readouterr().out
+
+
 def test_the_limit_is_nine_choices_per_number_not_per_pbx(server):
     reg, deployments = server
     for letter in "abcdefghij":
@@ -451,6 +519,29 @@ def test_rotation_disconnect_and_disable_revoke_even_with_mixed_clients(clients,
     assert not deployments[-1]["tokens"] and not deployments[-1]["instances"]
     assert "tcp dport 9443 accept" not in host.FIREWALL_FILE.read_text()
     assert not reg.get("bob-b").pbx
+
+
+def test_setup_migrates_all_local_gateways_and_names_remote_trust_refreshes(clients, incus, monkeypatch, capsys):
+    reg, deployments = clients
+    pbx.connect(S, reg, "alice", ALICE)
+    pbx.connect(S, reg, "bob-b", BOB)
+    assert not deployments[-1].get("remote")
+    original = incus.answer
+
+    def renewed(cmd, input=None):
+        result = original(cmd, input)
+        return ("new certificate\n", 0) if cmd[-1] == pbx.INSTALLER and "-I" in cmd else result
+
+    monkeypatch.setattr(incus, "answer", renewed)
+    pbx.setup(S, reg, allow_remote=True)
+    assert deployments[-1]["remote"]
+    for name in ("alice", "bob-b"):
+        assert incus.containers[name]["files"][instances.env_values(name)["PHONE_PBX_CA_FILE"]] == "new certificate\n"
+    reg.remotes["jb-hermes"] = {"allowed_callers": ["123"], "token": "a" * 64, "trust": "previous"}
+    with pytest.raises(CommandError, match="allow-remote"):
+        pbx.setup(S, reg)
+    assert deployments[-1]["remote"]
+    assert "refresh PBX invitation (thinny pbx export): jb-hermes" in capsys.readouterr().err
 
 
 def test_one_broken_client_cannot_block_certificate_renewal_for_another(clients, incus):
@@ -558,6 +649,8 @@ def test_real_3310_config_tls_and_asterisk_render_only(clients, tmp_path, monkey
     if not menu:
         monkeypatch.setenv("THINNY_PBX_CALLER_ID", "00")
     pbx.setup(S, reg)
+    reg.remotes["jb-hermes"] = {"allowed_callers": ["420777000444"], "menu_label": "Jana", "token": "d" * 64}
+    pbx.deploy(reg, deployments[-1]["sip"], deployments[-1]["caller_id"])
     root = Path(os.environ["THINNY_3310_CHECKOUT"]).resolve()
     home = tmp_path / "private"
     home.mkdir(mode=0o700)
@@ -581,8 +674,8 @@ def test_real_3310_config_tls_and_asterisk_render_only(clients, tmp_path, monkey
     monkeypatch.setattr(pbx_guest, "run", lambda *cmd: None)  # chown/systemctl
     cert = pbx_guest.configure(deployments[-1])
     assert cert == (home / "cert.pem").read_text()
-    subprocess.run(["openssl", "verify", "-CAfile", home / "cert.pem", "-verify_ip", render.PBX_IP,
-                    home / "cert.pem"], check=True)
+    for ip in (render.PBX_IP, "127.0.0.1"):
+        subprocess.run(["openssl", "verify", "-CAfile", home / "cert.pem", "-verify_ip", ip, home / "cert.pem"], check=True)
     tokens = dict(line.split("=", 1) for line in (home / "tokens.env").read_text().splitlines())
     as_user(*pbx_guest.SERVER, home / "pbx.json", "--check", tokens=tokens)
     # Render a request away from any outgoing spool, using the broker's checked policy.
@@ -602,6 +695,22 @@ write_call_file(Path('preview.call'), 'preview', config.homes['alice'], config.c
     assert "bind=10.78.1.1:5071" in (asterisk / "pjsip.conf").read_text()
     assert "127.0.0.1:9094" in (asterisk / "extensions.conf").read_text()
     original = (home / "pbx.json").read_text()
+    # Check the real keypad policy even on machines without a local Piper model. No speech or call.
+    reg.remotes["jb-hermes"]["allowed_callers"] = ["420777000111"]
+    pbx.deploy(reg)
+    shared = json.loads(original) | {"instances": deployments[-1]["instances"], "menu_voice": str(home / "voice.onnx")}
+    (home / "shared.json").write_text(json.dumps(shared))
+    as_user(sys.executable, "-c", """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from pbx_config import load_config
+config = load_config(Path('shared.json'))
+choices = ('alice', 'bob-b', 'jb-hermes') if 'bob-b' in config.labels else ('alice', 'jb-hermes')
+assert config.matches('777000111') == choices
+assert 'jb-hermes' not in config.homes and config.labels['jb-hermes'] == 'Jana'
+""", root, tokens=tokens)
+    reg.remotes["jb-hermes"]["allowed_callers"] = ["420777000444"]
     pbx.deploy(reg)  # route change, not setup
     # The same international number on two instances is valid; a second meaning for its
     # domestic alias, or two spellings in one allow-list, must not replace the live policy.

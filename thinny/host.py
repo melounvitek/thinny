@@ -183,10 +183,21 @@ def ufw_lan_rules(s: Settings) -> list[str]:
             f"ufw allow from {office} to any port 80 proto tcp"]
 
 
+def check_pbx_port(s: Settings, reg: Registry) -> None:
+    port = render.PBX_PORT
+    if (s.port_range[0] <= port <= s.port_range[1] or port == s.tunnel_port
+            or s.dashboard_enabled and port == s.dashboard_port or (dashboard_access() or (0,))[0] == port
+            or s.proxy_access != "off" and port in (s.proxy_port, s.proxy_port + 1)
+            or (proxy_access() or (0,))[0] == port or any(i.port == port for i in reg.instances.values())):
+        raise CommandError(f"reserve TCP {port} for the remote PBX outside Webapp, dashboard, CLIProxyAPI and tunnel ports")
+
+
 def reconcile_access(s: Settings, reg: Registry) -> None:
     """Caddy sites for LAN instances and, with a tunnel port, url instances; `tailscale serve` for
     Tailscale instances; nothing else published in the Webapp port range. The dashboard's port too, like an
     instance's (dashboard.py stops serving an old one over Tailscale)."""
+    if reg.pbx_ip:
+        check_pbx_port(s, reg)
     dashboard_port, dashboard = dashboard_access() or (0, "")
     proxy_port, proxy = proxy_access() or (0, "")
     lan = [inst.port for inst in reg.current() if inst.access == "lan"]

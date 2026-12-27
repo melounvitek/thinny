@@ -82,10 +82,14 @@ def complete(parser: argparse.ArgumentParser, words: list[str]) -> list[str]:
         offered = []
         if argument and argument.choices:
             offered = argument.choices
-        elif argument and argument.dest in ("name", "names", "instance") and parser.prog != "thinny instance add" \
-                and os.geteuid() == 0:   # add takes a new name
-            offered = [inst.name for inst in Registry.load().instances.values()
-                       if inst.state != "removed" or "--purge" in before]
+        elif argument and argument.dest in ("name", "names", "instance") and os.geteuid() == 0:
+            if parser.prog in ("thinny instance add", "thinny pbx invite"):
+                return []  # new names
+            reg = Registry.load()
+            if parser.prog != "thinny pbx export":
+                offered = [inst.name for inst in reg.instances.values() if inst.state != "removed" or "--purge" in before]
+            if parser.prog in ("thinny pbx export", "thinny pbx rotate", "thinny pbx disconnect"):
+                offered.extend(reg.remotes)
     return [word for word in offered if word.startswith(typed)]
 
 
@@ -128,7 +132,21 @@ def main(argv: list[str] | None = None) -> int:
         line.add_parser(action, help=help_text).add_argument("name")
     line.choices["connect"].add_argument("--menu-label", help="public name spoken before the PIN for shared callers "
                                         "(default: keep the current label)")
-    line.add_parser("setup", help="provision or reconcile the shared PBX in its own Incus container")
+    for action, help_text in (("invite", "enroll an inbound-only remote gateway over private TCP Serve"),
+                              ("export", "reissue a remote invitation without changing its token")):
+        remote = line.add_parser(action, help=help_text)
+        remote.add_argument("name")
+        remote.add_argument("--output", type=Path, required=True, help="new private invitation file (contains a token)")
+    join = line.add_parser("join", help="join or refresh an inbound-only line on another PBX host")
+    join.add_argument("name")
+    join.add_argument("invitation", type=Path, help="private JSON from thinny pbx invite or export")
+    invite = line.choices["invite"]
+    invite.add_argument("--menu-label", required=True, help="public name spoken for shared callers")
+    invite.add_argument("--acl-confirmed", action="store_true", required=True,
+                        help="confirm tailnet policy restricts TCP 9443 to intended gateway hosts only")
+    setup = line.add_parser("setup", help="provision or reconcile the shared PBX in its own Incus container")
+    setup.add_argument("--allow-remote", action="store_true", help="prepare the loopback TLS certificate and resync "
+                       "local gateways; after restore, confirm the ACL and enable existing remote routes")
     line.add_parser("status", help="shared PBX service, SIP registration and enrolled instances")
     inst = sub.add_parser("instance", help="instances, one container each")
     inst = inst.add_subparsers(dest="action", required=True, metavar="action")
@@ -360,12 +378,21 @@ def main(argv: list[str] | None = None) -> int:
                 if not sys.stdin.isatty():
                     raise CommandError("need a terminal for the PIN and speech key")
                 pbx.connect(s, reg, a.name, ask_voice(shared=True), menu_label=a.menu_label)
+            elif command == "pbx join":
+                pbx.join(s, reg, a.name, a.invitation, ask_remote_voice)
+            elif command == "pbx invite":
+                if not sys.stdin.isatty():
+                    raise CommandError("need a terminal for the allowed callers")
+                callers = ask("Numbers that may call, including country code (comma-separated)")
+                pbx.invite(s, reg, a.name, a.output, callers=callers, menu_label=a.menu_label)
+            elif command == "pbx export":
+                pbx.invite(s, reg, a.name, a.output)
             elif command == "pbx disconnect":
                 pbx.disconnect(s, reg, a.name)
             elif command == "pbx rotate":
                 pbx.rotate(s, reg, a.name)
             elif command == "pbx setup":
-                pbx.setup(s, reg)
+                pbx.setup(s, reg, allow_remote=a.allow_remote)
             elif command == "config apply":
                 apply.apply(s)
             elif command == "update":
@@ -642,10 +669,21 @@ def ask_phone(name: str) -> dict[str, str] | None:
     return {"SIP_SERVER": server, "SIP_USER": user, "SIP_PASSWORD": ask_secret("SIP password"), **ask_voice()}
 
 
-def ask_voice(*, shared: bool = False) -> dict[str, str]:
+def ask_pin() -> str:
     while not re.fullmatch(r"[0-9]{4,32}", pin := ask_secret("PIN callers type before talking, 4 to 32 digits "
                                                           "(better 6 or more)")):
         print("The PIN must be 4 to 32 digits.")
+    return pin
+
+
+def ask_remote_voice() -> dict[str, str]:
+    if not sys.stdin.isatty():
+        raise CommandError("need a terminal for the PIN and speech key")
+    return {"PHONE_PIN": ask_pin(), "VOICE_TOOLS_OPENAI_KEY": ask_secret("OpenAI API key, for speech recognition on calls")}
+
+
+def ask_voice(*, shared: bool = False) -> dict[str, str]:
+    pin = ask_pin()
     callers = ask("Numbers that may call, with the country code (e.g. 420777000111; several: comma-separated)")
     first = re.sub(r"\D", "", callers.split(",")[0]).removeprefix("00")
     home = ask("Number Hermes calls you on, as your provider dials it" + (" (- for inbound only)" if shared else ""),
