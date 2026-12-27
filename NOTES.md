@@ -88,6 +88,25 @@ rootless Podman); it still holds unless a later subsection says otherwise.
   `nftables.service`; load our table with `nft -f`. Elements added at runtime are gone
   after a reboot, so everything is regenerated from the registry.
 
+### CLIProxyAPI (v8.1.39)
+
+- The upstream Linux assets use `amd64` and `aarch64`, with `_no-plugin.tar.gz` variants and
+  SHA256 `checksums.txt`. `-check-config` reports effective listener, key count, auth directory,
+  TLS and management state without starting the server. `server.host`, `access.api-keys`,
+  `oauth.auth-dir` and `management.secret-key` are the v8 paths. An empty management secret disables
+  the API, but the panel also needs `disable-control-panel`. `MANAGEMENT_PASSWORD` overrides remote
+  access, so don't use it. A fresh, keyed server returns an empty `data` list before login **[proto, src]**.
+- Management and inference share a port. A reverse Incus device is a local client from the host's
+  point of view. Pointing it at that listener would defeat the local-only management boundary.
+  Instead the gate has its own user, no admin endpoint, no persisted Caddy config, no request logs,
+  and a dedicated environment file. On Caddy 2.6.2 `persist_config` isn't a Caddyfile option;
+  use JSON. Delete headers with `**`, not `*` (2.6.2 slices off both ends). Gate tests use real
+  loopback HTTP and SSE when `caddy` is on PATH **[proto, src]**.
+- In Hermes v1.1.1 `hermes_cli/providers.py` gives `providers.cli-proxy-api` the canonical slug
+  `custom:cli-proxy-api`. `runtime_provider_custom.py` resolves `key_env` and reads `transport`
+  (`chat_completions`). Ask the gate directly when listing models: a nonblocking picker cache can
+  lag a new login. The provider has no access to the proxy host's credentials **[src]**.
+
 ### WebUI (hermes-webui, 2026-11-15)
 - Python's standard library and plain JS, no build. `python3 server.py` with Debian's Python
   finds `~/.hermes/hermes-agent`, goes on in the Python of the instance's Hermes and imports the

@@ -7,7 +7,7 @@ import pytest
 from test_dashboard import dashboard_files
 from test_mail import TOKEN, Purelymail
 
-from thinny import cli, dashboard, host, instances, render, settings, system, telegram, uninstall, update
+from thinny import cli, dashboard, host, instances, proxy, render, settings, system, telegram, uninstall, update
 from thinny.registry import Instance, Registry
 from thinny.system import CommandError
 
@@ -97,7 +97,7 @@ def server(tmp_path, monkeypatch):
     """thinny installed by bin/install on the server office-server, on a terminal, with an instance in each
     state: carol's add stopped after creating her container, dave's before."""
     srv = Server()
-    for module in (system, instances, host, dashboard):
+    for module in (system, instances, host, dashboard, proxy):
         monkeypatch.setattr(module, "run", srv.run)
     monkeypatch.setattr(host, "tailscale_status", lambda: srv.tailscale)
     monkeypatch.setattr(settings, "CONFIG_TOML", write(tmp_path / "etc/thinny/config.toml"))
@@ -138,6 +138,22 @@ def server(tmp_path, monkeypatch):
     monkeypatch.setattr(uninstall.socket, "gethostname", lambda: "office-server")
     monkeypatch.setattr("builtins.input", srv.input)
     return srv
+
+
+def test_uninstall_removes_proxy_and_sign_ins(server, monkeypatch):
+    monkeypatch.setattr(host.shutil, "which", lambda name: f"/usr/bin/{name}")
+    write(proxy.HOME / 'auth' / 'account.json')
+    write(proxy.BIN / 'v8.1.39')
+    write(proxy.STATE / 'upstream')
+    write(host.PROXY_PUBLICATION, '8317 tailscale\n')
+    server.served.add(8317)
+    for unit in (proxy.GATE, proxy.SERVICE):
+        write(host.SYSTEMD / f'{unit}.service')
+    assert cli.main(['uninstall']) == 0
+    for unit in (proxy.GATE, proxy.SERVICE):
+        assert f'systemctl disable --now {unit}' in server.calls
+        assert not (host.SYSTEMD / f'{unit}.service').exists()
+    assert not server.served and not any(p.exists() for p in (proxy.STATE, proxy.HOME, proxy.BIN))
 
 
 def test_uninstall_deletes_every_instance_and_everything_thinny_set_up(server, capsys):

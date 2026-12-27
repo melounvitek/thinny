@@ -15,7 +15,8 @@ CONFIG_TOML = Path("/etc/thinny/config.toml")
 # Tokens, which config.toml never holds, so that it is safe to show. Only root reads this file.
 SECRETS_ENV = CONFIG_TOML.parent / "secrets.env"
 SECRETS = ("THINNY_TELEGRAM_MANAGER_TOKEN", "THINNY_PURELYMAIL_API_TOKEN", "THINNY_BACKUP_PASSPHRASE",
-           "THINNY_PBX_SIP_USER", "THINNY_PBX_SIP_PASSWORD", "THINNY_PBX_CALLER_ID")
+           "THINNY_PBX_SIP_USER", "THINNY_PBX_SIP_PASSWORD", "THINNY_PBX_CALLER_ID",
+           "THINNY_CLI_PROXY_API_KEY")
 ACCESS_METHODS = ("lan", "tailscale", "url", "local")
 FRONTENDS = ("webapp", "webui")   # Hermes's built-in Webapp, or hermes-webui
 DASHBOARD_ACCESS = ("lan", "tailscale", "local")
@@ -64,6 +65,10 @@ class Settings:
     email_imap_host: str = ""
     email_smtp_host: str = ""
     email_authserv_id: str = ""
+    proxy_access: str = "off"
+    proxy_ui: str = "local"
+    proxy_port: int = 8317
+    proxy_url: str = ""
     dashboard_enabled: bool = False
     dashboard_access: str = "local"
     dashboard_port: int = 9200
@@ -116,6 +121,10 @@ KEYS = {
     ("email", "imap_host"): "email_imap_host",
     ("email", "smtp_host"): "email_smtp_host",
     ("email", "authserv_id"): "email_authserv_id",
+    ("cli_proxy_api", "access"): "proxy_access",
+    ("cli_proxy_api", "web_ui"): "proxy_ui",
+    ("cli_proxy_api", "port"): "proxy_port",
+    ("cli_proxy_api", "url"): "proxy_url",
     ("dashboard", "enabled"): "dashboard_enabled",
     ("dashboard", "access"): "dashboard_access",
     ("dashboard", "port"): "dashboard_port",
@@ -255,6 +264,8 @@ def parse(text: str, source: str = "config.toml") -> Settings:
     types = {f.name: f.type for f in fields(Settings)}
     for name, value in values.items():
         values[name] = _convert(name, types[name], value, source)
+    if values.get("proxy_url"):
+        values.setdefault("proxy_ui", "off")
     settings = Settings(**values)
     _validate(settings, source)
     return settings
@@ -353,6 +364,22 @@ def _validate(s: Settings, source: str) -> None:
     if s.backup_target and not re.fullmatch(r"[a-z_][a-z0-9_.-]*@[A-Za-z0-9.-]+:[A-Za-z0-9_./-]+", s.backup_target):
         fail("backup.target must be user@host:path, e.g. you@nas:thinny-backups (a relative path is in that "
              "account's home)")
+    if s.proxy_access not in ("off", "opt-in", "all") or s.proxy_ui not in ("off", *DASHBOARD_ACCESS):
+        fail("cli_proxy_api.access must be off, opt-in or all; web_ui must be off, local, lan or tailscale")
+    if s.proxy_url:
+        origin = re.fullmatch(r"https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){2}ts\.net(?::([1-9][0-9]{0,4}))?", s.proxy_url)
+        if not origin or int(origin[1] or 443) > 65535 or s.proxy_ui != "off":
+            fail('cli_proxy_api.url needs https://machine.tailnet.ts.net[:port] and web_ui = "off"')
+    if s.proxy_access != "off":
+        reserved = {s.tunnel_port, 2019}
+        if s.dashboard_enabled:
+            reserved.update((s.dashboard_port, *MONITORING_PORTS))
+        for port in (s.proxy_port, s.proxy_port + 1):
+            if not 1024 <= port <= 65535 or port in reserved or s.port_range[0] <= port <= s.port_range[1]:
+                fail("cli_proxy_api.port and the next port must be free, between 1024 and 65535")
+        if s.proxy_ui == "lan" and (not s.lan_address or not any(ipaddress.ip_address(s.lan_address) in
+                ipaddress.ip_network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))):
+            fail("cli_proxy_api.web_ui lan needs a private access.lan_address")
     if not s.dashboard_enabled:   # its defaults take nothing from a server without it
         return
     if s.dashboard_access == "lan" and not s.lan_address:

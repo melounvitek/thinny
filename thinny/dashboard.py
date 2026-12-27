@@ -69,7 +69,7 @@ def apply(s: Settings, reg: Registry) -> None:
     published = host.dashboard_access()
     moved = published != (s.dashboard_port, s.dashboard_access)
     if moved:
-        unpublish(published)
+        host.unpublish(published, "the dashboard")
         # First: from here on, turn_off takes back whatever this run gets done.
         write_file(host.DASHBOARD_STATE, f"{s.dashboard_port} {s.dashboard_access}\n")
     grafana_source()
@@ -220,7 +220,7 @@ def turn_off() -> None:
     published = host.dashboard_access()
     if published is None:
         return
-    unpublish(published)
+    host.unpublish(published, "the dashboard")
     if (host.SYSTEMD / "thinny-metrics.timer").exists():
         run(["systemctl", "disable", "--now", "thinny-metrics.timer"])
         run(["systemctl", "stop", "thinny-metrics.service"])
@@ -239,19 +239,6 @@ def turn_off() -> None:
             dropin(service).parent.rmdir()
     run(["systemctl", "daemon-reload"])
     host.DASHBOARD_STATE.unlink()
-
-
-def unpublish(published: tuple[int, str] | None) -> None:
-    """Stop serving the dashboard over Tailscale; Caddy's site goes with the next reconcile_access. Tailscale keeps
-    what it serves while it is down, and reconcile_access leaves ports outside webapp.port_range alone, so this waits
-    for Tailscale rather than forget the port."""
-    if not published or published[1] != "tailscale" or not shutil.which("tailscale"):
-        return
-    if host.tailscale_status() is None:
-        raise CommandError(f"Tailscale is not running, so thinny cannot stop serving the dashboard at port "
-                           f"{published[0]}: start it, then run this again")
-    if published[0] in host.tailscale_served_ports():
-        run(["tailscale", "serve", f"--https={published[0]}", "off"])
 
 
 def dropin(service: str) -> Path:

@@ -259,12 +259,14 @@ def instance_url(s: Settings, name: str, access: str, port: int, *, url: str = "
     return url
 
 
-def caddyfile(s: Settings, lan_ports: list[int], tunnel_routes: list[tuple[str, int]] = ()) -> str:
+def caddyfile(s: Settings, lan_ports: list[int], tunnel_routes: list[tuple[str, int]] = (), proxy_port: int = 0) -> str:
     """LAN sites, then the sites a tunnel on this host reaches at 127.0.0.1:<tunnel_port>: one per
     host of the (url, port) routes."""
+    private = ("\t@outside not remote_ip 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7\n"
+               "\trespond @outside 403\n")
     sites = "".join(
         f"\nhttps://{host_for_url(s.lan_address)}:{port} {{\n\tbind {s.lan_address}\n\ttls internal\n"
-        f"\treverse_proxy 127.0.0.1:{port}\n}}\n"
+        f"{private if port == proxy_port else ''}\treverse_proxy 127.0.0.1:{port}\n}}\n"
         for port in lan_ports)
     if lan_ports:
         # Office PCs download the root certificate here before they trust the sites above.

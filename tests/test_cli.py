@@ -959,7 +959,7 @@ def tab(capsys, *words):
 
 
 @pytest.mark.parametrize("words, offered", [
-    ([""], ["backup", "config", "doctor", "init", "instance", "pbx", "setup", "status", "uninstall", "update"]),   # not trace
+    ([""], ["backup", "cli-proxy-api", "config", "doctor", "init", "instance", "pbx", "setup", "status", "uninstall", "update"]),   # not trace
     (["instance", "re"], ["remove", "reset-password", "resize", "restart"]),                      # not receive
     (["instance", "e"], ["email", "export"]),
     (["backup", ""], ["init", "list", "restore"]),
@@ -969,7 +969,8 @@ def tab(capsys, *words):
     (["instance", "login", "--provider", ""], ["openai", "anthropic"]),
     (["instance", "login", "--provider", "="], ["openai", "anthropic"]),   # bash's words for --provider=
     (["instance", "login", "--provider", "=", "op"], ["openai"]),
-    (["instance", "model", "--provider", ""], ["openai", "anthropic"]),
+    (["instance", "model", "--provider", ""], ["openai", "anthropic", "cli-proxy-api"]),
+    (["cli-proxy-api", ""], ["connect", "disconnect", "login", "reset", "status"]),
     (["instance", "add", "alice", "--frontend", "webu"], ["webui"]),
     (["instance", "frontend", "alice", ""], ["webapp", "webui"]),
     (["instance", "login", ""], []),   # only root reads the instances

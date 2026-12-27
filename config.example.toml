@@ -57,6 +57,12 @@ smtp_host = ""                  # custom: e.g. "smtp.example.org" (port 587, STA
 authserv_id = ""                # custom: the id in the Authentication-Results your provider adds to incoming mail
 domain = ""                     # purelymail: e.g. "example.org", set up in Purelymail
 
+[cli_proxy_api]                 # optional shared accounts for Webapp instances (see README, CLIProxyAPI)
+access = "off"                  # off | opt-in (connect by name) | all (except explicit exclusions)
+web_ui = "local"                # off | local (SSH) | lan | tailscale; off for a remote server
+port = 8317                     # reserve this port and the next one (inference only)
+url = ""                        # local, or https://machine.tailnet.ts.net:9443 with a key in secrets.env
+
 [dashboard]                     # history of the server's and each instance's CPU, memory, disk and network
 enabled = false                 # true: thinny config apply asks, then installs Prometheus and Grafana (about 2.2 GB)
 access = "local"                # local (SSH tunnel) | lan | tailscale; with lan or tailscale, open it in a browser
