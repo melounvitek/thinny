@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import re
 import secrets
@@ -25,6 +26,85 @@ def owned(reg: Registry) -> str | None:
                   != reg.pbx_id):
         raise CommandError(f"{PBX} is not this server's shared PBX; refusing to use it")
     return state
+
+
+LOOPBACK = f"127.0.0.1:{PBX_PORT}"
+PROXY = {"type": "proxy", "bind": "host", "listen": f"tcp:{LOOPBACK}", "connect": f"tcp:{PBX_IP}:{PBX_PORT}"}
+
+
+def endpoint(reg: Registry) -> tuple[str, bool]:
+    """The local node's tail IPv4 and whether our exact private TCP forward is installed."""
+    status = host.tailscale_status() or {}
+    addresses = status.get("Self", {}).get("TailscaleIPs") or []
+    try:
+        ips = [ip for ip in addresses if ipaddress.ip_address(ip) in ipaddress.ip_network("100.64.0.0/10")]
+    except ValueError:
+        ips = []
+    if len(ips) != 1 or reg.pbx_ip and reg.pbx_ip != ips[0]:
+        raise CommandError("need Tailscale running on this server with its expected tailnet IPv4")
+    port = str(PBX_PORT)
+    try:
+        config = json.loads(system.run(["tailscale", "serve", "status", "--json"]).stdout)
+        tcp = config.get("TCP") or {}
+        served = port in tcp
+        if served and (not reg.pbx_ip or tcp[port] != {"TCPForward": LOOPBACK}):
+            raise CommandError(f"Tailscale Serve port {port} is not thinny's private TCP forward")
+        # Also refuse another handler targeting the loopback proxy, even on a different public port.
+        tcp.pop(port, None)
+        for entry in [config, *(config.get("Foreground") or {}).values(), *(config.get("Services") or {}).values()]:
+            public = any(k.endswith(":" + port) and v for k, v in (entry.get("AllowFunnel") or {}).items())
+            if (port in (entry.get("TCP") or {}) or public
+                    or re.search(rf'(127\.0\.0\.1|localhost):{port}\b', json.dumps(entry), re.I)):
+                raise CommandError(f"conflicting Tailscale Serve or Funnel configuration for port {port}")
+    except (ValueError, AttributeError, TypeError):
+        raise CommandError("cannot verify Tailscale Serve configuration") from None
+    return ips[0], served
+
+
+def proxy_installed(reg: Registry) -> bool:
+    device = instances.devices(PBX).get("remote")
+    if device is not None and (not reg.pbx_ip or device != PROXY):
+        raise CommandError(f"{PBX} already has a different or unmanaged remote device")
+    return device is not None
+
+
+def preflight(s: Settings, reg: Registry) -> str:
+    host.check_pbx_port(s, reg)
+    if owned(reg) != "RUNNING":
+        raise CommandError("run thinny pbx setup first")
+    ip, _ = endpoint(reg)
+    if not proxy_installed(reg):
+        listeners = system.run(["ss", "-Hltn", "sport", "=", f":{PBX_PORT}"]).stdout
+        if any(line.split()[3] in (LOOPBACK, f"0.0.0.0:{PBX_PORT}", f"*:{PBX_PORT}") for line in listeners.splitlines()):
+            raise CommandError(f"{LOOPBACK} is already in use")
+    return ip
+
+
+def publish(s: Settings, reg: Registry) -> None:
+    preflight(s, reg)
+    if not proxy_installed(reg):
+        system.run(["incus", "config", "device", "add", PBX, "remote", "proxy",
+                    *(f"{k}={v}" for k, v in PROXY.items() if k != "type")])
+    if not endpoint(reg)[1]:
+        try:
+            system.run(["tailscale", "serve", "--bg", f"--tcp={PBX_PORT}", f"tcp://{LOOPBACK}"])
+            if not endpoint(reg)[1]:
+                raise CommandError("could not verify the private PBX forward")
+        except BaseException:
+            unpublish(reg)
+            raise
+
+
+def unpublish(reg: Registry) -> None:
+    # Even during a tailscaled outage, remove the persistent proxy before the guest can boot with stale tokens.
+    try:
+        if endpoint(reg)[1]:
+            system.run(["tailscale", "serve", f"--tcp={PBX_PORT}", "off"])
+            if endpoint(reg)[1]:
+                raise CommandError("could not remove the private PBX forward")
+    finally:
+        if owned(reg) and proxy_installed(reg):
+            system.run(["incus", "config", "device", "remove", PBX, "remote"])
 
 
 def deploy(reg: Registry, sip: dict | None = None, caller_id: str | None = None, *, allow_remote: bool = False) -> str:

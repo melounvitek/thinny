@@ -47,6 +47,8 @@ def run() -> None:
     if answer.strip() != hostname:
         raise CommandError("nothing removed")
 
+    if reg.pbx_ip:
+        pbx.unpublish(reg)
     if (host.SYSTEMD / "thinny-update.timer").exists():
         system.run(["systemctl", "disable", "--now", "thinny-update.timer"])
         system.run(["systemctl", "stop", "thinny-update.service"])

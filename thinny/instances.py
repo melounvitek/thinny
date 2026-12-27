@@ -1071,6 +1071,8 @@ def connect_phone(s: Settings, name: str, phone: dict[str, str]) -> bool:
 
 def check_access(s: Settings, reg: Registry, name: str, access: str, url: str) -> None:
     """Refuse an access method this server cannot give the instance."""
+    if reg.pbx_ip:
+        host.check_pbx_port(s, reg)
     if access not in ACCESS_METHODS:
         raise CommandError(f"access must be one of {', '.join(ACCESS_METHODS)}")
     if access == "url":
@@ -1083,6 +1085,8 @@ def check_access(s: Settings, reg: Registry, name: str, access: str, url: str) -
 
 def check_name(reg: Registry, name: str) -> None:
     """Refuse a name `add` cannot take. The name of an unfinished add passes: the add resumes."""
+    if name in reg.remotes:
+        raise CommandError(f"{name} already exists as a remote PBX gateway")
     inst = reg.instances.get(name)
     if inst is None:
         validate_name(name)

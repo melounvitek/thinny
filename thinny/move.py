@@ -108,7 +108,7 @@ def receive(s: Settings, reg: Registry, name: str, access: str, url: str, releas
     the Hermes `release` and `built_ins` it has, the size of its disk, and its `mailbox`, which thinny created for
     it unless `own_mailbox`.
     Without an archive, only check that it could (with room for `disk_gb` GiB of disks)."""
-    if name in reg.instances:
+    if name in reg.instances or name in reg.remotes:
         raise CommandError(f"{name} exists on this server too; names are not reused")
     instances.check_free_name(name)
     instances.check_access(s, reg, name, access, url)

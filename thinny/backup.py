@@ -865,6 +865,7 @@ def restore_files(root: Path) -> None:
         if old(path).exists():
             host.write_release(*old(path).read_text().split()[:2], into)
     reg = Registry.load(old(STATE_DIR / "instances.json"))
+    reg.pbx_ip = ""   # the new server does not own the original's Serve listener or ACL
     for inst in reg.instances.values():
         if inst.state == "active":
             inst.state, inst.moved = "pending", True

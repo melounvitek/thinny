@@ -55,6 +55,7 @@ def validate_name(name: str) -> None:
 class Registry:
     def __init__(self, instances: dict[str, Instance] | None = None, pbx_id: str = ""):
         self.instances = instances or {}
+        self.pbx_ip = ""   # the Tailscale node where we manage the private TCP forward, until cleanup succeeds
         self.remotes: dict[str, dict] = {}   # PBX routes, not tenants
         self.pbx_id = pbx_id   # matches user.thinny.pbx on the dedicated Incus container
 
@@ -67,6 +68,7 @@ class Registry:
         data = data.get("registry_v2", data)
         reg = cls({name: Instance(name=name, **fields) for name, fields in data["instances"].items()},
                   data.get("pbx_id", ""))
+        reg.pbx_ip = data.get("pbx_ip", "")
         reg.remotes = data.get("remotes", {})
         if reg.remotes.keys() & reg.instances.keys():
             raise RegistryError("a remote PBX ID is also a local instance")
@@ -80,9 +82,9 @@ class Registry:
                               for inst in sorted(self.instances.values(), key=lambda inst: inst.port)}}
         if self.pbx_id:
             data["pbx_id"] = self.pbx_id
-        if self.remotes:
+        if self.remotes or self.pbx_ip:
             # Older versions require top-level instances. Fail closed instead of silently dropping credentials.
-            data = {"registry_v2": {**data, "remotes": self.remotes}}
+            data = {"registry_v2": {**data, "remotes": self.remotes, "pbx_ip": self.pbx_ip}}
         tmp = path.with_name(path.name + ".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
