@@ -412,10 +412,9 @@ def main(argv: list[str] | None = None) -> int:
                 asking = not moved and sys.stdin.isatty()  # a moved instance keeps its model and line
                 if asking and not s.model_lock:  # else the lock decides
                     existing = reg.instances.get(a.name)
-                    allowed = (frontend or (existing.frontend if existing else s.frontend)) == "webapp" and (
-                        proxy.eligible(s, existing) if existing else s.proxy_access == "all")
+                    allowed = proxy.eligible(s, existing) if existing else s.proxy_access == "all"
                     if s.model_provider == proxy.DEVICE and not allowed:
-                        raise CommandError("CLIProxyAPI is the default but unavailable; use access all for new Webapps, "
+                        raise CommandError("CLIProxyAPI is the default but unavailable; use access all for new instances, "
                                            "or pick another policy.model_provider and connect after add")
                     provider = ask_provider(f"Which model provider will {a.name} use?", s.model_provider, shared=allowed)
                     s = dataclasses.replace(s, model_provider=provider, model=s.model if provider == s.model_provider else "")

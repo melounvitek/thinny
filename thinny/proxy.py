@@ -399,19 +399,85 @@ def publish(s: Settings, reg: Registry, desired: tuple[int, str] | None) -> None
 
 
 def eligible(s: Settings, inst: Instance) -> bool:
-    if s.proxy_access == "off" or inst.frontend != "webapp" or inst.state not in ("active", "pending"):
+    if s.proxy_access == "off" or inst.state not in ("active", "pending"):
         return False
-    if inst.lock is None:
-        if s.model_lock and s.model_provider not in (DEVICE, PROVIDER):
+    if inst.frontend != "webui":   # WebUI can't enforce either lock
+        locked = s.model_lock if inst.lock is None else inst.lock
+        provider = s.model_provider if inst.lock is None else inst.lock_provider
+        if locked and provider not in (DEVICE, PROVIDER):
             return False
-    elif inst.lock and inst.lock_provider not in (DEVICE, PROVIDER):
-        return False
     return inst.proxy_override if inst.proxy_override is not None else s.proxy_access == "all"
+
+
+def provider(s: Settings) -> dict[str, str]:
+    return {"base_url": f"http://127.0.0.1:{s.proxy_port}/v1", "key_env": ENV, "transport": "chat_completions"}
+
+
+# WebUI reads the user's file, not Hermes's merged config. Inspect it as the user; never return credentials.
+PROVIDER_STATE = r'''
+import json, re, sys
+from pathlib import Path
+home = Path(sys.argv[1])
+sys.path.insert(0, str(home / "hermes-agent"))
+try:
+    import hermes_yaml as yaml
+except ImportError:
+    import yaml
+path = home / "config.yaml"
+config = (yaml.safe_load(path.read_text()) or {}) if path.exists() else {}
+name, wanted = json.load(sys.stdin)
+providers = config.get("providers", {})
+
+def matches(value):
+    slug = str(value).strip().lower().removeprefix("custom:")
+    return re.sub(r"[^a-z0-9._]+", "-", slug).strip("-") == name
+
+# A legacy record can take precedence even over an exact native key.
+others = [entry for key, entry in providers.items() if key != name]
+others.extend(config.get("custom_providers") or [])
+if any(matches(key) for key in providers if key != name) or any(
+        isinstance(entry, dict) and matches(entry.get("name")) for entry in others):
+    print("conflict")
+elif name not in providers:
+    print("missing")
+elif providers[name] == wanted:
+    print("current")
+elif isinstance(providers[name], dict) and providers[name] | {"base_url": wanted["base_url"]} == wanted and \
+        re.fullmatch(r"http://127\.0\.0\.1:[0-9]+/v1", str(providers[name].get("base_url"))):
+    print("stale")
+else:
+    print("conflict")
+'''
+
+
+def provider_state(s: Settings, inst: Instance) -> str:
+    result = instances.hermes_python(inst.name, PROVIDER_STATE, input=json.dumps([DEVICE, provider(s)]), check=False)
+    state = result.stdout.strip()
+    return state if not result.returncode and state in ("missing", "current", "stale") else "conflict"
+
+
+def sync_provider(s: Settings, inst: Instance) -> None:
+    state = provider_state(s, inst)
+    wanted = inst.frontend == "webui" and inst.proxy_key and eligible(s, inst)
+    if state == "conflict":
+        if wanted:
+            raise CommandError(f"{inst.name}: CLIProxyAPI provider conflict in Hermes config.yaml")
+        return
+    if state == ("current" if wanted else "missing"):
+        return
+    if inst.state == "active":
+        instances.mark_restart([inst.name])
+    key = f"providers.{DEVICE}"
+    args = ["set", key, json.dumps(provider(s))] if wanted else ["unset", key]
+    if instances.hermes(inst.name, ["config", *args], check=False).returncode:
+        raise CommandError(f"{inst.name}: cannot update {key} in Hermes config.yaml")
 
 
 def catalog(s: Settings, inst: Instance) -> list[str]:
     if not inst.proxy_key or not eligible(s, inst):
         raise CommandError(f"not enrolled: thinny cli-proxy-api connect {inst.name}")
+    if inst.frontend == "webui" and provider_state(s, inst) != "current":
+        raise CommandError(f"{inst.name}: check the CLIProxyAPI provider in Hermes config.yaml; run thinny doctor")
     verify_listener(GATE, s.proxy_port + 1)
     return models(f"http://127.0.0.1:{s.proxy_port + 1}", inst.proxy_key)
 
@@ -442,6 +508,8 @@ def guest(s: Settings, inst: Instance) -> None:
             if inst.state == "active":
                 instances.mark_restart([name])
             instances.set_env(name, {ENV: inst.proxy_key} if inst.proxy_key else {}, remove={ENV})
+        if not inst.proxy_key and (current or inst.moved):
+            sync_provider(s, inst)
 
 
 def previous_target() -> tuple[Settings, str, str] | None:
@@ -506,7 +574,12 @@ def check_switch(s: Settings, reg: Registry, available: list[str]) -> None:
 
 def apply(s: Settings, reg: Registry, *, adding: Instance | None = None, rotate: str = "",
           require_models: bool = False) -> list[str]:
-    revoked = [i for i in reg.instances.values() if i.proxy_key and (not eligible(s, i) or i.name == rotate)]
+    conflicts = {i.name for i in reg.current() if i.state == "active" and eligible(s, i)
+                 and instances.container_state(i.name) == "RUNNING" and provider_state(s, i) == "conflict"}
+    for name in conflicts:
+        system.log(f"{name}: CLIProxyAPI provider conflict in Hermes config.yaml; not connecting")
+    revoked = [i for i in reg.instances.values() if i.proxy_key and (
+        not eligible(s, i) or i.name == rotate or i.name in conflicts)]
     revoke(reg, revoked)
     if s.proxy_access == "off":
         if (STATE / "port").exists() or host.proxy_access():
@@ -565,7 +638,7 @@ def apply(s: Settings, reg: Registry, *, adding: Instance | None = None, rotate:
                 stop(SERVICE)
             raise
     for inst in reg.current():
-        if (inst.state == "active" or inst is adding) and eligible(s, inst) and not inst.proxy_key:
+        if (inst.state == "active" or inst is adding) and eligible(s, inst) and not inst.proxy_key and inst.name not in conflicts:
             inst.proxy_key = secrets.token_hex(32)
     reg.save()
     gate(s, address, key, [i.proxy_key for i in reg.current() if i.proxy_key], probe=probe)
@@ -592,7 +665,7 @@ def change(s: Settings, reg: Registry, name: str, action: str) -> None:
     inst.proxy_override = {"connect": True, "disconnect": False, "reset": None}[action]
     if action == "connect" and not eligible(s, inst):
         inst.proxy_override = previous
-        raise CommandError("cannot connect: CLIProxyAPI is off, a lock uses another provider, or this is WebUI")
+        raise CommandError("cannot connect: CLIProxyAPI is off or a lock uses another provider")
     reg.save()
     if not eligible(s, inst):
         if inst.proxy_key:

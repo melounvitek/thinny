@@ -301,14 +301,16 @@ def test_failed_move_restores_enrollment_even_during_outage(source, incus, share
     s = dataclasses.replace(S, proxy_access="all")
     proxy.apply(s, reg)
     alice = reg.get("alice")
-    incus.containers["alice"]["unit"] = True
+    for name in ("alice", "bob"):
+        incus.containers[name]["unit"] = True
     before = alice.proxy_key
     other.fails.add("alice")
     monkeypatch.setattr(proxy, "local", lambda *a: pytest.fail("upstream is down"))
     with pytest.raises(CommandError, match="it runs here again"):
         move.move(s, reg, ["alice"], "admin@new")
     assert alice.proxy_override is None and alice.proxy_key and alice.proxy_key != before
-    assert shared[1] == [alice.proxy_key] and instances.env_values("alice")[proxy.ENV] == alice.proxy_key
+    assert shared[1] == [alice.proxy_key, reg.get("bob").proxy_key]
+    assert instances.env_values("alice")[proxy.ENV] == alice.proxy_key
 
 
 def test_reenrollment_error_does_not_hide_failed_move(source, incus, shared, monkeypatch, capsys):

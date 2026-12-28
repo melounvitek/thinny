@@ -235,9 +235,7 @@ def settings_for(s: Settings, inst: Instance) -> Settings:
     if s.model_provider == proxy.DEVICE:
         s = dataclasses.replace(s, model_provider=proxy.PROVIDER)
     if inst.proxy_key and proxy.eligible(s, inst):
-        entry = {"base_url": f"http://127.0.0.1:{s.proxy_port}/v1", "key_env": proxy.ENV,
-                 "transport": "chat_completions"}
-        s = dataclasses.replace(s, hermes=render.merged(s.hermes, {"providers": {proxy.DEVICE: entry}}))
+        s = dataclasses.replace(s, hermes=render.merged(s.hermes, {"providers": {proxy.DEVICE: proxy.provider(s)}}))
     return s
 
 
@@ -265,6 +263,8 @@ def update_policy(s: Settings, inst: Instance) -> None:
         for key in pinned_keys(s):
             hermes(inst.name, ["config", "unset", key], check=False)  # 1 when not set
     ensure_policy(s, inst)
+    if inst.frontend == "webui" and inst.proxy_key and container_state(inst.name) == "RUNNING":
+        proxy.sync_provider(s, inst)
     if kept.exists() and s.model_lock:   # locked again before the handover: the lock pins all of it
         kept.unlink()
     elif kept.exists():   # also after a failure here: apply finishes it
@@ -972,7 +972,7 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
     provider = s.model_provider if s.model_lock else managed_model.get("provider", s.model_provider)
     sharing = provider in (proxy.DEVICE, proxy.PROVIDER) and not inst.moved
     if sharing and not proxy.eligible(s, inst):
-        raise CommandError(f"CLIProxyAPI needs the Webapp and enrollment: thinny cli-proxy-api connect {name}; "
+        raise CommandError(f"CLIProxyAPI needs enrollment: thinny cli-proxy-api connect {name}; "
                            f"then repeat thinny instance add {name}")
     if proxy.eligible(s, inst) or inst.proxy_key:
         available = proxy.apply(s, reg, adding=inst, require_models=sharing)
@@ -1008,6 +1008,12 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
         inst.url = url_for(s, inst)
         reg.save()
         configure_webapp(s, inst)
+        if inst.proxy_key and inst.frontend == "webui":
+            try:
+                proxy.sync_provider(s, inst)
+            except CommandError:
+                proxy.detach(s, reg, inst)
+                raise
         if inst.proxy_key or inst.moved:
             proxy.guest(s, inst)
         if not inst.moved:  # a moved instance keeps its users' choices
@@ -1346,6 +1352,9 @@ def default_model(s: Settings, reg: Registry, name: str, model: str | None = Non
     if model not in available[provider] and (provider == proxy.PROVIDER or f"{model}[1m]" not in available[provider]):
         raise CommandError(f"{_provider_name(provider)} offers {name} no model {model}; "
                            f"it offers {', '.join(available[provider])}")
+    # WebUI also saves the selected provider's route. Don't send another provider's traffic to the gate.
+    if uses == proxy.PROVIDER and not selecting and own_config(name, "model.base_url") == proxy.provider(s)["base_url"]:
+        hermes(name, ["config", "unset", "model.base_url"])
     for key, value in (("model.provider", provider), ("model.default", model)):
         hermes(name, ["config", "set", key, value])
     print(f"{name}: new chats start on {model} ({_provider_name(provider)})")
