@@ -421,13 +421,52 @@ def test_webui_opt_in_uses_its_own_provider_and_the_same_gate(incus, shared, mon
         assert secret not in str(own) + str(incus.calls) + out.out + out.err + system.LOG_FILE.read_text()
     instances.default_model(s, reg, "alice", "first", proxy.PROVIDER)
     assert own["model.provider"] == proxy.PROVIDER and own["model.default"] == "first"
-    own["model.base_url"] = PROVIDER_ENTRY["base_url"]  # WebUI's picker persists this too
+    own["model.base_url"] = "http://127.0.0.1:9000/v1"  # WebUI's picker on its previous host
     instances.default_model(s, reg, "alice", "direct", "openai-codex")
     assert "model.base_url" not in own
     monkeypatch.setattr(proxy, "remote", lambda s: pytest.fail("disconnect needs no upstream"))
     proxy.change(s, reg, "alice", "disconnect")
     assert not shared[1] and not inst.proxy_key and proxy.ENV not in instances.env_values("alice")
     assert proxy.DEVICE not in c["devices"] and PROVIDER_KEY not in own
+
+
+@pytest.mark.parametrize("frontend", ["webapp", "webui"])
+def test_hermes_model_picker_metadata_does_not_revoke_enrollment(incus, shared, frontend):
+    s = dataclasses.replace(S, proxy_access="all")
+    reg = Registry()
+    instances.add(s, reg, "alice", "local", frontend=frontend)
+    inst = reg.get("alice")
+    key = inst.proxy_key
+    own = incus.containers["alice"]["hermes_config"]
+    # Hermes writes only the model when the policy pins the route.
+    entry = json.loads(own.get(PROVIDER_KEY, "{}")) | {"default_model": "first"}
+    own[PROVIDER_KEY] = json.dumps(entry)
+    proxy.apply(s, reg)
+    instances.update_policy(s, inst)
+    assert inst.proxy_key == key and shared[1] == [key] and json.loads(own[PROVIDER_KEY]) == entry
+    proxy.change(s, reg, "alice", "disconnect")
+    if frontend == "webui":
+        assert PROVIDER_KEY not in own
+
+
+def test_failed_webui_cleanup_retries_after_revocation(incus, shared, monkeypatch):
+    s = dataclasses.replace(S, proxy_access="all")
+    reg = Registry()
+    instances.add(s, reg, "alice", "local", frontend="webui")
+    own = incus.containers["alice"]["hermes_config"]
+    hermes = instances.hermes
+
+    def fail_unset(name, args, **kw):
+        if args == ["config", "unset", PROVIDER_KEY]:
+            return subprocess.CompletedProcess(args, 1)
+        return hermes(name, args, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(instances, "hermes", fail_unset)
+        proxy.detach(s, reg, reg.get("alice"))
+    assert not shared[1] and PROVIDER_KEY in own
+    proxy.apply(S, reg)
+    assert PROVIDER_KEY not in own and proxy.ENV not in instances.env_values("alice")
 
 
 def test_webui_starts_on_shared_lock_unlocked_and_reconciles(incus, shared):
@@ -583,10 +622,14 @@ def test_doctor_finds_webui_provider_drift_and_conflicts_even_offline(incus, sha
     own[PROVIDER_KEY] = json.dumps({"api_key": "secret-material"})
     with pytest.raises(CommandError, match="doctor"):
         instances.default_model(s, reg, "alice", "first", proxy.PROVIDER)
-    proxy.change(s, reg, "alice", "connect")
+    with pytest.raises(CommandError, match="cannot connect"):
+        proxy.change(s, reg, "alice", "connect")
     result = str(list(checks.inference(s, reg)))
     assert "provider conflict" in result and "secret-material" not in result
     assert not shared[1] and not reg.get("alice").proxy_key and "secret-material" in own[PROVIDER_KEY]
+    monkeypatch.setattr(instances, "hermes_python", lambda *a, **kw: subprocess.CompletedProcess([], 127, ""))
+    result = str(list(checks.inference(s, reg)))
+    assert "cannot inspect" in result and "conflict" not in result
 
 
 def test_new_shared_lock_has_no_fallback(incus, shared):

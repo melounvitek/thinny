@@ -63,9 +63,10 @@ def test_receive_removes_old_inference_access_before_start(target, incus, fronte
     data = json.loads(archive().getvalue())
     data['devices'][proxy.DEVICE] = {'type': 'proxy', 'connect': 'tcp:127.0.0.1:8317'}
     data['files']['/home/alice/.hermes/.env'] += f'{proxy.ENV}=stale\n'
-    data['hermes_config'] = {PROVIDER_KEY: json.dumps(proxy.provider(dataclasses.replace(S, proxy_port=9000)))}
+    old = proxy.provider(dataclasses.replace(S, proxy_port=9000))
+    data['hermes_config'] = {PROVIDER_KEY: json.dumps(old), 'model.provider': proxy.PROVIDER, 'model.base_url': old['base_url']}
     move.receive(S, target, 'alice', 'local', '', RELEASE, render.BUILT_INS, 30, archive(**data), frontend=frontend)
-    assert PROVIDER_KEY not in incus.containers['alice']['hermes_config']
+    assert incus.containers['alice']['hermes_config'].keys().isdisjoint({PROVIDER_KEY, 'model.base_url'})
     assert incus.index('incus config device remove alice cli-proxy-api') < incus.index('incus start alice')
     assert proxy.ENV not in instances.env_values('alice') and not target.get('alice').proxy_key
 

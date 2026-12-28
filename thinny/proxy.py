@@ -37,6 +37,8 @@ REMOTE_KEY = "THINNY_CLI_PROXY_API_KEY"
 DEVICE = "cli-proxy-api"
 PROVIDER = "custom:cli-proxy-api"
 ENV = "THINNY_INFERENCE_KEY"
+LOOPBACK = r"http://127\.0\.0\.1:[0-9]+/v1"
+PROVIDER_ISSUES = {"conflict": "provider conflict in Hermes config.yaml", "unreadable": "cannot inspect Hermes config.yaml"}
 STATE = Path("/var/lib/thinny-proxy")   # root-owned, outside server backups
 HOME = Path("/var/lib/thinny-cli-proxy-api")   # writable by the upstream service only
 BIN = Path("/usr/local/lib/thinny-cli-proxy-api")
@@ -425,8 +427,11 @@ except ImportError:
     import yaml
 path = home / "config.yaml"
 config = (yaml.safe_load(path.read_text()) or {}) if path.exists() else {}
-name, wanted, aliases = json.load(sys.stdin)
+name, wanted, aliases, loopback = json.load(sys.stdin)
 providers = config.get("providers", {})
+entry = providers.get(name, {})
+if isinstance(entry, dict):
+    entry.pop("default_model", None)  # Hermes's picker remembers its choice even under managed policy
 
 def matches(value):
     slug = str(value).strip().lower().removeprefix("custom:")
@@ -440,12 +445,12 @@ if aliases is not None:
     aliases.extend(entry.get("name") for entry in others if isinstance(entry, dict))
 if any(matches(key) for key in aliases or []):
     print("conflict")
-elif name not in providers:
+elif entry == {}:
     print("missing")
-elif providers[name] == wanted:
+elif entry == wanted:
     print("current")
-elif isinstance(providers[name], dict) and providers[name] | {"base_url": wanted["base_url"]} == wanted and \
-        re.fullmatch(r"http://127\.0\.0\.1:[0-9]+/v1", str(providers[name].get("base_url"))):
+elif isinstance(entry, dict) and entry | {"base_url": wanted["base_url"]} == wanted and \
+        re.fullmatch(loopback, str(entry.get("base_url"))):
     print("stale")
 else:
     print("conflict")
@@ -458,31 +463,37 @@ def provider_state(s: Settings, inst: Instance, *, cleanup: bool = False) -> str
     if not cleanup:
         policy = instances.hermes_settings(s, inst)
         providers = policy.get("providers", {})
-        if not isinstance(providers, dict):
+        if not isinstance(providers, dict) or not isinstance(policy.get("custom_providers", []), list):
             return "conflict"
         aliases = list(providers)
         others = [*providers.values(), *policy.get("custom_providers", [])]
         aliases.extend(entry.get("name") for entry in others if isinstance(entry, dict))
-    data = json.dumps([DEVICE, provider(s), aliases])
+    data = json.dumps([DEVICE, provider(s), aliases, LOOPBACK])
     result = instances.hermes_python(inst.name, PROVIDER_STATE, input=data, check=False)
     state = result.stdout.strip()
-    return state if not result.returncode and state in ("missing", "current", "stale") else "conflict"
+    return state if not result.returncode and state in ("missing", "current", "stale", "conflict") else "unreadable"
+
+
+def clear_route(name: str) -> None:
+    # WebUI saves this separately. The instance may have moved here from a server using another port.
+    if re.fullmatch(LOOPBACK, instances.own_config(name, "model.base_url")) and \
+            instances.own_config(name, "model.provider") in (DEVICE, PROVIDER):
+        instances.hermes(name, ["config", "unset", "model.base_url"])
 
 
 def sync_provider(s: Settings, inst: Instance) -> None:
     state = provider_state(s, inst, cleanup=not inst.proxy_key)
     wanted = inst.frontend == "webui" and inst.proxy_key and eligible(s, inst)
-    if state == "conflict":
+    if state in PROVIDER_ISSUES:
         if inst.proxy_key:
-            raise CommandError(f"{inst.name}: CLIProxyAPI provider conflict in Hermes config.yaml")
+            raise CommandError(f"{inst.name}: CLIProxyAPI {PROVIDER_ISSUES[state]}")
         return
     if state == ("current" if wanted else "missing"):
         return
     if inst.state == "active":
         instances.mark_restart([inst.name])
-    # The picker may have saved this route separately. Don't leave it overriding a new Webapp lock.
-    if not wanted and instances.own_config(inst.name, "model.base_url") == provider(s)["base_url"]:
-        instances.hermes(inst.name, ["config", "unset", "model.base_url"])
+    if state != "missing":
+        clear_route(inst.name)
     key = f"providers.{DEVICE}"
     args = ["set", key, json.dumps(provider(s))] if wanted else ["unset", key]
     if instances.hermes(inst.name, ["config", *args], check=False).returncode:
@@ -520,12 +531,12 @@ def guest(s: Settings, inst: Instance) -> None:
         remove_device(name)
     if state == "RUNNING":
         current = instances.env_values(name).get(ENV)
+        if not inst.proxy_key and (current or inst.moved):
+            sync_provider(s, inst)   # keep the revoked env key as a retry marker until cleanup succeeds
         if current != (inst.proxy_key or None):
             if inst.state == "active":
                 instances.mark_restart([name])
             instances.set_env(name, {ENV: inst.proxy_key} if inst.proxy_key else {}, remove={ENV})
-        if not inst.proxy_key and (current or inst.moved):
-            sync_provider(s, inst)
 
 
 def previous_target() -> tuple[Settings, str, str] | None:
@@ -592,11 +603,11 @@ def apply(s: Settings, reg: Registry, *, adding: Instance | None = None, rotate:
           require_models: bool = False) -> list[str]:
     states = {i.name: provider_state(s, i) for i in reg.current() if i.state == "active" and eligible(s, i)
               and instances.container_state(i.name) == "RUNNING"}
-    conflicts = {name for name, state in states.items() if state == "conflict"}
-    for name in conflicts:
-        system.log(f"{name}: CLIProxyAPI provider conflict in Hermes config.yaml; not connecting")
+    blocked = {name for name, state in states.items() if state in PROVIDER_ISSUES}
+    for name in blocked:
+        system.log(f"{name}: CLIProxyAPI {PROVIDER_ISSUES[states[name]]}; not connecting")
     revoked = [i for i in reg.instances.values() if i.proxy_key and (
-        not eligible(s, i) or i.name == rotate or i.name in conflicts)]
+        not eligible(s, i) or i.name == rotate or i.name in blocked)]
     revoke(reg, revoked)
     if s.proxy_access == "off":
         if (STATE / "port").exists() or host.proxy_access():
@@ -655,7 +666,7 @@ def apply(s: Settings, reg: Registry, *, adding: Instance | None = None, rotate:
                 stop(SERVICE)
             raise
     for inst in reg.current():
-        if (inst.state == "active" or inst is adding) and eligible(s, inst) and not inst.proxy_key and inst.name not in conflicts:
+        if (inst.state == "active" or inst is adding) and eligible(s, inst) and not inst.proxy_key and inst.name not in blocked:
             inst.proxy_key = secrets.token_hex(32)
     reg.save()
     gate(s, address, key, [i.proxy_key for i in reg.current() if i.proxy_key], probe=probe)
@@ -701,6 +712,8 @@ def change(s: Settings, reg: Registry, name: str, action: str) -> None:
     if inst.state == "active" and instances.container_state(name) == "RUNNING":
         instances.update_policy(s, inst)
         instances.restart_all(s, [], reg)
+    if action == "connect" and not inst.proxy_key:
+        raise CommandError(f"{name}: cannot connect to CLIProxyAPI; run thinny doctor")
     print(f'{name}: CLIProxyAPI {"connected" if inst.proxy_key else "disconnected"}')
 
 

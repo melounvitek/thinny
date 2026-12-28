@@ -120,6 +120,22 @@ def test_apply_all_includes_existing_webui_except_exclusions_and_cleans_up_after
     assert PROVIDER_KEY not in alice["hermes_config"] and proxy.ENV not in instances.env_values("alice")
 
 
+def test_apply_tolerates_an_enrolled_pending_add_without_hermes(server, incus, shared, monkeypatch):
+    reg, restarted = server
+    s = dataclasses.replace(S, proxy_access="all")
+
+    def interrupted(*args):
+        raise CommandError("interrupted")
+
+    monkeypatch.setattr(instances, "ensure_packages", interrupted)
+    with pytest.raises(CommandError, match="interrupted"):
+        instances.add(s, reg, "alice", "local", frontend="webui")
+    assert reg.get("alice").proxy_key and reg.get("alice").state == "pending"
+    monkeypatch.setattr(instances, "hermes_python", lambda *a, **kw: pytest.fail("not installed yet"))
+    apply.apply(s)
+    assert not restarted
+
+
 def test_apply_moves_every_container_to_a_policy_of_its_own(server, incus):
     reg, restarted = server
     # alice and carol from before, on the policy all instances shared; bob's add stopped before his container

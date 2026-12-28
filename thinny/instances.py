@@ -265,7 +265,7 @@ def update_policy(s: Settings, inst: Instance) -> None:
                 continue   # sync_provider removes only a complete entry of ours, not individual user settings
             hermes(inst.name, ["config", "unset", key], check=False)  # 1 when not set
     ensure_policy(s, inst)
-    if (inst.proxy_key or inst.frontend == "webui" and inst.state == "active") and container_state(inst.name) == "RUNNING":
+    if inst.state == "active" and (inst.proxy_key or inst.frontend == "webui") and container_state(inst.name) == "RUNNING":
         if inst.proxy_key:
             proxy.sync_provider(s, inst)
         elif proxy.ENV in env_values(inst.name):   # disconnected while stopped
@@ -1218,8 +1218,8 @@ def change_frontend(s: Settings, reg: Registry, name: str, frontend: str) -> Non
     if inst.proxy_key:
         if not proxy.eligible(s, inst):
             proxy.detach(s, reg, inst)
-        elif proxy.provider_state(s, inst) == "conflict":
-            log(f"{name}: CLIProxyAPI provider conflict in Hermes config.yaml; disconnecting")
+        elif issue := proxy.PROVIDER_ISSUES.get(proxy.provider_state(s, inst)):
+            log(f"{name}: CLIProxyAPI {issue}; disconnecting")
             proxy.detach(s, reg, inst)
     elif proxy.eligible(s, inst):
         proxy.apply(s, reg)
@@ -1361,9 +1361,8 @@ def default_model(s: Settings, reg: Registry, name: str, model: str | None = Non
     if model not in available[provider] and (provider == proxy.PROVIDER or f"{model}[1m]" not in available[provider]):
         raise CommandError(f"{_provider_name(provider)} offers {name} no model {model}; "
                            f"it offers {', '.join(available[provider])}")
-    # WebUI also saves the selected provider's route. Don't send another provider's traffic to the gate.
-    if uses == proxy.PROVIDER and not selecting and own_config(name, "model.base_url") == proxy.provider(s)["base_url"]:
-        hermes(name, ["config", "unset", "model.base_url"])
+    if uses == proxy.PROVIDER and not selecting:
+        proxy.clear_route(name)
     for key, value in (("model.provider", provider), ("model.default", model)):
         hermes(name, ["config", "set", key, value])
     print(f"{name}: new chats start on {model} ({_provider_name(provider)})")
