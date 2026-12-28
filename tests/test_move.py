@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from test_instances import LOCKED, MARK, S, incus, server_disk, shared  # noqa: F401 - incus: the fake Incus fixture
+from test_instances import LOCKED, MARK, PROVIDER_KEY, S, incus, server_disk, shared  # noqa: F401 - incus: the fake Incus fixture
 
 from thinny import host, instances, move, proxy, render, trace, update
 from thinny.registry import Instance, Registry, RegistryError
@@ -58,11 +58,15 @@ def refused(reg, message, s=S, access="local", release=RELEASE, disk_gb=30):
     assert set(reg.instances) == names
 
 
-def test_receive_removes_old_inference_access_before_start(target, incus):
+@pytest.mark.parametrize("frontend", ["webapp", "webui"])
+def test_receive_removes_old_inference_access_before_start(target, incus, frontend):
     data = json.loads(archive().getvalue())
     data['devices'][proxy.DEVICE] = {'type': 'proxy', 'connect': 'tcp:127.0.0.1:8317'}
     data['files']['/home/alice/.hermes/.env'] += f'{proxy.ENV}=stale\n'
-    move.receive(S, target, 'alice', 'local', '', RELEASE, render.BUILT_INS, 30, archive(**data))
+    old = proxy.provider(dataclasses.replace(S, proxy_port=9000))
+    data['hermes_config'] = {PROVIDER_KEY: json.dumps(old), 'model.provider': proxy.PROVIDER, 'model.base_url': old['base_url']}
+    move.receive(S, target, 'alice', 'local', '', RELEASE, render.BUILT_INS, 30, archive(**data), frontend=frontend)
+    assert incus.containers['alice']['hermes_config'].keys().isdisjoint({PROVIDER_KEY, 'model.base_url'})
     assert incus.index('incus config device remove alice cli-proxy-api') < incus.index('incus start alice')
     assert proxy.ENV not in instances.env_values('alice') and not target.get('alice').proxy_key
 
@@ -301,14 +305,31 @@ def test_failed_move_restores_enrollment_even_during_outage(source, incus, share
     s = dataclasses.replace(S, proxy_access="all")
     proxy.apply(s, reg)
     alice = reg.get("alice")
-    incus.containers["alice"]["unit"] = True
+    for name in ("alice", "bob"):
+        incus.containers[name]["unit"] = True
     before = alice.proxy_key
     other.fails.add("alice")
     monkeypatch.setattr(proxy, "local", lambda *a: pytest.fail("upstream is down"))
     with pytest.raises(CommandError, match="it runs here again"):
         move.move(s, reg, ["alice"], "admin@new")
     assert alice.proxy_override is None and alice.proxy_key and alice.proxy_key != before
-    assert shared[1] == [alice.proxy_key] and instances.env_values("alice")[proxy.ENV] == alice.proxy_key
+    assert shared[1] == [alice.proxy_key, reg.get("bob").proxy_key]
+    assert instances.env_values("alice")[proxy.ENV] == alice.proxy_key
+
+
+def test_failed_webui_move_restores_its_provider_without_the_upstream(source, incus, shared, monkeypatch):
+    reg, other = source
+    s = dataclasses.replace(S, proxy_access="opt-in")
+    incus.containers["bob"]["unit"] = True
+    proxy.change(s, reg, "bob", "connect")
+    other.fails.add("bob")
+    monkeypatch.setattr(proxy, "local", lambda *a: pytest.fail("upstream is down"))
+    incus.calls.clear()
+    with pytest.raises(CommandError, match="it runs here again"):
+        move.move(s, reg, ["bob"], "admin@new")
+    assert incus.where("hermes config unset " + PROVIDER_KEY) < incus.index("incus export bob")
+    assert json.loads(incus.containers["bob"]["hermes_config"][PROVIDER_KEY]) == proxy.provider(s)
+    assert shared[1] == [instances.env_values("bob")[proxy.ENV]]
 
 
 def test_reenrollment_error_does_not_hide_failed_move(source, incus, shared, monkeypatch, capsys):

@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -16,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from thinny import host, instances, proxy, render, settings, system, trace
+from thinny import checks, host, instances, proxy, render, settings, system, trace
 from thinny.registry import Instance, Registry, RegistryError
 from thinny.settings import Settings
 from thinny.system import CommandError
@@ -275,6 +276,15 @@ class Incus:
             values, seed = json.loads(input)
             ui = c.setdefault("ui", {})
             ui.update({k: v for k, v in values.items() if not (seed and k in ui)})
+        elif cmd[:2] == ["sh", "-c"] and proxy.PROVIDER_STATE in cmd:
+            own = c.get("hermes_config", {})
+            config = {"custom_providers": own.get("custom_providers", [])}
+            if PROVIDER_KEY in own:
+                config["providers"] = {proxy.DEVICE: json.loads(own[PROVIDER_KEY])}
+            with tempfile.TemporaryDirectory() as home:
+                (Path(home) / "config.yaml").write_text(json.dumps(config))
+                res = subprocess.run([sys.executable, "-I", "-c", cmd[4], home], input=input, capture_output=True, text=True)
+                return res.stdout, res.returncode
         elif cmd[:2] == ["sh", "-c"] and instances.DEFAULT_MODEL in cmd:
             model = self.default_models.get(input)
             return (f"{model}\n", 0) if model else ("\n", 1)
@@ -381,6 +391,151 @@ def test_shared_provider_opt_in_and_discovery(incus, shared, capsys):
     assert not clients and inst.proxy_override is None
 
 
+PROVIDER_KEY = "providers.cli-proxy-api"
+PROVIDER_ENTRY = {"key_env": "THINNY_INFERENCE_KEY", "base_url": "http://127.0.0.1:8317/v1",
+                  "transport": "chat_completions"}
+
+
+def test_webui_opt_in_uses_its_own_provider_and_the_same_gate(incus, shared, monkeypatch, capsys):
+    s = dataclasses.replace(LOCKED, proxy_access="opt-in", proxy_ui="off", proxy_url="https://peer.work.ts.net")
+    monkeypatch.setattr(proxy, "remote", lambda s: ("100.64.1.1", "remote-secret", shared[0]))
+    reg = Registry()
+    instances.add(s, reg, "alice", "local", frontend="webui")
+    c = incus.containers["alice"]
+    own = c["hermes_config"]
+    inst = reg.get("alice")
+    assert PROVIDER_KEY not in own and not inst.proxy_key
+    proxy.change(s, reg, "alice", "connect")
+    key = inst.proxy_key
+    assert key and shared[1] == [key] and instances.env_values("alice")[proxy.ENV] == key
+    assert c["devices"][proxy.DEVICE] == proxy.device(s)
+    assert json.loads(own[PROVIDER_KEY]) == PROVIDER_ENTRY
+    assert proxy.ENV not in (host.POLICIES / "alice/config.yaml").read_text()
+    assert own["model.provider"] == "openai-codex"
+    c["models"] = {proxy.PROVIDER: ["stale"], "openai-codex": ["direct"]}
+    proxy.status(s, reg)
+    instances.default_model(s, reg, "alice")
+    out = capsys.readouterr()
+    assert "alice: connected (opted in)" in out.out and "second" in out.out and "stale" not in out.out
+    for secret in (key, "remote-secret"):
+        assert secret not in str(own) + str(incus.calls) + out.out + out.err + system.LOG_FILE.read_text()
+    instances.default_model(s, reg, "alice", "first", proxy.PROVIDER)
+    assert own["model.provider"] == proxy.PROVIDER and own["model.default"] == "first"
+    own["model.base_url"] = "http://127.0.0.1:9000/v1"  # WebUI's picker on its previous host
+    instances.default_model(s, reg, "alice", "direct", "openai-codex")
+    assert "model.base_url" not in own
+    monkeypatch.setattr(proxy, "remote", lambda s: pytest.fail("disconnect needs no upstream"))
+    proxy.change(s, reg, "alice", "disconnect")
+    assert not shared[1] and not inst.proxy_key and proxy.ENV not in instances.env_values("alice")
+    assert proxy.DEVICE not in c["devices"] and PROVIDER_KEY not in own
+
+
+@pytest.mark.parametrize("frontend", ["webapp", "webui"])
+def test_hermes_model_picker_metadata_does_not_revoke_enrollment(incus, shared, frontend):
+    s = dataclasses.replace(S, proxy_access="all")
+    reg = Registry()
+    instances.add(s, reg, "alice", "local", frontend=frontend)
+    inst = reg.get("alice")
+    key = inst.proxy_key
+    own = incus.containers["alice"]["hermes_config"]
+    # Hermes writes only the model when the policy pins the route.
+    entry = json.loads(own.get(PROVIDER_KEY, "{}")) | {"default_model": "first"}
+    own[PROVIDER_KEY] = json.dumps(entry)
+    proxy.apply(s, reg)
+    instances.update_policy(s, inst)
+    assert inst.proxy_key == key and shared[1] == [key] and json.loads(own[PROVIDER_KEY]) == entry
+    proxy.change(s, reg, "alice", "disconnect")
+    if frontend == "webui":
+        assert PROVIDER_KEY not in own
+
+
+def test_failed_webui_cleanup_retries_after_revocation(incus, shared, monkeypatch):
+    s = dataclasses.replace(S, proxy_access="all")
+    reg = Registry()
+    instances.add(s, reg, "alice", "local", frontend="webui")
+    own = incus.containers["alice"]["hermes_config"]
+    hermes = instances.hermes
+
+    def fail_unset(name, args, **kw):
+        if args == ["config", "unset", PROVIDER_KEY]:
+            return subprocess.CompletedProcess(args, 1)
+        return hermes(name, args, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(instances, "hermes", fail_unset)
+        proxy.detach(s, reg, reg.get("alice"))
+    assert not shared[1] and PROVIDER_KEY in own
+    proxy.apply(S, reg)
+    assert PROVIDER_KEY not in own and proxy.ENV not in instances.env_values("alice")
+
+
+def test_webui_starts_on_shared_lock_unlocked_and_reconciles(incus, shared):
+    s = dataclasses.replace(LOCKED, proxy_access="all", model_provider=proxy.DEVICE, model="second")
+    reg = Registry()
+    instances.add(s, reg, "alice", "local", frontend="webui")
+    inst = reg.get("alice")
+    own = incus.containers["alice"]["hermes_config"]
+    assert own["model.provider"] == proxy.PROVIDER and own["model.default"] == "second"
+    assert json.loads(own[PROVIDER_KEY]) == PROVIDER_ENTRY
+    assert incus.where("hermes config set " + PROVIDER_KEY) < incus.where("hermes gateway install")
+    assert not instances.settings_for(s, inst).model_lock
+    key = inst.proxy_key
+    proxy.change(s, reg, "alice", "reset")
+    assert key and inst.proxy_key and inst.proxy_key != key and inst.proxy_override is None
+    incus.calls.clear()
+    proxy.apply(s, reg)
+    instances.update_policy(s, inst)
+    assert not incus.ran("hermes config set") and not instances.RESTART_PENDING.exists()
+    del own[PROVIDER_KEY]
+    instances.update_policy(s, inst)
+    assert json.loads(own[PROVIDER_KEY]) == PROVIDER_ENTRY
+    proxy.apply(S, reg)
+    instances.update_policy(S, inst)
+    assert PROVIDER_KEY not in own and not inst.proxy_key
+
+
+@pytest.mark.parametrize("conflict", [
+    {PROVIDER_KEY: json.dumps(PROVIDER_ENTRY | {"api_key": "private"})},
+    {"custom_providers": [{"name": "CLI Proxy API", "base_url": "https://private"}]},
+])
+def test_webui_preserves_conflicting_provider_without_granting_access(incus, shared, capsys, conflict):
+    s = dataclasses.replace(S, proxy_access="all")
+    reg = Registry()
+    instances.add(S, reg, "alice", "local", frontend="webui")
+    c = incus.containers["alice"]
+    c["hermes_config"].update(conflict)
+    proxy.apply(s, reg)
+    inst = reg.get("alice")
+    instances.update_policy(s, inst)
+    assert not inst.proxy_key and not shared[1] and proxy.DEVICE not in c["devices"]
+    assert conflict.items() <= c["hermes_config"].items()
+    err = capsys.readouterr().err
+    assert "conflict" in err and "private" not in err + system.LOG_FILE.read_text() + str(incus.calls)
+    instances.change_frontend(s, reg, "alice", "webapp")
+    assert conflict.items() <= c["hermes_config"].items() and not inst.proxy_key
+
+
+def test_a_conflicting_policy_cannot_supply_a_different_key_or_route(incus, shared):
+    reg = Registry()
+    instances.add(S, reg, "alice", "local", frontend="webui")
+    policy = {"providers": {proxy.DEVICE: {"key_env": "OTHER_KEY"}}}
+    s = dataclasses.replace(S, proxy_access="all", overrides={"alice": policy})
+    proxy.apply(s, reg)
+    assert not shared[1] and not reg.get("alice").proxy_key
+
+
+def test_switch_with_a_new_legacy_conflict_revokes_access_but_keeps_the_legacy_record(incus, shared):
+    s = dataclasses.replace(S, proxy_access="all")
+    reg = Registry()
+    instances.add(s, reg, "alice", "local", frontend="webui")
+    own = incus.containers["alice"]["hermes_config"]
+    legacy = [{"name": proxy.PROVIDER, "base_url": "https://elsewhere"}]
+    own["custom_providers"] = legacy
+    instances.change_frontend(s, reg, "alice", "webapp")
+    assert not shared[1] and proxy.ENV not in instances.env_values("alice")
+    assert PROVIDER_KEY not in own and own["custom_providers"] == legacy
+
+
 def test_all_exclusions_locks_and_off(incus, shared):
     _, clients = shared
     s = dataclasses.replace(S, proxy_access="all")
@@ -414,8 +569,82 @@ def test_starting_on_shared_model_needs_no_guest_login(incus, shared, capsys):
     own = incus.containers["alice"]["hermes_config"]
     assert own["model.provider"] == proxy.PROVIDER and own["model.default"] == "second"
     assert "thinny instance login" not in capsys.readouterr().out
-    with pytest.raises(CommandError, match="WebUI"):
-        instances.change_frontend(s, reg, "alice", "webui")
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_frontend_switch_keeps_shared_access_and_moves_only_the_provider(incus, shared, monkeypatch, locked):
+    s = dataclasses.replace(S, proxy_access="all", model_provider=proxy.DEVICE, model="second", model_lock=locked,
+                            allowed_models=("second",))
+    reg = Registry()
+    instances.add(s, reg, "alice", "local")
+    inst = reg.get("alice")
+    key = inst.proxy_key
+    own = incus.containers["alice"]["hermes_config"]
+    own["providers.other"] = "untouched"
+    policy = host.POLICIES / "alice/config.yaml"
+    monkeypatch.setattr(proxy, "local", lambda *a: pytest.fail("already enrolled"))
+    instances.change_frontend(s, reg, "alice", "webui")
+    assert key and inst.proxy_key == key and shared[1] == [key]
+    assert proxy.ENV not in policy.read_text() and json.loads(own[PROVIDER_KEY]) == PROVIDER_ENTRY
+    assert own["model.provider"] == proxy.PROVIDER and own["model.default"] == "second"
+    instances.change_frontend(s, reg, "alice", "webapp")
+    assert inst.proxy_key == key and instances.env_values("alice")[proxy.ENV] == key
+    assert proxy.ENV in policy.read_text() and PROVIDER_KEY not in own and own["providers.other"] == "untouched"
+    assert instances.settings_for(s, inst).model_lock == locked
+
+
+@pytest.mark.parametrize("port", [8317, 9000])
+def test_switch_to_group_pinned_provider_clears_only_the_gate_route(incus, shared, port):
+    s = dataclasses.replace(S, proxy_access="all", groups={"sales": {"model": {"provider": "openai-codex"}}})
+    reg = Registry()
+    instances.add(s, reg, "alice", "local", frontend="webui", group="sales")
+    c = incus.containers["alice"]
+    own = c["hermes_config"]
+    url = f"http://127.0.0.1:{port}/v1"
+    own.update({"model.provider": proxy.PROVIDER if port == 8317 else "custom:other", "model.base_url": url})
+    c["pinned"] = {"model.provider": "openai-codex"}  # as config get sees it after ensure_policy
+    instances.change_frontend(s, reg, "alice", "webapp")
+    assert own.get("model.base_url") == (None if port == 8317 else url)
+    assert PROVIDER_KEY not in own and reg.get("alice").proxy_key
+
+
+def test_switch_to_webapp_revokes_for_a_different_lock_even_offline(incus, shared, monkeypatch):
+    s = dataclasses.replace(LOCKED, proxy_access="all")
+    reg = Registry()
+    instances.add(s, reg, "alice", "local", frontend="webui")
+    inst = reg.get("alice")
+    assert inst.proxy_key
+    own = incus.containers["alice"]["hermes_config"]
+    own.update({"model.provider": proxy.PROVIDER, "model.base_url": PROVIDER_ENTRY["base_url"]})
+    monkeypatch.setattr(proxy, "local", lambda *a: pytest.fail("must revoke even offline"))
+    instances.change_frontend(s, reg, "alice", "webapp")
+    assert not shared[1] and not inst.proxy_key and proxy.ENV not in instances.env_values("alice")
+    assert proxy.DEVICE not in instances.devices("alice") and PROVIDER_KEY not in own and "model.base_url" not in own
+    assert instances.model_of(s, reg, "alice") == (s.model_provider, s.model)
+
+
+def test_doctor_finds_webui_provider_drift_and_conflicts_even_offline(incus, shared, monkeypatch):
+    s = dataclasses.replace(S, proxy_access="all")
+    reg = Registry()
+    instances.add(s, reg, "alice", "local", frontend="webui")
+    own = incus.containers["alice"]["hermes_config"]
+    del own[PROVIDER_KEY]
+    def offline(*args):
+        raise proxy.Unreachable("offline")
+
+    monkeypatch.setattr(proxy, "request", offline)
+    assert "alice: CLIProxyAPI provider" in str(list(checks.inference(s, reg)))
+    own[PROVIDER_KEY] = json.dumps({"api_key": "secret-material"})
+    with pytest.raises(CommandError, match="doctor"):
+        instances.default_model(s, reg, "alice", "first", proxy.PROVIDER)
+    with pytest.raises(CommandError, match="cannot connect"):
+        proxy.change(s, reg, "alice", "connect")
+    result = str(list(checks.inference(s, reg)))
+    assert "provider conflict" in result and "secret-material" not in result
+    assert not shared[1] and not reg.get("alice").proxy_key and "secret-material" in own[PROVIDER_KEY]
+    monkeypatch.setattr(instances, "hermes_python", lambda *a, **kw: subprocess.CompletedProcess([], 127, ""))
+    result = str(list(checks.inference(s, reg)))
+    assert "cannot inspect" in result and "conflict" not in result
 
 
 def test_new_shared_lock_has_no_fallback(incus, shared):
@@ -460,15 +689,18 @@ def test_empty_catalog_and_disconnected_model_still_list_alternatives(incus, sha
     assert "another-model" in out and "not enrolled" in out
 
 
-def test_connect_pending_describes_how_to_finish(incus, shared, capsys):
+@pytest.mark.parametrize("frontend", ["webapp", "webui"])
+def test_connect_pending_describes_how_to_finish(incus, shared, capsys, frontend):
     s = dataclasses.replace(S, proxy_access="opt-in", model_provider=proxy.DEVICE, model="first")
     reg = Registry()
     with pytest.raises(CommandError, match="connect"):
-        instances.add(s, reg, "alice", "local")
+        instances.add(s, reg, "alice", "local", frontend=frontend)
     proxy.change(s, reg, "alice", "connect")
     assert "finish with thinny instance add alice" in capsys.readouterr().out
     instances.add(s, reg, "alice", "local")
     assert shared[1] == [reg.get("alice").proxy_key]
+    if frontend == "webui":
+        assert json.loads(incus.containers["alice"]["hermes_config"][PROVIDER_KEY]) == PROVIDER_ENTRY
 
 
 def test_sleeping_peer_does_not_block_reconciliation_or_direct_models(incus, shared, monkeypatch, capsys):

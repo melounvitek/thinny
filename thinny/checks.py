@@ -298,6 +298,14 @@ def inference(s: Settings, reg: Registry):
         yield fail("CLIProxyAPI publication differs from config.toml", fix)
     origin = f"http://127.0.0.1:{port + 1}"
     try:
+        for inst in active(reg):
+            if proxy.eligible(s, inst) and instances.container_state(inst.name) == "RUNNING":
+                state = proxy.provider_state(s, inst)
+                if state in proxy.PROVIDER_ISSUES:
+                    remedy = "rename the conflicting Hermes provider" if state == "conflict" else "check Hermes and config.yaml"
+                    yield fail(f"{inst.name}: CLIProxyAPI {proxy.PROVIDER_ISSUES[state]}", remedy)
+                elif state != ("current" if inst.frontend == "webui" else "missing"):
+                    yield fail(f"{inst.name}: CLIProxyAPI provider mismatch", fix)
         if proxy.request(origin, "")[0] != 403:
             yield fail("inference gate permits anonymous requests", fix)
         proxy.verify_listener(proxy.GATE, port + 1)

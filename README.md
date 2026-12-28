@@ -453,8 +453,13 @@ thinny instance restart --group sales   # instead of names: resize, login, model
 
 ## CLIProxyAPI
 
-Optional, for **Webapp** instances only. One [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)
-can hold several model accounts. Sign in once on its host, not from each instance. Check each
+> **Upgrading with `access = "all"`?** The first `thinny config apply` after the upgrade also
+> connects existing WebUI instances. To exclude one, run `thinny cli-proxy-api disconnect NAME`
+> **before upgrading**.
+
+The built-in **Webapp** and **WebUI** (`hermes-webui`) use the same commands and settings, whether
+[CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) runs here or on another Tailscale computer.
+One proxy can hold several model accounts. Sign in once on its host, not from each instance. Check each
 provider's terms first: a personal subscription may not permit proxying, automation or sharing.
 Everyone you connect can use the accounts' models and quotas, including from their own programs.
 A model lock is a Hermes guard, **not an access control on the proxy**. Don't connect people who
@@ -520,15 +525,20 @@ thinny cli-proxy-api reset alice                    # follow the server default;
 ```
 
 - Absent or `off` installs nothing and denies everyone, keeping the choices. `opt-in` needs an
-  explicit `connect`. `all` includes new and existing instances except exclusions, WebUI and locks
-  to another provider. Connecting doesn't switch models. Selecting a model doesn't grant access.
+  explicit `connect`. `all` includes new and existing instances except explicit exclusions and Webapps
+  locked to another provider. Connecting doesn't switch models. Selecting a model doesn't grant access.
   Switch a selected model or lock **before** disconnecting: otherwise those requests fail.
 - To suggest it at `instance add`, use `policy.model_provider = "cli-proxy-api"` with `access = "all"`.
   Set `policy.model` to a model it serves, or leave it empty when unlocked to start on the first
-  model. The usual `policy.model_lock` and `allowed_models` apply; discovery doesn't extend them.
-  To finish an add waiting for opt-in, connect the pending name and repeat `instance add`.
-  After adding accounts refresh the Webapp's models or run `thinny instance model alice` again.
-  WebUI doesn't read the managed provider. Use the Webapp, not `--frontend webui`.
+  model. To finish an add waiting for opt-in, connect the pending name and repeat `instance add`.
+  After adding accounts refresh the model picker or run `thinny instance model alice` again.
+- Switching frontends keeps enrollment if access still applies. **WebUI can't enforce model locks.**
+  It starts on the lock's model but users can change it. Switching back to a Webapp locked to another
+  provider revokes proxy access. On the Webapp, discovery doesn't extend `allowed_models`.
+- Reserve the Hermes provider name `cli-proxy-api` for thinny. WebUI reads the instance's own
+  `config.yaml`, so thinny puts the loopback address and key variable name there instead of in the
+  Webapp's managed policy. If `thinny doctor` reports a conflict, rename the other provider (also
+  check `custom_providers`), then run `thinny config apply`.
 - Reserve `port` and `port + 1` on this dedicated server. To change them, apply `off` first.
   A reverse Incus device connects guest `127.0.0.1:8317` to a separate host gate on
   `127.0.0.1:8318`, **never to management**. The guest has only its own revocable key in `.env`.

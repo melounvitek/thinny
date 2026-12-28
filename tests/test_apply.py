@@ -6,9 +6,9 @@ import tomllib
 
 import pytest
 import yaml
-from test_instances import LOCKED, incus  # noqa: F401 - incus: the fake Incus fixture
+from test_instances import LOCKED, PROVIDER_KEY, incus, shared  # noqa: F401 - incus: the fake Incus fixture
 
-from thinny import apply, dashboard, host, instances, render, system, trace
+from thinny import apply, dashboard, host, instances, proxy, render, system, trace
 from thinny.registry import Instance, Registry
 from thinny.settings import Settings, SettingsError, parse_group
 from thinny.system import CommandError
@@ -97,6 +97,43 @@ def server(incus, monkeypatch):
     restarted = []
     monkeypatch.setattr(instances, "_gateway_up", lambda s, inst: restarted.append(inst.name))
     return reg, restarted
+
+
+def test_apply_all_includes_existing_webui_except_exclusions_and_cleans_up_after_a_stop(server, incus, shared):
+    reg, restarted = server
+    for name in ("alice", "bob"):
+        instances.add(S, reg, name, "local", frontend="webui")
+    proxy.change(S, reg, "bob", "disconnect")
+    restarted.clear()
+    s = dataclasses.replace(S, proxy_access="all")
+    apply.apply(s)
+    apply.apply(s)
+    assert restarted == ["alice"] and shared[1] == [reg.get("alice").proxy_key]
+    alice = incus.containers["alice"]
+    assert PROVIDER_KEY in alice["hermes_config"] and PROVIDER_KEY not in incus.containers["bob"]["hermes_config"]
+    alice["state"] = "STOPPED"
+    proxy.change(s, reg, "alice", "disconnect")
+    assert not shared[1] and proxy.DEVICE not in alice["devices"]
+    proxy.apply(S, reg)
+    alice["state"] = "RUNNING"
+    apply.apply(S)
+    assert PROVIDER_KEY not in alice["hermes_config"] and proxy.ENV not in instances.env_values("alice")
+
+
+def test_apply_tolerates_an_enrolled_pending_add_without_hermes(server, incus, shared, monkeypatch):
+    reg, restarted = server
+    s = dataclasses.replace(S, proxy_access="all")
+
+    def interrupted(*args):
+        raise CommandError("interrupted")
+
+    monkeypatch.setattr(instances, "ensure_packages", interrupted)
+    with pytest.raises(CommandError, match="interrupted"):
+        instances.add(s, reg, "alice", "local", frontend="webui")
+    assert reg.get("alice").proxy_key and reg.get("alice").state == "pending"
+    monkeypatch.setattr(instances, "hermes_python", lambda *a, **kw: pytest.fail("not installed yet"))
+    apply.apply(s)
+    assert not restarted
 
 
 def test_apply_moves_every_container_to_a_policy_of_its_own(server, incus):

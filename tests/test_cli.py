@@ -300,6 +300,14 @@ def test_instance_add_asks_for_the_instances_provider_but_no_model(server, termi
     assert added == [provider]
 
 
+def test_instance_add_offers_shared_accounts_for_webui(server, terminal, added, monkeypatch):
+    site, _ = server
+    site.write_text(VALID + '\n[cli_proxy_api]\naccess = "all"\n')
+    answering(monkeypatch, "3", "")   # shared accounts, no phone line
+    assert cli.main(["instance", "add", "alice", "--access", "local", "--frontend", "webui"]) == 0
+    assert added == ["cli-proxy-api"]
+
+
 def test_instance_add_leaves_the_provider_to_the_lock(server, terminal, added, monkeypatch):
     site, _ = server
     site.write_text(VALID.replace('model = "m1"', 'model = "m1"\nmodel_lock = true'))

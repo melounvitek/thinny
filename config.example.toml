@@ -57,8 +57,9 @@ smtp_host = ""                  # custom: e.g. "smtp.example.org" (port 587, STA
 authserv_id = ""                # custom: the id in the Authentication-Results your provider adds to incoming mail
 domain = ""                     # purelymail: e.g. "example.org", set up in Purelymail
 
-[cli_proxy_api]                 # optional shared accounts for Webapp instances (see README, CLIProxyAPI)
-access = "off"                  # off | opt-in (connect by name) | all (except explicit exclusions)
+[cli_proxy_api]                 # optional shared accounts for Webapp and WebUI (see README, CLIProxyAPI)
+access = "off"                  # off | opt-in (connect by name) | all (includes existing WebUI instances)
+                                # all skips explicit exclusions and Webapps locked to another provider
 web_ui = "local"                # off | local (SSH) | lan | tailscale; off for a remote server
 port = 8317                     # reserve this port and the next one (inference only)
 url = ""                        # local, or https://machine.tailnet.ts.net:9443 with a key in secrets.env
