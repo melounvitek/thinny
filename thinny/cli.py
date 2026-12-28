@@ -117,7 +117,7 @@ def main(argv: list[str] | None = None) -> int:
     edt.add_argument("--secrets", action="store_true",
                      help="the tokens instead, /etc/thinny/secrets.env (commands read them when they need them)")
     cfg.add_parser("apply", help="bring the server in line with config.toml after editing it")
-    cpa = sub.add_parser("cli-proxy-api", help="shared model accounts")
+    cpa = sub.add_parser("cli-proxy-api", help="shared model accounts for the Webapp and WebUI")
     cpa = cpa.add_subparsers(dest="action", required=True, metavar="action")
     cpa.add_parser("login", help="sign in on this host").add_argument("provider", choices=proxy.LOGINS)
     cpa.add_parser("status", help="show the upstream, management UI and instance access")

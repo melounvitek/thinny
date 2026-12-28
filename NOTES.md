@@ -106,6 +106,12 @@ rootless Podman); it still holds unless a later subsection says otherwise.
   `custom:cli-proxy-api`. `runtime_provider_custom.py` resolves `key_env` and reads `transport`
   (`chat_completions`). Ask the gate directly when listing models: a nonblocking picker cache can
   lag a new login. The provider has no access to the proxy host's credentials **[src]**.
+- WebUI v0.52.797 reads `providers` from the user's `config.yaml`, not the managed scope. Its
+  `api/config.py` gives legacy `custom_providers` priority. With a dummy loopback gate, the picker
+  sent the `key_env` bearer to `GET /v1/models`, and saving the default also set `model.base_url`.
+  Remove that route when leaving the proxy. Hermes v1.1.1 accepts the whole provider as JSON in
+  `config set` once unpinned; `config unset providers.cli-proxy-api` removes the user's record
+  even when the policy pins its fields **[proto, src]**.
 
 ### WebUI (hermes-webui, 2026-11-15)
 - Python's standard library and plain JS, no build. `python3 server.py` with Debian's Python

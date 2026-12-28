@@ -74,6 +74,8 @@ def move(s: Settings, reg: Registry, names: list[str], to: str) -> None:
                     inst.proxy_key = secrets.token_hex(32)
                     reg.save()
                     proxy.rekey(reg)
+                    if inst.frontend == "webui":
+                        instances.update_policy(s, inst)
                     proxy.guest(s, inst)
                     instances.restart_all(s, [], reg)
                 except (CommandError, OSError):

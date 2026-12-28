@@ -425,7 +425,7 @@ except ImportError:
     import yaml
 path = home / "config.yaml"
 config = (yaml.safe_load(path.read_text()) or {}) if path.exists() else {}
-name, wanted = json.load(sys.stdin)
+name, wanted, aliases = json.load(sys.stdin)
 providers = config.get("providers", {})
 
 def matches(value):
@@ -433,10 +433,12 @@ def matches(value):
     return re.sub(r"[^a-z0-9._]+", "-", slug).strip("-") == name
 
 # A legacy record can take precedence even over an exact native key.
-others = [entry for key, entry in providers.items() if key != name]
-others.extend(config.get("custom_providers") or [])
-if any(matches(key) for key in providers if key != name) or any(
-        isinstance(entry, dict) and matches(entry.get("name")) for entry in others):
+if aliases is not None:
+    aliases.extend(key for key in providers if key != name)
+    others = [entry for key, entry in providers.items() if key != name]
+    others.extend(config.get("custom_providers") or [])
+    aliases.extend(entry.get("name") for entry in others if isinstance(entry, dict))
+if any(matches(key) for key in aliases or []):
     print("conflict")
 elif name not in providers:
     print("missing")
@@ -450,23 +452,37 @@ else:
 '''
 
 
-def provider_state(s: Settings, inst: Instance) -> str:
-    result = instances.hermes_python(inst.name, PROVIDER_STATE, input=json.dumps([DEVICE, provider(s)]), check=False)
+def provider_state(s: Settings, inst: Instance, *, cleanup: bool = False) -> str:
+    # On removal only ownership matters, even if a conflicting alias has since appeared.
+    aliases = None
+    if not cleanup:
+        policy = instances.hermes_settings(s, inst)
+        providers = policy.get("providers", {})
+        if not isinstance(providers, dict):
+            return "conflict"
+        aliases = list(providers)
+        others = [*providers.values(), *policy.get("custom_providers", [])]
+        aliases.extend(entry.get("name") for entry in others if isinstance(entry, dict))
+    data = json.dumps([DEVICE, provider(s), aliases])
+    result = instances.hermes_python(inst.name, PROVIDER_STATE, input=data, check=False)
     state = result.stdout.strip()
     return state if not result.returncode and state in ("missing", "current", "stale") else "conflict"
 
 
 def sync_provider(s: Settings, inst: Instance) -> None:
-    state = provider_state(s, inst)
+    state = provider_state(s, inst, cleanup=not inst.proxy_key)
     wanted = inst.frontend == "webui" and inst.proxy_key and eligible(s, inst)
     if state == "conflict":
-        if wanted:
+        if inst.proxy_key:
             raise CommandError(f"{inst.name}: CLIProxyAPI provider conflict in Hermes config.yaml")
         return
     if state == ("current" if wanted else "missing"):
         return
     if inst.state == "active":
         instances.mark_restart([inst.name])
+    # The picker may have saved this route separately. Don't leave it overriding a new Webapp lock.
+    if not wanted and instances.own_config(inst.name, "model.base_url") == provider(s)["base_url"]:
+        instances.hermes(inst.name, ["config", "unset", "model.base_url"])
     key = f"providers.{DEVICE}"
     args = ["set", key, json.dumps(provider(s))] if wanted else ["unset", key]
     if instances.hermes(inst.name, ["config", *args], check=False).returncode:
@@ -574,8 +590,9 @@ def check_switch(s: Settings, reg: Registry, available: list[str]) -> None:
 
 def apply(s: Settings, reg: Registry, *, adding: Instance | None = None, rotate: str = "",
           require_models: bool = False) -> list[str]:
-    conflicts = {i.name for i in reg.current() if i.state == "active" and eligible(s, i)
-                 and instances.container_state(i.name) == "RUNNING" and provider_state(s, i) == "conflict"}
+    states = {i.name: provider_state(s, i) for i in reg.current() if i.state == "active" and eligible(s, i)
+              and instances.container_state(i.name) == "RUNNING"}
+    conflicts = {name for name, state in states.items() if state == "conflict"}
     for name in conflicts:
         system.log(f"{name}: CLIProxyAPI provider conflict in Hermes config.yaml; not connecting")
     revoked = [i for i in reg.instances.values() if i.proxy_key and (
@@ -650,6 +667,9 @@ def apply(s: Settings, reg: Registry, *, adding: Instance | None = None, rotate:
     publish(s, reg, desired)
     for inst in reg.current():
         if inst.state == "active" or inst in revoked:
+            # A connect or add can also enroll other WebUIs under access=all, outside config apply.
+            if inst.frontend == "webui" and states.get(inst.name) in ("missing", "stale"):
+                instances.update_policy(s, inst)
             guest(s, inst)
             policy = instances.settings_for(s, inst)
             if not inst.proxy_key and policy.model_lock and policy.model_provider == PROVIDER:
