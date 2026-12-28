@@ -593,6 +593,21 @@ def test_frontend_switch_keeps_shared_access_and_moves_only_the_provider(incus, 
     assert instances.settings_for(s, inst).model_lock == locked
 
 
+@pytest.mark.parametrize("port", [8317, 9000])
+def test_switch_to_group_pinned_provider_clears_only_the_gate_route(incus, shared, port):
+    s = dataclasses.replace(S, proxy_access="all", groups={"sales": {"model": {"provider": "openai-codex"}}})
+    reg = Registry()
+    instances.add(s, reg, "alice", "local", frontend="webui", group="sales")
+    c = incus.containers["alice"]
+    own = c["hermes_config"]
+    url = f"http://127.0.0.1:{port}/v1"
+    own.update({"model.provider": proxy.PROVIDER if port == 8317 else "custom:other", "model.base_url": url})
+    c["pinned"] = {"model.provider": "openai-codex"}  # as config get sees it after ensure_policy
+    instances.change_frontend(s, reg, "alice", "webapp")
+    assert own.get("model.base_url") == (None if port == 8317 else url)
+    assert PROVIDER_KEY not in own and reg.get("alice").proxy_key
+
+
 def test_switch_to_webapp_revokes_for_a_different_lock_even_offline(incus, shared, monkeypatch):
     s = dataclasses.replace(LOCKED, proxy_access="all")
     reg = Registry()

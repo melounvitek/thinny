@@ -474,10 +474,11 @@ def provider_state(s: Settings, inst: Instance, *, cleanup: bool = False) -> str
     return state if not result.returncode and state in ("missing", "current", "stale", "conflict") else "unreadable"
 
 
-def clear_route(name: str) -> None:
-    # WebUI saves this separately. The instance may have moved here from a server using another port.
-    if re.fullmatch(LOOPBACK, instances.own_config(name, "model.base_url")) and \
-            instances.own_config(name, "model.provider") in (DEVICE, PROVIDER):
+def clear_route(s: Settings, name: str) -> None:
+    # The Webapp policy may already pin another provider. On a different port, check who owns the route.
+    url = instances.own_config(name, "model.base_url")
+    if url == provider(s)["base_url"] or (re.fullmatch(LOOPBACK, url) and
+                                         instances.own_config(name, "model.provider") in (DEVICE, PROVIDER)):
         instances.hermes(name, ["config", "unset", "model.base_url"])
 
 
@@ -487,13 +488,15 @@ def sync_provider(s: Settings, inst: Instance) -> None:
     if state in PROVIDER_ISSUES:
         if inst.proxy_key:
             raise CommandError(f"{inst.name}: CLIProxyAPI {PROVIDER_ISSUES[state]}")
+        if state == "unreadable":
+            system.log(f"{inst.name}: CLIProxyAPI {PROVIDER_ISSUES[state]}; check for a leftover provider")
         return
     if state == ("current" if wanted else "missing"):
         return
     if inst.state == "active":
         instances.mark_restart([inst.name])
     if state != "missing":
-        clear_route(inst.name)
+        clear_route(s, inst.name)
     key = f"providers.{DEVICE}"
     args = ["set", key, json.dumps(provider(s))] if wanted else ["unset", key]
     if instances.hermes(inst.name, ["config", *args], check=False).returncode:

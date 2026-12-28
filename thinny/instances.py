@@ -1362,7 +1362,7 @@ def default_model(s: Settings, reg: Registry, name: str, model: str | None = Non
         raise CommandError(f"{_provider_name(provider)} offers {name} no model {model}; "
                            f"it offers {', '.join(available[provider])}")
     if uses == proxy.PROVIDER and not selecting:
-        proxy.clear_route(name)
+        proxy.clear_route(s, name)
     for key, value in (("model.provider", provider), ("model.default", model)):
         hermes(name, ["config", "set", key, value])
     print(f"{name}: new chats start on {model} ({_provider_name(provider)})")
