@@ -859,13 +859,16 @@ def test_new_built_ins_reach_every_instance_at_the_release_it_runs(server, relea
     tag, commit = release
     server.commits = {"alice": commit, "bob": commit, "carol": commit}
     reg = registry()
-    reg.get("alice").built_ins = "older"
+    reg.get("alice").built_ins = "4e3e08fbe2fa"   # last built-ins before TinyASR
     assert update.run(S, reg) == 0
     assert server.status()["detail"] == f"new built-ins at {tag}"
     # turning the plugins on again only now: a plain Hermes update keeps what users turned off
     assert server.calls == ["packages alice", "account alice", f"install alice {commit} enable", "restart alice"]
     assert reg.get("alice").built_ins == render.BUILT_INS
     assert server.release == release
+    server.calls.clear()
+    assert update.run(S, reg) == 0
+    assert server.calls == []
 
 
 def test_new_built_ins_are_only_reported_without_automatic_updates(server):

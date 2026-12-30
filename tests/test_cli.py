@@ -393,12 +393,12 @@ def test_instance_add_can_connect_a_phone_line_with_odoriks_defaults(server, ter
     # the site's frontend and provider; a line at Odorik, a password as typed, PINs too short and in other digits
     # than the plugin's, callers, the number Hermes calls
     hidden = answering(monkeypatch, "", "", "y", "", "794000", " secret", "12", "１２３４", "1234",
-                       "420777000111,420777000222", "", "sk-key")
+                       "420777000111,420777000222", "")
     assert cli.main(["instance", "add", "alice", "--access", "local"]) == 0
     assert phones == [{"SIP_SERVER": "sip.odorik.cz", "SIP_USER": "794000", "SIP_PASSWORD": " secret",
                        "PHONE_PIN": "1234", "PHONE_ALLOWED_CALLERS": "420777000111,420777000222",
-                       "PHONE_HOME_NUMBER": "00420777000111", "VOICE_TOOLS_OPENAI_KEY": "sk-key"}]
-    assert [prompt.split()[0] for prompt in hidden] == ["SIP", "PIN", "PIN", "PIN", "OpenAI"]   # the secrets
+                       "PHONE_HOME_NUMBER": "00420777000111"}]
+    assert [prompt.split()[0] for prompt in hidden] == ["SIP", "PIN", "PIN", "PIN"]   # the secrets
 
 
 def test_a_shared_client_does_not_ask_for_sip(server, terminal, monkeypatch, incus, capsys):
@@ -419,20 +419,20 @@ def test_pbx_connect_never_asks_for_sip(server, terminal, monkeypatch, args, lab
     choices = []
     monkeypatch.setattr(cli.pbx, "connect", lambda s, reg, name, phone, menu_label:
                         choices.append((name, phone, menu_label)))
-    hidden = answering(monkeypatch, "123456", "+420777000111", "-", "voice-key")
+    hidden = answering(monkeypatch, "123456", "+420777000111", "-")
     assert cli.main(["pbx", "connect", "alice", *args]) == 0
     assert choices == [("alice", {"PHONE_PIN": "123456", "PHONE_ALLOWED_CALLERS": "+420777000111",
-                                  "PHONE_HOME_NUMBER": "", "VOICE_TOOLS_OPENAI_KEY": "voice-key"}, label)]
-    assert [prompt.split()[0] for prompt in hidden] == ["PIN", "OpenAI"]
+                                  "PHONE_HOME_NUMBER": ""}, label)]
+    assert [prompt.split()[0] for prompt in hidden] == ["PIN"]
 
 
 def test_pbx_join_prompts_only_for_local_secrets(server, terminal, monkeypatch):
     joined = []
     monkeypatch.setattr(cli.pbx, "join", lambda s, reg, name, path, ask: joined.append((name, path, ask())))
-    hidden = answering(monkeypatch, "123456", "voice-key")
+    hidden = answering(monkeypatch, "123456")
     assert cli.main(["pbx", "join", "alice", "/root/jb.json"]) == 0
-    assert joined == [("alice", Path("/root/jb.json"), {"PHONE_PIN": "123456", "VOICE_TOOLS_OPENAI_KEY": "voice-key"})]
-    assert [prompt.split()[0] for prompt in hidden] == ["PIN", "OpenAI"]
+    assert joined == [("alice", Path("/root/jb.json"), {"PHONE_PIN": "123456"})]
+    assert [prompt.split()[0] for prompt in hidden] == ["PIN"]
 
 
 def test_remote_invite_requires_acl_confirmation_and_asks_only_for_inbound_callers(server, terminal, monkeypatch, tmp_path):

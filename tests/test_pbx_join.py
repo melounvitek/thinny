@@ -104,7 +104,7 @@ def test_require_one_dual_san_leaf(invite, cert, bad):
 
 
 SAVE = Registry.save
-VOICE = {"PHONE_PIN": "087643", "VOICE_TOOLS_OPENAI_KEY": "speech-secret"}
+VOICE = {"PHONE_PIN": "087643"}
 PROXY = {"type": "proxy", "bind": "instance", "listen": "tcp:127.0.0.1:9443", "connect": f"tcp:{IP}:9443"}
 DEVICE = "thinny-phone"
 CA = "/home/alice/.hermes/pbx.crt"
@@ -316,10 +316,11 @@ def test_status_and_update_check_the_client_without_a_local_pbx(joined, incus, c
 def test_disconnect_is_local_only_and_preserves_speech_key(joined, incus, capsys):
     reg, guest = joined
     incus.peers.clear()
+    instances.set_env("alice", {"VOICE_TOOLS_OPENAI_KEY": "existing-key"})
     pbx.disconnect(S, reg, "alice")
     assert "revoke" in capsys.readouterr().out and not Registry.load(incus.registry).get("alice").remote_pbx
     env = instances.env_values("alice")
-    assert not any(key.startswith("PHONE_") for key in env) and env["VOICE_TOOLS_OPENAI_KEY"] == VOICE["VOICE_TOOLS_OPENAI_KEY"]
+    assert not any(key.startswith("PHONE_") for key in env) and env["VOICE_TOOLS_OPENAI_KEY"] == "existing-key"
     assert DEVICE not in guest["devices"] and CA not in guest["files"]
     assert guest["hermes_config"]["platforms.phone.enabled"] == "false" and incus.ran("gateway restart")
     assert not incus.ran("nft") and not incus.ran("thinny-pbx")

@@ -29,8 +29,9 @@ Status: in development. Design notes: [`NOTES.md`](NOTES.md). Website, in Czech:
 - **Export and move:** an instance's chats, memories and skills for its users, or the whole
   instance to another thinny server (experimental; see [Instances](#instances)).
 - **Built into every instance:** [Claude Code](https://code.claude.com/) with the Claude
-  subscription plugin, and the [hermes-3310](https://github.com/melounvitek/hermes-3310) phone
-  plugin. Docker for local phone lines is omitted with `instance add --shared-pbx`.
+  subscription plugin, [local Czech speech recognition](#local-czech-speech-recognition) and the
+  [hermes-3310](https://github.com/melounvitek/hermes-3310) phone plugin. Docker for local phone
+  lines is omitted with `instance add --shared-pbx`.
 - **Telegram with one link:** each instance's user creates a bot of their own that only they can
   write to (optional, see [Telegram](#telegram)).
 - **A mailbox per instance**, at any provider, or created for you at Purelymail, that the people you
@@ -362,8 +363,8 @@ thinny instance restart --group sales   # instead of names: resize, login, model
   from Hermes's chats in the instance only, not from Claude Code, ChatGPT or Claude.ai, and are a
   close estimate, not the provider's count.
 - `add` can connect a phone line to the phone plugin. Answer `y` and it asks for the SIP account
-  (Odorik's server by default), the PIN, the numbers that may call, the number Hermes calls back
-  and an OpenAI API key for speech recognition, then starts Asterisk in the container. With
+  (Odorik's server by default), the PIN, the numbers that may call and the number Hermes calls
+  back, then starts Asterisk in the container. It uses the instance's speech recognition. With
   `policy.language = "cs"` the phone speaks Czech. Every new instance gets a faster Piper voice
   (`tts.piper.length_scale` 0.65). For several instances on **one** line, see [Shared PBX](#shared-pbx).
 - With approvals enabled, callers can answer a command approval on the keypad: `1` allows it
@@ -423,7 +424,7 @@ thinny instance restart --group sales   # instead of names: resize, login, model
 - It leaves out the files that hold sign-ins or passwords: those Hermes counts as credentials (`.env`,
   `auth.json`, MCP servers' and other services' tokens, its credential vault, the Webapp's sign-in),
   WebUI's keys and sign-in sessions, and the phone line's Asterisk config. Some belong to you (the
-  mailbox, the phone line, the OpenAI key). Chats and settings can still hold secrets users typed in:
+  mailbox, the phone line). Chats and settings can still hold secrets users typed in:
   hand it over as you would a password. Copy it to your account
   (`sudo install -m 600 -o "$USER" /var/lib/thinny/exports/alice-<time>.zip ~/`), then e.g. with `scp`,
   and delete both copies once it is handed over. `remove` leaves it, `uninstall` deletes it.
@@ -450,6 +451,27 @@ thinny instance restart --group sales   # instead of names: resize, login, model
   host key (`sudo ssh admin@new-server true`). sudo hides your SSH agent: thinny uses root's key
   unless you run `sudo --preserve-env=SSH_AUTH_SOCK thinny instance move ...`.
 - A moved instance arrives in no [group](#groups). Its [instance settings](#instance-settings) stay on the old server.
+
+### Local Czech speech recognition
+
+Every instance gets `tinyasr` as a Hermes speech-to-text (STT) provider, with or without a
+phone. New instances get it on `add`; existing active ones on the next `thinny update --all` or
+automatic update, even without a new Hermes release. `thinny update` alone updates only thinny.
+
+- **Czech only**, whatever the interface language. TinyASR transcribes recordings inside the
+  instance, without a key or a cloud copy. The transcript still goes to Hermes and its chat model.
+- It becomes the default only where STT is enabled and no provider is selected. Thinny keeps
+  explicit choices, including OpenAI set by older phone setups, and leaves their credentials alone.
+  A selected cloud provider can still send audio off the server. Phone setup no longer asks for a key.
+- To switch an existing phone, run `hermes config set stt.provider tinyasr` as the instance's
+  account, then `hermes gateway restart`. If STT is disabled, enable it separately. For long
+  utterances, `hermes config set plugins.entries.hermes-3310.settings.stt_timeout 60` before the
+  restart allows 60 seconds instead of five. Thinny sets this when connecting a phone using
+  TinyASR unless a timeout is already set.
+
+The guest installs Debian's Node.js and FFmpeg and downloads about 33 MiB of pinned, SHA-256
+checked files to `/usr/local/lib/tinyasr`. No speech service runs between recordings. See the
+[installer](files/tinyasr/install.sh) and the [Czech smoke test](tests/test_tinyasr.py).
 
 ## CLIProxyAPI
 
@@ -574,7 +596,7 @@ Do not register this SIP account anywhere else.
 thinny pbx setup                       # installs or reconciles the private PBX
 thinny pbx status                      # SIP registration, service and enrolled names
 thinny instance add alice --shared-pbx # new client: no Docker, local Asterisk or SIP prompts
-thinny pbx connect alice               # asks for PIN, callers, outbound number and speech key
+thinny pbx connect alice               # asks for PIN, callers and outbound number
 thinny pbx connect bob                 # or enroll an existing instance without a local line
 ```
 
@@ -618,14 +640,14 @@ as differences. Omitting `--menu-label` keeps the previous name until disconnect
 
 Among local instances only enrolled NICs can connect to `wss://10.78.1.1:9443/phone`. They verify the PBX's own certificate
 and get separate random tokens, not SIP credentials, AudioSocket access or shared files. The PIN,
-speech key, approvals, schedules and missed messages stay with each gateway. Trust the PBX with
+speech settings, approvals, schedules and missed messages stay with each gateway. Trust the PBX with
 call audio and keypad tones; the telephone network is not encrypted. A lost connection ends the
 call; the gateway reconnects without falling back to a local line.
 
 ```sh
 thinny pbx connect alice     # change numbers or PIN; does not rotate the token
 thinny pbx rotate alice      # revoke just this token and install a new one
-thinny pbx disconnect alice  # revoke route and token; keep the instance and its speech key
+thinny pbx disconnect alice  # revoke route and token; keep the instance and its speech settings
 ```
 
 - **Route, token and certificate changes interrupt calls on the shared line.** Use a quiet time.
@@ -664,7 +686,7 @@ first. Work **while the line is idle**: changes can drop calls and restart every
 ```sh
 thinny pbx setup --allow-remote  # add the loopback IP SAN if absent; resync all local gateways
 thinny pbx invite jb-hermes --menu-label Jana --acl-confirmed --output /root/jb.json
-# Enter the mobile number(s) when prompted. No remote PIN, speech key or SIP settings.
+# Enter the mobile number(s) when prompted. No remote PIN or SIP settings.
 thinny pbx status
 ```
 
@@ -692,7 +714,7 @@ thinny pbx status
 # After success, delete the file from both hosts.
 ```
 
-First join asks only for this gateway's own keypad PIN and OpenAI speech key. It uses the
+First join asks only for this gateway's own keypad PIN. It uses the
 usual voice settings, with no outbound number. The enabled 3310 checkout must match the exact
 invitation and Thinny pin; `thinny update --all` checks dependencies on enrolled clients.
 The gateway verifies `wss://127.0.0.1:9443/phone` against the single exported public leaf in
@@ -704,11 +726,11 @@ use the proxy and read its credentials. Keep Tailscale running; disconnect befor
 `pbx status` checks local configuration, **not** connectivity. Check the gateway log for
 `phone: connected to shared PBX`. If interrupted, retry the same command. For renewed trust,
 a changed server address or a rotated token, use `join` again with a fresh export for the same ID.
-This preserves the local PIN, speech key and voice settings. Delete stale exports: replaying one
+This preserves the local PIN and voice settings. Delete stale exports: replaying one
 can roll settings back. The server alone can invalidate a leaked token.
 
 ```sh
-# Second PC: remove its proxy and phone settings; keep the speech key.
+# Second PC: remove its proxy and phone settings; keep the speech settings.
 thinny pbx disconnect alice
 
 # PBX server: choose the appropriate operation.
@@ -1066,7 +1088,7 @@ Every night at `hermes.update_time`, after the [backup](#backups) when it is on,
    one waits for its turn without holding it back; never one out before the release the instances
    run, while GitHub lists that one), with the
    plugins from Hermes's catalog (the Claude plugin, the language pack) at the versions that
-   release pins, and the built-ins a new thinny brings (the packages and plugins it gives every
+   release pins, and the built-ins a new thinny brings (packages, plugins and TinyASR for every
    instance), which do not wait for a new release. By default it updates one instance at a time
    and stops at the first failure; the next run finishes the job.
 3. Does the same for WebUI's stable releases, on the instances that use it. WebUI restarts
@@ -1533,3 +1555,7 @@ Optional tools, off unless you set them up:
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+The separately downloaded [TinyASR runtime and `pl-cs-sk` model](https://github.com/dkaraush/tinyasr/tree/c2e03f26442ab2e4b9e14c3919a85eede2f86d84#license)
+are Apache-2.0. [Silero VAD](https://github.com/snakers4/silero-vad/blob/446da2ad95fc90d67a3b12e12ea3f5410b9b3ec4/LICENSE)
+is MIT (Silero Team). The installer keeps both licenses next to the files in the instance.
