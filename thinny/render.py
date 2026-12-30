@@ -51,7 +51,7 @@ PLUGINS = (
     # A Claude subscription as model provider, through the Claude Code CLI; pinned by each release's catalog.
     ("claude-subscription-directsdk-experimental", ("claude-subscription-directsdk",)),
     # Calls over a phone line. Not in the catalog, so pinned here.
-    ("hermes-3310", ("https://github.com/melounvitek/hermes-3310", "--ref", "09190afb55ea0943ee5001cf5b9ded020cea5d78")),
+    ("hermes-3310", ("https://github.com/melounvitek/hermes-3310", "--ref", "da8ecaf9bb6270ec0f03889577c04c60c59ad93e")),
 )
 # Bump the TinyASR revision when its files change: built-ins roll out even at the same Hermes release.
 BUILT_INS = hashlib.sha256(repr((PACKAGES, PLUGINS, "tinyasr-1")).encode()).hexdigest()[:12]

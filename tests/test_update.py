@@ -859,7 +859,7 @@ def test_new_built_ins_reach_every_instance_at_the_release_it_runs(server, relea
     tag, commit = release
     server.commits = {"alice": commit, "bob": commit, "carol": commit}
     reg = registry()
-    reg.get("alice").built_ins = "4e3e08fbe2fa"   # last built-ins before TinyASR
+    reg.get("alice").built_ins = "aa8b9fcab835"   # TinyASR installed, but hermes-3310 doesn't use it for PINs yet
     assert update.run(S, reg) == 0
     assert server.status()["detail"] == f"new built-ins at {tag}"
     # turning the plugins on again only now: a plain Hermes update keeps what users turned off

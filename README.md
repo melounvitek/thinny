@@ -470,7 +470,9 @@ automatic update, even without a new Hermes release. `thinny update` alone updat
   TinyASR unless a timeout is already set.
 
 The guest installs Debian's Node.js and FFmpeg and downloads about 33 MiB of pinned, SHA-256
-checked files to `/usr/local/lib/tinyasr`. No speech service runs between recordings. See the
+checked files to `/usr/local/lib/tinyasr`. No speech service runs between recordings by default.
+If you enable `spoken_pin` in `hermes-3310`, the plugin keeps a model loaded for Czech PINs.
+It prefers local TinyASR regardless of the conversation STT provider. See the
 [installer](files/tinyasr/install.sh) and the [Czech smoke test](tests/test_tinyasr.py).
 
 ## CLIProxyAPI
