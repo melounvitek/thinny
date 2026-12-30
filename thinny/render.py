@@ -41,6 +41,7 @@ BASE_PACKAGES = (
     "tigervnc-standalone-server", "xfce4-panel", "xfwm4", "xfdesktop4", "xfce4-settings", "xfce4-terminal",
     "dbus-x11", "x11-xserver-utils", "x11-utils", "x11-xkb-utils", "xauth", "fonts-dejavu-core", "libxi6",
     "chromium",
+    "nodejs", "ffmpeg",   # TinyASR's WebAssembly runtime and audio decoder
 )
 # A local Asterisk runs in Docker, and its install script needs envsubst.
 ASTERISK_PACKAGES = ("docker.io", "docker-cli", "gettext-base")
@@ -52,8 +53,8 @@ PLUGINS = (
     # Calls over a phone line. Not in the catalog, so pinned here.
     ("hermes-3310", ("https://github.com/melounvitek/hermes-3310", "--ref", "09190afb55ea0943ee5001cf5b9ded020cea5d78")),
 )
-# Changes with PACKAGES and PLUGINS; the next update gives them to every instance that has an older set.
-BUILT_INS = hashlib.sha256(repr((PACKAGES, PLUGINS)).encode()).hexdigest()[:12]
+# Bump the TinyASR revision when its files change: built-ins roll out even at the same Hermes release.
+BUILT_INS = hashlib.sha256(repr((PACKAGES, PLUGINS, "tinyasr-1")).encode()).hexdigest()[:12]
 
 
 def to_yaml(value, indent: int = 0) -> str:

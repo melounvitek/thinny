@@ -46,6 +46,8 @@ HIMALAYA = "v1.2.0"
 HIMALAYA_SHA256 = {"x86_64": "e04e6382e3e664ef34b01afa1a2216113194a2975d2859727647b22d9b36d4e4",
                    "aarch64": "643020b220991fac67726f3be11310fcf806e757feadbbab3efbddd713597872"}
 HIMALAYA_BIN = "/usr/local/bin/himalaya"
+TINYASR_FILES = host.FILES / "tinyasr"
+TINYASR_DIR = "/usr/local/lib/tinyasr"
 WEBUI_GIT = f"https://github.com/{host.WEBUI_REPO}"
 FRONTEND_NAMES = {"webapp": "Webapp", "webui": "WebUI"}
 CGROUPS = Path("/sys/fs/cgroup")   # each container's as lxc.payload.<name>
@@ -605,6 +607,21 @@ def _install_hermes(s: Settings, name: str, commit: str, enable: bool) -> None:
             hermes(name, ["plugins", "install", *args, "--force", "--yes-deps", "--enable" if enable else "--no-enable"],
                    timeout=1800)
         hermes(name, ["pm", "gc"], check=False, timeout=600)
+    with step(f"{name}: local Czech speech recognition"):
+        install_tinyasr(name)
+
+
+def install_tinyasr(name: str) -> None:
+    in_container(name, ["sh", "-c", (TINYASR_FILES / "install.sh").read_text(), "sh", TINYASR_DIR],
+                 input=(TINYASR_FILES / "transcribe.mjs").read_text(), timeout=1800)
+    # Effective settings include the managed policy. Hermes leaves provider unset for auto-detection.
+    stt = json.loads(hermes(name, ["config", "get", "stt", "--json"]).stdout)
+    if "tinyasr" not in stt.get("providers", {}):
+        provider = {"type": "command", "command": f"/usr/bin/node {TINYASR_DIR}/transcribe.mjs {{input_path}}"}
+        # The command registry is supported but not in `config set`'s schema.
+        hermes(name, ["config", "set", "--force", "stt.providers.tinyasr", json.dumps(provider)])
+    if not stt.get("provider") and stt.get("enabled", True) is True:
+        hermes(name, ["config", "set", "stt.provider", "tinyasr"])
 
 
 def install_webui(name: str, commit: str = "") -> None:
@@ -1104,8 +1121,11 @@ def ensure_phone_client(name: str, *, remote: bool = False) -> None:
 
 
 def configure_voice(s: Settings, name: str) -> None:
-    config = {"platforms.phone.enabled": "true", "tts.provider": "piper", "tts.streaming.provider": "piper_stream",
-              "stt.provider": "openai", "stt.openai.model": "gpt-transcribe"}
+    config = {"platforms.phone.enabled": "true", "tts.provider": "piper", "tts.streaming.provider": "piper_stream"}
+    # A full 45-second utterance can take longer locally than the phone's five-second default.
+    timeout = "plugins.entries.hermes-3310.settings.stt_timeout"
+    if own_config(name, "stt.provider") == "tinyasr" and not own_config(name, timeout):
+        config[timeout] = "30"
     set_config(s, name, config | (PHONE_CZECH if s.language == "cs" else {}))
 
 

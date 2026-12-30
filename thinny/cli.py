@@ -376,7 +376,7 @@ def main(argv: list[str] | None = None) -> int:
                 proxy.change(s, reg, a.name, a.action)
             elif command == "pbx connect":
                 if not sys.stdin.isatty():
-                    raise CommandError("need a terminal for the PIN and speech key")
+                    raise CommandError("need a terminal for the PIN")
                 pbx.connect(s, reg, a.name, ask_voice(shared=True), menu_label=a.menu_label)
             elif command == "pbx join":
                 pbx.join(s, reg, a.name, a.invitation, ask_remote_voice)
@@ -677,8 +677,8 @@ def ask_pin() -> str:
 
 def ask_remote_voice() -> dict[str, str]:
     if not sys.stdin.isatty():
-        raise CommandError("need a terminal for the PIN and speech key")
-    return {"PHONE_PIN": ask_pin(), "VOICE_TOOLS_OPENAI_KEY": ask_secret("OpenAI API key, for speech recognition on calls")}
+        raise CommandError("need a terminal for the PIN")
+    return {"PHONE_PIN": ask_pin()}
 
 
 def ask_voice(*, shared: bool = False) -> dict[str, str]:
@@ -688,8 +688,7 @@ def ask_voice(*, shared: bool = False) -> dict[str, str]:
     home = ask("Number Hermes calls you on, as your provider dials it" + (" (- for inbound only)" if shared else ""),
                f"00{first}")
     return {"PHONE_PIN": pin, "PHONE_ALLOWED_CALLERS": callers,
-            "PHONE_HOME_NUMBER": "" if shared and home == "-" else home,
-            "VOICE_TOOLS_OPENAI_KEY": ask_secret("OpenAI API key, for speech recognition on calls")}
+            "PHONE_HOME_NUMBER": "" if shared and home == "-" else home}
 
 
 def ask_provider(question: str, default: str, *, shared: bool = False) -> str:
