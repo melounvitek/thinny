@@ -254,8 +254,10 @@ class Incus:
             config = c.get("hermes_config", {}) | c.get("pinned", {})   # with what its policy pins
             if cmd[3:] == ["stt", "--json"]:
                 stt = {k[4:]: v for k, v in config.items() if k.startswith("stt.") and k.count(".") == 1}
-                stt["providers"] = {k.removeprefix("stt.providers."): v for k, v in config.items()
-                                    if k.startswith("stt.providers.")}
+                providers = {k.removeprefix("stt.providers."): v for k, v in config.items()
+                             if k.startswith("stt.providers.")}
+                if providers:
+                    stt["providers"] = providers
                 return json.dumps(stt), 0
             return config.get(cmd[3]) or "".join(f"{k.removeprefix(cmd[3] + '.')}: {v}\n" for k, v in config.items()
                                                  if k.startswith(cmd[3] + ".")), 0
@@ -854,6 +856,13 @@ def test_tinyasr_upgrade_and_voice_setup_keep_explicit_or_disabled_speech(incus,
     assert own[timeout] == "45"
 
 
+def test_tinyasr_can_fill_an_empty_yaml_providers_section(incus):
+    own = {"stt.providers": None}
+    incus.containers["alice"] = {"state": "RUNNING", "hermes_config": own}
+    instances.install_tinyasr("alice")
+    assert own["stt.provider"] == "tinyasr" and own["stt.providers.tinyasr"]["type"] == "command"
+
+
 def test_only_thinny_updates_hermes_even_after_the_installer_replaces_the_checkout(incus):
     instances.add(S, Registry(), "alice", "local")
     marker = host.POLICIES / "alice/image-provenance.json"
@@ -960,8 +969,7 @@ def test_a_new_instance_ends_with_the_mailbox_step_on_a_site_with_mailboxes(incu
 
 
 PHONE = {"SIP_SERVER": "sip.odorik.cz", "SIP_USER": "794000", "SIP_PASSWORD": "it's \"pa$$\" #word\\", "PHONE_PIN": "246813",
-         "PHONE_ALLOWED_CALLERS": "420777000111", "PHONE_HOME_NUMBER": "00420777000111",
-         "VOICE_TOOLS_OPENAI_KEY": "sk-key"}
+         "PHONE_ALLOWED_CALLERS": "420777000111", "PHONE_HOME_NUMBER": "00420777000111"}
 
 
 @pytest.mark.parametrize("language, czech", [("cs", True), ("en", False)])
@@ -972,10 +980,10 @@ def test_a_new_instance_can_get_a_phone_line(incus, capsys, language, czech):
     # double-quoted with \ and " escaped, as both python-dotenv (Hermes) and the plugin's install script read it
     assert env.endswith('SIP_SERVER="sip.odorik.cz"\nSIP_USER="794000"\nSIP_PASSWORD="it\'s \\"pa$$\\" #word\\\\"\n'
                         'PHONE_PIN="246813"\nPHONE_ALLOWED_CALLERS="420777000111"\n'
-                        'PHONE_HOME_NUMBER="00420777000111"\nVOICE_TOOLS_OPENAI_KEY="sk-key"\n')
-    assert not any(secret in call for call in incus.calls for secret in (PHONE["SIP_PASSWORD"], "246813", "sk-key"))
+                        'PHONE_HOME_NUMBER="00420777000111"\n')
+    assert not any(secret in call for call in incus.calls for secret in (PHONE["SIP_PASSWORD"], "246813"))
     for setting in ("platforms.phone.enabled true", "tts.provider piper", "tts.streaming.provider piper_stream",
-                    "stt.provider tinyasr", "plugins.entries.hermes-3310.settings.stt_timeout 30"):
+                    "stt.provider tinyasr", "plugins.entries.hermes-3310.settings.stt_timeout 60"):
         assert incus.ran(f"hermes config set {setting}")
     # in the language of the site, else the plugin's English and Hermes's English voice
     assert incus.ran("hermes config set plugins.entries.hermes-3310.settings.phrase_pin Zadej kód a mřížku.") == czech

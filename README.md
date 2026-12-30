@@ -465,8 +465,8 @@ automatic update, even without a new Hermes release. `thinny update` alone updat
   A selected cloud provider can still send audio off the server. Phone setup no longer asks for a key.
 - To switch an existing phone, run `hermes config set stt.provider tinyasr` as the instance's
   account, then `hermes gateway restart`. If STT is disabled, enable it separately. For long
-  utterances, `hermes config set plugins.entries.hermes-3310.settings.stt_timeout 30` before the
-  restart allows 30 seconds instead of five. Thinny sets this when connecting a phone using
+  utterances, `hermes config set plugins.entries.hermes-3310.settings.stt_timeout 60` before the
+  restart allows 60 seconds instead of five. Thinny sets this when connecting a phone using
   TinyASR unless a timeout is already set.
 
 The guest installs Debian's Node.js and FFmpeg and downloads about 33 MiB of pinned, SHA-256

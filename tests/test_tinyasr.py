@@ -54,8 +54,10 @@ def test_czech_transcription_and_offline_reinstall(tmp_path):
     for suffix in ("wav", "webm"):
         clip = tmp_path / f"Příliš ' & $(false).{suffix}"
         subprocess.run(["ffmpeg", "-v", "error", "-i", os.environ["TINYASR_CZECH_WAV"], clip], check=True)
-        text = subprocess.check_output([*command, clip], text=True, timeout=30).lower()
-        assert "do velké míry" in text and "změnu směru" in text
+        result = subprocess.run([*command, clip], check=True, capture_output=True, text=True, timeout=30)
+        assert "do velké míry" in result.stdout.lower() and "změnu směru" in result.stdout.lower()
+        # FFmpeg can also report nonfatal codec diagnostics on stderr.
+        assert result.stderr.endswith(".") and "do velké míry" not in result.stderr.lower()
     clip.write_bytes(b"not audio")
     result = subprocess.run([*command, clip], capture_output=True, timeout=30)
     assert result.returncode and not result.stdout

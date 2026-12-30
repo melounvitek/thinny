@@ -616,7 +616,7 @@ def install_tinyasr(name: str) -> None:
                  input=(TINYASR_FILES / "transcribe.mjs").read_text(), timeout=1800)
     # Effective settings include the managed policy. Hermes leaves provider unset for auto-detection.
     stt = json.loads(hermes(name, ["config", "get", "stt", "--json"]).stdout)
-    if "tinyasr" not in stt.get("providers", {}):
+    if "tinyasr" not in (stt.get("providers") or {}):
         provider = {"type": "command", "command": f"/usr/bin/node {TINYASR_DIR}/transcribe.mjs {{input_path}}"}
         # The command registry is supported but not in `config set`'s schema.
         hermes(name, ["config", "set", "--force", "stt.providers.tinyasr", json.dumps(provider)])
@@ -1125,7 +1125,7 @@ def configure_voice(s: Settings, name: str) -> None:
     # A full 45-second utterance can take longer locally than the phone's five-second default.
     timeout = "plugins.entries.hermes-3310.settings.stt_timeout"
     if own_config(name, "stt.provider") == "tinyasr" and not own_config(name, timeout):
-        config[timeout] = "30"
+        config[timeout] = "60"
     set_config(s, name, config | (PHONE_CZECH if s.language == "cs" else {}))
 
 

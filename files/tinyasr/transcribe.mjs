@@ -34,6 +34,9 @@ if (!file) throw new Error(string(error));
 const words = [];
 function drain() {
     for (let ptr; (ptr = asr.tinyasr_file_next(file));) {
+        // Reset Hermes's idle timeout on long recordings. It includes both streams in errors,
+        // so don't disclose a partial transcript if decoding later fails.
+        process.stderr.write('.');
         for (const word of JSON.parse(string(ptr))) words.push(word.text);
     }
 }
