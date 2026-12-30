@@ -14,7 +14,7 @@ silero=$raw/snakers4/silero-vad/446da2ad95fc90d67a3b12e12ea3f5410b9b3ec4
 
 fetch() {
     # URL, installed name, SHA-256, and for models also SHA-256 before decompression.
-    if echo "$3  $2" | sha256sum --check --status; then return; fi
+    if [ -f "$2" ] && echo "$3  $2" | sha256sum --check --status; then return; fi
     curl -qfsSL --proto '=https' --retry 2 --max-time 120 "$1" > "$stage/$2"
     if [ "$#" = 4 ]; then
         echo "$4  $stage/$2" | sha256sum --check --quiet
