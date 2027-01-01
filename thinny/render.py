@@ -47,12 +47,17 @@ BASE_PACKAGES = (
 ASTERISK_PACKAGES = ("docker.io", "docker-cli", "gettext-base")
 PACKAGES = BASE_PACKAGES + ASTERISK_PACKAGES
 # Plugins every instance gets: (installed name, `hermes plugins install` arguments).
-PLUGINS = (
+DEFAULT_PLUGINS = (
     # A Claude subscription as model provider, through the Claude Code CLI; pinned by each release's catalog.
     ("claude-subscription-directsdk-experimental", ("claude-subscription-directsdk",)),
     # Calls over a phone line. Not in the catalog, so pinned here.
     ("hermes-3310", ("https://github.com/melounvitek/hermes-3310", "--ref", "da8ecaf9bb6270ec0f03889577c04c60c59ad93e")),
 )
+# Like the phone plugin, idle without its gateway. Install separately to hand over from unthread.
+MAILTHREADS = "hermes-mailthreads"
+MAILTHREADS_INSTALL = ("https://github.com/melounvitek/hermes-mailthreads", "--ref",
+                       "826d3c2be2cb116710b02765fdef7c85c3d24a53")
+PLUGINS = (*DEFAULT_PLUGINS, (MAILTHREADS, MAILTHREADS_INSTALL))
 # Bump the TinyASR revision when its files change: built-ins roll out even at the same Hermes release.
 BUILT_INS = hashlib.sha256(repr((PACKAGES, PLUGINS, "tinyasr-1")).encode()).hexdigest()[:12]
 
@@ -82,8 +87,12 @@ def merged(base: dict, over: dict) -> dict:
 
 def managed_config(s: Settings) -> str:
     config = {}
+    selection = s.hermes.get("plugins", {})
+    disabled = selection.get("disabled", [])
     if s.model_lock:  # without it, the instance's own config holds these, seeded at instance add
         plugins = ["model-guard", *([s.language_pack] if s.language_pack else []), *(name for name, _ in PLUGINS)]
+        if MAILTHREADS in disabled or "unthread" in disabled:
+            plugins.remove(MAILTHREADS)
         if s.terminal_backend == "worker_ssh":   # only the terminal plugin gets through the lock
             plugins.append("worker-ssh")
         config = {
@@ -92,6 +101,9 @@ def managed_config(s: Settings) -> str:
             # Pinned lists replace the user's lists, so everything that must be on is listed here.
             "plugins": {"enabled": plugins, "disabled": []},
         }
+    elif MAILTHREADS in selection.get("enabled", []) and MAILTHREADS not in disabled:
+        # Don't replace an admin's pinned unthread before Mailthreads is installed. Never run both.
+        config = {"plugins": {"enabled": [p for p in selection["enabled"] if p != "unthread"]}}
     config |= {
         "terminal": {"backend": s.terminal_backend},
         "bot_desktop": {"placement": s.hermes.get("bot_desktop", {}).get("placement", "terminal")},

@@ -30,8 +30,9 @@ Status: in development. Design notes: [`NOTES.md`](NOTES.md). Website, in Czech:
   instance to another thinny server (experimental; see [Instances](#instances)).
 - **Built into every instance:** [Claude Code](https://code.claude.com/) with the Claude
   subscription plugin, [local Czech speech recognition](#local-czech-speech-recognition) and the
-  [hermes-3310](https://github.com/melounvitek/hermes-3310) phone plugin. Docker for local phone
-  lines is omitted with `instance add --shared-pbx`.
+  [hermes-3310](https://github.com/melounvitek/hermes-3310) phone and
+  [hermes-mailthreads](https://github.com/melounvitek/hermes-mailthreads) email plugins. Docker
+  for local phone lines is omitted with `instance add --shared-pbx`.
 - **Telegram with one link:** each instance's user creates a bot of their own that only they can
   write to (optional, see [Telegram](#telegram)).
 - **A mailbox per instance**, at any provider, or created for you at Purelymail, that the people you
@@ -964,6 +965,21 @@ All instances of a server use one provider, `email.provider`:
   server. thinny connects them and never deletes them.
 - `purelymail`: thinny creates `alice@<your domain>` at [Purelymail](https://purelymail.com/) ($10 a
   year for any number of mailboxes) and deletes it with the instance. The least work.
+
+thinny installs **hermes-mailthreads** on new instances and rolls it out to existing ones with
+`thinny update --all`. With email connected, a new message starts a separate session even if its
+subject matches an earlier one. Use Reply to continue a conversation. The plugin needs Hermes's
+usual `plugins.isolation = "in_process"`.
+
+If you used `unthread`, thinny replaces it in the enabled list, not on disk. Keep its private
+`$HERMES_HOME/unthread/threads.sqlite3` in place: Mailthreads reuses it. Never enable both plugins.
+An explicit `plugins.disabled` entry for either prevents automatic activation. If you already
+turned `unthread` off yourself, run `hermes plugins enable hermes-mailthreads` in the instance and
+restart its gateway. If you pin your own `plugins.enabled` list, replace `unthread` there after
+upgrading. The model lock lists Mailthreads like the phone plugin, ready for email set up outside
+thinny too. Disable it in the instance's policy with `plugins.disabled = ["hermes-mailthreads"]`.
+If you installed Mailthreads from another source, thinny leaves that copy in place. It won't
+turn it on automatically unless the model lock or your own policy lists it by name.
 
 ### Your own mailboxes
 
