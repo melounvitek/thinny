@@ -230,6 +230,12 @@ class Incus:
             return c.get("arch", "x86_64") + "\n", 0
         if cmd[:2] == [instances.HIMALAYA_BIN, "--version"]:   # its first line, as the real one prints it
             return (f"himalaya {c['himalaya']} +imap +smtp\n", 0) if c.get("himalaya") else ("", 127)
+        if cmd[:2] == ["sh", "-c"] and "thinny-minimal" in cmd:   # run the installer in a temporary guest home
+            assert cmd[4] == f"/home/{user}/.hermes"   # as the instance account
+            home = self.homes / user / ".hermes"
+            home.mkdir(parents=True, exist_ok=True)
+            res = subprocess.run([*cmd[:4], home, *cmd[5:]], input=input, text=True, capture_output=True)
+            return res.stdout, res.returncode
         if cmd[:2] == ["sh", "-c"] and cmd[-1] == "/usr/local/lib/tinyasr":
             c["tinyasr"] = input
             return "", 0
@@ -336,6 +342,7 @@ PINS = {"hermes-lang-cs": "1" * 40, "claude-subscription-directsdk": "2" * 40}  
 @pytest.fixture
 def incus(tmp_path, monkeypatch):
     fake = Incus()
+    fake.homes = tmp_path / "homes"
     for module in (system, instances):
         monkeypatch.setattr(module, "run", fake.run)
     monkeypatch.setattr(system, "run_bytes", fake.run_bytes)
@@ -961,6 +968,20 @@ def test_a_new_webapp_starts_in_redesigned_simple_mode_without_tips_or_tours(inc
     assert ui["hermes.desktop.interfaceMode.v1"] == "simple"
     assert ui["hermes.desktop.tips.rotation.v1"] == ui["hermes.desktop.tours.v1"] == "false"
     assert not any("globalNav" in key for key in ui)   # browser-local
+
+
+def test_a_new_webapp_gets_the_packaged_minimal_plugin_before_its_first_start(incus):
+    instances.add(S, Registry(), "alice", "local")
+    plugin = incus.homes / "alice/.hermes/desktop-plugins/thinny-minimal/plugin.js"
+    assert plugin.read_bytes() == (host.FILES / "thinny-minimal/plugin.js").read_bytes()
+    assert incus.where("thinny-minimal") < incus.where("hermes gateway install")
+
+
+def test_minimal_can_be_disabled_independently_of_the_new_webapp_look(incus):
+    s = settings.parse('[access]\ndefault = "local"\n[webapp]\nminimal = false\n')
+    instances.add(s, Registry(), "alice", "local")
+    assert not incus.ran("thinny-minimal")
+    assert incus.containers["alice"]["ui"]["hermes.desktop.agentShell.v1"] == "true"
 
 
 def test_a_new_webapp_respects_explicit_look_and_help_settings(incus):
@@ -1808,7 +1829,7 @@ def test_a_new_instance_can_open_webui_instead_of_the_webapp(incus, capsys):
     instances.add(dataclasses.replace(S, language="cs"), reg, "alice", "local", frontend="webui")
     alice = incus.containers["alice"]
     assert reg.get("alice").frontend == "webui"
-    assert "ui" not in alice
+    assert "ui" not in alice and not incus.ran("thinny-minimal")
     # at the WebUI release the instances that use it run
     assert incus.ran("/home/alice/hermes-webui https://github.com/nesquena/hermes-webui beef")
     # on the instance's port in place of the Webapp, which stays off

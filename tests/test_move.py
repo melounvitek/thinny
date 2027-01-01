@@ -99,6 +99,7 @@ def test_a_moved_instance_keeps_its_users_settings_and_gets_this_servers_port_an
     assert not incus.ran("hermes-install.sh")
     assert incus.containers["alice"]["files"]["/home/alice/.hermes/hermes-agent/.install_method"] == "unknown\n"
     assert "ui" not in incus.containers["alice"]   # no defaults, even without a preference store
+    assert not incus.ran("thinny-minimal")
     out = capsys.readouterr().out
     assert "Password: unchanged" in out
     assert "if alice did not use openai-codex before, sign it in: thinny instance login alice" in out

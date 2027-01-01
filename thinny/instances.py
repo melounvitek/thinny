@@ -48,6 +48,7 @@ HIMALAYA_SHA256 = {"x86_64": "e04e6382e3e664ef34b01afa1a2216113194a2975d28597276
 HIMALAYA_BIN = "/usr/local/bin/himalaya"
 TINYASR_FILES = host.FILES / "tinyasr"
 TINYASR_DIR = "/usr/local/lib/tinyasr"
+MINIMAL_FILES = host.FILES / "thinny-minimal"
 WEBUI_GIT = f"https://github.com/{host.WEBUI_REPO}"
 FRONTEND_NAMES = {"webapp": "Webapp", "webui": "WebUI"}
 CGROUPS = Path("/sys/fs/cgroup")   # each container's as lxc.payload.<name>
@@ -786,6 +787,12 @@ def reset_password(name: str, password: str | None = None) -> str:
     return password
 
 
+def install_minimal(name: str, *, new: bool = False) -> None:
+    """Install on a new Webapp, otherwise only upgrade an unmodified Thinny copy."""
+    as_user(name, ["sh", "-c", (MINIMAL_FILES / "install.sh").read_text(), "thinny-minimal", str(home(name)),
+                   "add" if new else "upgrade"], input=(MINIMAL_FILES / "plugin.js").read_text())
+
+
 WRITE_UI = r'''
 import json, sys
 from pathlib import Path
@@ -1073,6 +1080,8 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
                                  f"plugins.entries.{CLAUDE_PROVIDER}.settings.claude_config_dir": f"/home/{name}/.claude",
                                  **starting_model(s)})
             if inst.frontend == "webapp":
+                if s.minimal:
+                    install_minimal(name, new=True)
                 write_ui(name, render.ui_preferences(s))
         password = ensure_sign_in(inst)
     if phone:

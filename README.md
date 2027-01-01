@@ -268,8 +268,8 @@ Applying restarts gateways one by one where needed. `policy.language`, `port_ran
 `[webapp]` look apply only to instances added afterwards; `webapp.frontend` is what `instance add`
 suggests. A new `language_pack` reaches existing instances with their next Hermes update.
 `model_provider` and `model` count only with the model lock, which needs `model`. Without it,
-`model_provider` is only the provider `instance add`
-suggests, `model` is ignored, and `reasoning_effort` is where new instances start; turning the
+`model_provider` is only the provider `instance add` suggests, `model` is ignored, and
+`reasoning_effort` is where new instances start; turning the
 lock on removes the models users chose, and turning it off leaves each locked instance on the
 lock's model, for its users to change (as `instance unlock` does).
 
@@ -310,12 +310,29 @@ section with `thinny config edit`. For example:
 [webapp]
 redesign = true
 interface = "simple"  # or "advanced"
+minimal = true
 tips = false
 tours = false
 ```
 
 Set `tips` or `tours` to `true` independently to start with that help enabled. On an existing
 Webapp, users can change the look in Settings → Appearance without changing the server config.
+
+**Thinny Minimal** hides some navigation, model and settings controls in redesigned Simple mode
+only. This is presentation, not access control. Settings → Appearance stays available; switching
+to Advanced or classic restores the standard controls immediately. The navigation rail starts at
+Hermes's native 80 px only if the browser has no saved width or collapse choice. It stays
+resizable; thinny can't seed these browser-local preferences.
+
+- Set `minimal = false` to skip installing the plugin on **new** Webapps. This doesn't change
+  the other defaults or uninstall a plugin. `config apply` only upgrades unchanged copies with
+  a matching `.thinny.sha256` marker; it doesn't adopt, reinstall or overwrite edited copies.
+- To roll back on one instance, as its account move `~/.hermes/desktop-plugins/thinny-minimal`
+  outside `desktop-plugins` and reload the page. Put it back to re-enable it.
+- To opt an older Webapp in manually, copy `/usr/local/lib/thinny/files/thinny-minimal/plugin.js`
+  from the server into a **new** `~/.hermes/desktop-plugins/thinny-minimal/` directory as the
+  instance account and reload. This copy is yours to update. The plugin targets Hermes v1.1.2;
+  check the controls after Hermes upgrades.
 
 ## Instances
 

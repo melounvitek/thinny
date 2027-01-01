@@ -881,6 +881,7 @@ def test_a_restore_takes_the_run_named(server, nas, incus):
     backup.restore(S, server, "alice", first)
     assert chats(incus, "alice") == "alice's chats"
     assert incus.containers["alice"]["ui"] == {"hermes.desktop.tips.rotation.v1": "true"}   # Advanced
+    assert not incus.ran("thinny-minimal")
     with pytest.raises(CommandError, match="no backup 2026-11-01T03:00:00 of alice"):
         backup.restore(S, server, "alice", "2026-11-01T03:00:00")
     with pytest.raises(CommandError, match="no backup of dave"):

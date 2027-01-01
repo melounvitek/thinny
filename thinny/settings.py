@@ -54,6 +54,7 @@ class Settings:
     text_scale: int = 125
     interface: str = "simple"
     redesign: bool = True
+    minimal: bool = True
     tips: bool = False
     tours: bool = False
     known_models: tuple[str, ...] = ()
@@ -113,6 +114,7 @@ KEYS = {
     ("webapp", "text_scale"): "text_scale",
     ("webapp", "interface"): "interface",
     ("webapp", "redesign"): "redesign",
+    ("webapp", "minimal"): "minimal",
     ("webapp", "tips"): "tips",
     ("webapp", "tours"): "tours",
     ("webapp", "known_models"): "known_models",
