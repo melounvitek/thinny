@@ -177,7 +177,8 @@ def test_a_server_without_hermes_yet_takes_the_release_and_gives_new_built_ins(t
     # like an update: the built-ins it lacks, turned on
     assert incus.ran("bash /tmp/hermes-install.sh --channel stable --commit c1 --non-interactive")
     assert incus.ran("hermes plugins install https://github.com/melounvitek/hermes-3310 --ref ")
-    assert incus.ran(" --force --yes-deps --enable") and not incus.ran("--no-enable")
+    assert incus.ran(" --force --yes-deps --enable")
+    assert all("hermes-mailthreads" in c for c in incus.calls if "--no-enable" in c)
     assert (reg.get("alice").state, reg.get("alice").built_ins) == ("active", render.BUILT_INS)
     assert not incus.ran("display.language")
 

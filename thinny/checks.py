@@ -533,8 +533,9 @@ def built_ins(s: Settings, inst: Instance):
     installed = instances.plugin_states(inst.name)
     for name, args in render.PLUGINS:
         if name not in installed:
+            enable = "--no-enable" if name == render.MAILTHREADS else "--enable"
             found.append(warn(f"{inst.name}: plugin {name} is missing",
-                              fix + f"'hermes plugins install {' '.join(args)} --yes-deps --enable'"))
+                              fix + f"'hermes plugins install {' '.join(args)} --yes-deps {enable}'"))
     policy = instances.settings_for(s, inst)
     if policy.terminal_backend == "worker_ssh" and installed.get("worker-ssh") != "enabled":
         hint = "check its installation and plugins.disabled in the instance"

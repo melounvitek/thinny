@@ -220,7 +220,7 @@ def hermes_settings(s: Settings, inst: Instance) -> dict:
 def settings_for(s: Settings, inst: Instance) -> Settings:
     """Apply the mailbox and model lock after the admin's group and instance settings. WebUI reads only the
     instance's own config, where Hermes keeps nothing the policy pins, so never pin its model or lock it."""
-    s = dataclasses.replace(s, hermes=hermes_settings(s, inst))
+    s = dataclasses.replace(s, hermes=hermes_settings(s, inst), email_gateway=bool(inst.mailbox))
     if inst.mailbox and s.terminal_backend == "local":   # himalaya and its account live in the container
         groups = s.hermes.get("agent", {}).get("environment_hint")
         hint = "\n\n".join(filter(None, [groups, render.mail_hint(inst.mailbox, HIMALAYA_BIN)]))
@@ -595,7 +595,7 @@ def _install_hermes(s: Settings, name: str, commit: str, enable: bool) -> None:
     # which Hermes drops the plugins the model lock turns on whenever it saves its config.
     with step(f"{name}: phone plugin packages"):
         hermes(name, ["pm", "install", "--extra", "piper"], timeout=1800)
-    plugins = ([(s.language_pack,)] if s.language_pack else []) + [args for _, args in render.PLUGINS]
+    plugins = ([(s.language_pack,)] if s.language_pack else []) + [args for _, args in render.DEFAULT_PLUGINS]
     with step(f"{name}: plugins"):
         for args in plugins:
             if "--ref" not in args:   # a catalog plugin: at the commit this release pins, not the live catalog's latest
@@ -606,9 +606,43 @@ def _install_hermes(s: Settings, name: str, commit: str, enable: bool) -> None:
                 args = (*args, "--ref", pin[1])
             hermes(name, ["plugins", "install", *args, "--force", "--yes-deps", "--enable" if enable else "--no-enable"],
                    timeout=1800)
+        ensure_mailthreads(s, name)
         hermes(name, ["pm", "gc"], check=False, timeout=600)
     with step(f"{name}: local Czech speech recognition"):
         install_tinyasr(name)
+
+
+def ensure_mailthreads(s: Settings, name: str) -> None:
+    """Install before switching hooks. A local unthread and its private index stay where they are."""
+    plugins = home(name) / "plugins"
+    args = render.MAILTHREADS_INSTALL
+    metadata = json.loads(read_user_file(name, str(plugins / ".install-metadata.json")) or "{}")
+    prior = metadata.get(render.MAILTHREADS, {})
+    # Only same-source reinstalls preserve local files. Don't replace or opt into somebody else's code.
+    ours = prior.get("source") == args[0]
+    installed = bool(read_user_file(name, str(plugins / render.MAILTHREADS / "plugin.yaml")))
+    local = installed and not ours
+    if local:
+        log(f"{name}: keeping its local {render.MAILTHREADS} instead of installing thinny's pin")
+    elif not installed or not prior.get("pinned") or prior.get("revision") != args[-1]:
+        hermes(name, ["plugins", "install", *args, *(["--force"] if ours else []), "--yes-deps", "--no-enable"],
+               timeout=1800)
+    if s.model_lock or "plugins.enabled" in pinned_keys(s):
+        return   # the managed list replaces the instance's
+    selection = json.loads(hermes(name, ["config", "get", "plugins", "--json"]).stdout)
+    enabled, disabled = selection.get("enabled") or [], selection.get("disabled") or []
+    if not isinstance(enabled, list) or not isinstance(disabled, list):
+        raise CommandError(f"{name}: expected lists for plugins.enabled and plugins.disabled")
+    if render.MAILTHREADS in disabled or "unthread" in disabled:
+        return
+    updated = [p for p in enabled if p != "unthread"]
+    if render.MAILTHREADS not in updated:
+        if local or not (s.email_gateway or "unthread" in enabled or env_values(name).get("EMAIL_ADDRESS")):
+            return
+        updated.append(render.MAILTHREADS)
+    # One write, not a live `plugins enable` while the old adapter is still running. Restart follows.
+    if updated != enabled:
+        hermes(name, ["config", "set", "plugins.enabled", json.dumps(updated)])
 
 
 def install_tinyasr(name: str) -> None:

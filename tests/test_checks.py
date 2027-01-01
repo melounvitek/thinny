@@ -132,11 +132,13 @@ def test_an_own_model_guard_is_a_bypass_only_with_the_model_lock(monkeypatch):
 
 
 @pytest.mark.parametrize("plugins, has_claude, expected", [
-    ({"claude-subscription-directsdk-experimental": "enabled", "hermes-3310": "not enabled"}, True,
+    ({"claude-subscription-directsdk-experimental": "enabled", "hermes-3310": "not enabled",
+      "hermes-mailthreads": "disabled"}, True,
      [("OK", "alice: Claude Code and the built-in plugins installed")]),   # turning one off is their choice
     ({"claude-subscription-directsdk-experimental": "enabled"}, False,
      [("WARN", "alice: Claude Code is missing (the Claude subscription plugin runs it)"),
-      ("WARN", "alice: plugin hermes-3310 is missing")]),
+      ("WARN", "alice: plugin hermes-3310 is missing"),
+      ("WARN", "alice: plugin hermes-mailthreads is missing")]),
 ])
 def test_missing_built_ins_are_reported(monkeypatch, plugins, has_claude, expected):
     monkeypatch.setattr(instances, "plugin_states", lambda name: plugins)

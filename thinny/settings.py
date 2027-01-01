@@ -79,6 +79,7 @@ class Settings:
     groups: dict[str, dict] = field(default_factory=dict)   # name -> the Hermes settings its members' policies pin
     overrides: dict[str, dict] = field(default_factory=dict)   # instance name -> settings over its group's
     hermes: dict = field(default_factory=dict)   # one instance's effective settings (instances.settings_for)
+    email_gateway: bool = False   # this instance has a mailbox
 
     @property
     def terminal_backend(self) -> str:

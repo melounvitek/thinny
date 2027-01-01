@@ -13,7 +13,7 @@ import pytest
 import yaml
 from test_instances import S, gateways, incus, typed  # noqa: F401 - the fake Incus, gateway and terminal fixtures
 
-from thinny import checks, host, instances, mail, render, settings
+from thinny import checks, host, instances, mail, render, settings, update
 from thinny.registry import Instance, Registry, RegistryError
 from thinny.system import CommandError
 
@@ -100,6 +100,7 @@ def alice(incus, gateways):
     """The registry with alice, active, with her Webapp sign-in in her .env."""
     reg = Registry()
     reg.add("alice", "local", (9120, 9199)).state = "active"
+    incus.memory("alice", 4096)
     incus.containers["alice"] = {"state": "RUNNING", "devices": {}, "account": True, "hermes": True, "unit": True,
                                  "files": {ENV: "HERMES_WEBAPP_AUTH_USERNAME=alice\n"}}
     return reg
@@ -131,6 +132,91 @@ def test_an_instance_gets_a_mailbox_that_only_named_addresses_may_write_to(alice
     assert not any(TOKEN in call or password in call for call in incus.calls)
     assert "alice reads and sends mail as alice@example.org. anna@example.com, Boss@Example.com may write to it." \
         in capsys.readouterr().out
+
+
+def test_email_before_the_first_upgrade_installs_and_enables_mailthreads_once(alice, incus, purelymail, monkeypatch):
+    config = incus.containers["alice"]["hermes_config"] = {"plugins.enabled": '["custom"]'}
+    at_restart = []
+    monkeypatch.setattr(instances, "_gateway_up", lambda s, inst: at_restart.append(json.loads(config["plugins.enabled"])))
+    mail.connect(SITE, alice, "alice", ["anna@example.com"])
+    mail.connect(SITE, alice, "alice", [])
+    assert at_restart == [["custom", "hermes-mailthreads"]] * 2
+    assert sum("plugins install https://github.com/melounvitek/hermes-mailthreads" in c for c in incus.calls) == 1
+    assert sum("config set plugins.enabled" in c for c in incus.calls) == 1
+
+
+@pytest.mark.parametrize("legacy", [[], ["unthread"], ["unthread", "hermes-mailthreads"]])
+def test_upgrade_migrates_email_in_one_list_change_and_keeps_private_files(alice, incus, legacy):
+    inst = alice.get("alice")
+    inst.mailbox = "alice@example.org"
+    guest = incus.containers["alice"]
+    local = {"/home/alice/.hermes/plugins/unthread/__init__.py": "local plugin",
+             "/home/alice/.hermes/unthread/threads.sqlite3": "private index"}
+    guest["files"].update(local)
+    config = guest["hermes_config"] = {"plugins.enabled": json.dumps(["mine", *legacy]), "plugins.disabled": '["other"]'}
+    update.install(SITE, inst, "v1", "c1")
+    inst.built_ins = render.BUILT_INS
+    update.install(SITE, inst, "v2", "c2")
+    assert json.loads(config["plugins.enabled"]) == ["mine", "hermes-mailthreads"]
+    assert config["plugins.disabled"] == '["other"]'
+    assert sum("config set plugins.enabled" in c for c in incus.calls) == 1
+    assert all(guest["files"][k] == v for k, v in local.items())
+    assert not incus.ran("/unthread/") and not incus.ran("plugins remove unthread")
+
+
+@pytest.mark.parametrize("disabled", ["hermes-mailthreads", "unthread"])
+def test_explicit_opt_out_survives_email_setup_and_built_in_upgrades(alice, incus, purelymail, disabled):
+    config = incus.containers["alice"]["hermes_config"] = {"plugins.disabled": json.dumps([disabled])}
+    mail.connect(SITE, alice, "alice", ["anna@example.com"])
+    update.install(SITE, alice.get("alice"), "v1", "c1")
+    assert "plugins.enabled" not in config and json.loads(config["plugins.disabled"]) == [disabled]
+    assert not any("hermes-mailthreads" in c and "--enable" in c for c in incus.calls)
+
+
+def test_manual_email_gateway_gets_mailthreads_on_upgrade(alice, incus):
+    guest = incus.containers["alice"]
+    guest["files"][ENV] += "EMAIL_ADDRESS=me@example.org\nEMAIL_PASSWORD=x\nEMAIL_IMAP_HOST=i\nEMAIL_SMTP_HOST=s\n"
+    update.install(SITE, alice.get("alice"), "v1", "c1")
+    assert json.loads(guest["hermes_config"]["plugins.enabled"]) == ["hermes-mailthreads"]
+
+
+@pytest.mark.parametrize("locked, plugins, expected", [
+    (True, {}, ["model-guard", "hermes-lang-cs", "claude-subscription-directsdk-experimental", "hermes-3310",
+                "hermes-mailthreads"]),
+    (True, {"disabled": ["hermes-mailthreads"]},
+     ["model-guard", "hermes-lang-cs", "claude-subscription-directsdk-experimental", "hermes-3310"]),
+    (False, {"enabled": ["mine", "unthread"]}, ["mine", "unthread"]),
+    (False, {"enabled": ["mine", "unthread", "hermes-mailthreads"]}, ["mine", "hermes-mailthreads"]),
+    (False, {"enabled": ["mine"]}, ["mine"]),
+])
+def test_managed_email_plugin_selection(alice, incus, purelymail, locked, plugins, expected):
+    s = dataclasses.replace(SITE, model_lock=locked, overrides={"alice": {"plugins": plugins}} if plugins else {})
+    mail.connect(s, alice, "alice", ["anna@example.com"])
+    policy = yaml.safe_load((host.POLICIES / "alice/config.yaml").read_text())
+    assert policy["plugins"]["enabled"] == expected
+    assert not incus.ran("config set plugins.enabled")
+
+
+def test_an_unmanaged_local_plugin_is_not_replaced_or_auto_enabled(alice, incus, purelymail):
+    files = incus.containers["alice"]["files"]
+    path = "/home/alice/.hermes/plugins/hermes-mailthreads/plugin.yaml"
+    files[path] = "local copy"
+    mail.connect(SITE, alice, "alice", ["anna@example.com"])
+    update.install(SITE, alice.get("alice"), "v1", "c1")
+    assert files[path] == "local copy"
+    assert not incus.ran("plugins install https://github.com/melounvitek/hermes-mailthreads")
+    assert not incus.ran("config set plugins.enabled")
+
+
+def test_a_changed_pin_updates_only_a_managed_install(alice, incus):
+    files = incus.containers["alice"]["files"]
+    root = "/home/alice/.hermes/plugins/"
+    files[root + "hermes-mailthreads/plugin.yaml"] = "name: hermes-mailthreads"
+    files[root + ".install-metadata.json"] = json.dumps({"hermes-mailthreads": {
+        "source": "https://github.com/melounvitek/hermes-mailthreads", "revision": "a" * 40, "pinned": True}})
+    update.install(SITE, alice.get("alice"), "v1", "c1")
+    assert json.loads(files[root + ".install-metadata.json"])["hermes-mailthreads"]["revision"] == \
+        dict(render.PLUGINS)["hermes-mailthreads"][-1]
 
 
 @pytest.mark.parametrize("arch, sha", list(instances.HIMALAYA_SHA256.items()))

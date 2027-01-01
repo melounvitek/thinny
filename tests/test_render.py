@@ -17,7 +17,8 @@ def test_managed_config_pins_the_policy():
     # The agent knows its users are not at its host.
     assert config["agent"] == {"reasoning_effort": "high", "environment_hint": render.SERVER_HINT}
     assert config["plugins"] == {"enabled": ["model-guard", "hermes-lang-cs",
-                                             "claude-subscription-directsdk-experimental", "hermes-3310"],
+                                             "claude-subscription-directsdk-experimental", "hermes-3310",
+                                             "hermes-mailthreads"],
                                  "disabled": []}
     assert config["terminal"] == {"backend": "local"}   # the instance's container is the sandbox
     assert config["bot_desktop"] == {"placement": "terminal"}

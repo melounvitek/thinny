@@ -207,6 +207,7 @@ class Incus:
         assert cmd[:2] == system.INTERNAL   # thinny's own, so not traced
         cmd = cmd[2:]
         if cmd[0] == "runuser":   # as the instance's account: runuser -u NAME -- env -i VAR=... command
+            user = cmd[2]
             cmd = list(itertools.dropwhile(lambda a: "=" in a, cmd[cmd.index("-i") + 1:]))
         if cmd[:2] == ["id", "-u"]:
             return "", 0 if c["account"] else 1
@@ -242,6 +243,14 @@ class Incus:
             return "", 0 if c["unit"] else 1
         elif cmd[:2] == ["bash", "/tmp/hermes-install.sh"]:
             c["hermes"] = True
+        elif cmd[:4] == ["hermes", "plugins", "install", "https://github.com/melounvitek/hermes-mailthreads"]:
+            path = f"/home/{user}/.hermes/plugins/"
+            files = c.setdefault("files", {})
+            if path + "hermes-mailthreads/plugin.yaml" in files and "--force" not in cmd:
+                return "already installed", 1
+            files[path + "hermes-mailthreads/plugin.yaml"] = "name: hermes-mailthreads"
+            files[path + ".install-metadata.json"] = json.dumps({
+                "hermes-mailthreads": {"source": cmd[3], "revision": cmd[5], "pinned": True}})
         elif cmd[:3] == ["hermes", "gateway", "install"]:
             c["unit"] = True
         elif cmd[:4] == ["hermes", "config", "set", "--force"]:
@@ -252,6 +261,9 @@ class Incus:
             c.get("hermes_config", {}).pop(cmd[3], None)
         elif cmd[:3] == ["hermes", "config", "get"]:   # a key, or a section's keys as YAML
             config = c.get("hermes_config", {}) | c.get("pinned", {})   # with what its policy pins
+            if cmd[3:] == ["plugins", "--json"]:
+                return json.dumps({k[8:]: json.loads(v) for k, v in config.items()
+                                   if k in ("plugins.enabled", "plugins.disabled")}), 0
             if cmd[3:] == ["stt", "--json"]:
                 stt = {k[4:]: v for k, v in config.items() if k.startswith("stt.") and k.count(".") == 1}
                 providers = {k.removeprefix("stt.providers."): v for k, v in config.items()
@@ -799,6 +811,12 @@ def test_a_new_instance_gets_its_own_container_with_hermes(incus):
                      "--force --yes-deps --enable")
     assert incus.ran("hermes pm install --extra piper")   # the phone plugin's packages, whatever is turned on
     assert incus.ran("hermes plugins install https://github.com/melounvitek/hermes-3310 --ref ")
+    pin = dict(render.PLUGINS)["hermes-mailthreads"][-1]
+    assert re.fullmatch("[0-9a-f]{40}", pin)
+    url = "https://github.com/melounvitek/hermes-mailthreads"
+    install = next(c for c in incus.calls if f"hermes plugins install {url}" in c)
+    assert f"--ref {pin} " in install and "--no-enable" in install
+    assert not incus.ran("config set plugins.enabled")   # no email gateway yet
     # without the model lock, it starts on its Hermes's default for its provider, not the server's model
     for setting in ("model.provider openai-codex", "model.default gpt-6-sol", "agent.reasoning_effort high"):
         assert incus.ran(f"hermes config set {setting}")

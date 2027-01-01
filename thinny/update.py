@@ -187,7 +187,8 @@ def install(s: Settings, inst: Instance, tag: str, commit: str) -> None:
     log(f"{inst.name}: Hermes {tag}")
     instances.ensure_system(inst, "thinny update --all")
     # Only new built-ins turn plugins on again: keep what users turned off.
-    instances.install_hermes(s, inst.name, commit, enable=inst.built_ins != render.BUILT_INS)
+    instances.install_hermes(instances.settings_for(s, inst), inst.name, commit,
+                             enable=inst.built_ins != render.BUILT_INS)
     if inst.pbx or inst.remote_pbx:
         instances.ensure_phone_client(inst.name, remote=bool(inst.remote_pbx))
 
