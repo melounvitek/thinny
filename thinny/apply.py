@@ -52,9 +52,6 @@ def apply(s: Settings) -> None:
         instances.hide_update_offer(inst.name)
         inst.url = instances.url_for(s, inst)
         instances.configure_webapp(s, inst)  # remembers the restart when it changes something
-        if inst.redesign != s.redesign:   # until it changes, what its users switch to stays
-            instances.set_redesign(s, inst)
-            reg.save()   # should a later instance fail
     reg.save()
     host.reconcile_access(s, reg)
     instances.restart_all(s, [], reg)

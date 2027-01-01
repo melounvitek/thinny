@@ -266,10 +266,9 @@ and all other tools.
 
 Applying restarts gateways one by one where needed. `policy.language`, `port_range` and the
 `[webapp]` look apply only to instances added afterwards; `webapp.frontend` is what `instance add`
-suggests. `webapp.redesign` reaches every instance, and when it changes, it replaces what users chose in
-Settings → Appearance. A new `language_pack` reaches existing
-instances with their next Hermes update. `model_provider` and `model` count only with the model
-lock, which needs `model`. Without it, `model_provider` is only the provider `instance add`
+suggests. A new `language_pack` reaches existing instances with their next Hermes update.
+`model_provider` and `model` count only with the model lock, which needs `model`. Without it,
+`model_provider` is only the provider `instance add`
 suggests, `model` is ignored, and `reasoning_effort` is where new instances start; turning the
 lock on removes the models users chose, and turning it off leaves each locked instance on the
 lock's model, for its users to change (as `instance unlock` does).
@@ -295,6 +294,28 @@ root shell, or through sudo by name:
 read -rs THINNY_PURELYMAIL_API_TOKEN && export THINNY_PURELYMAIL_API_TOKEN   # not shown, not in the history
 sudo --preserve-env=THINNY_PURELYMAIL_API_TOKEN thinny doctor
 ```
+
+### Webapp defaults
+
+New Webapps start in the redesigned Simple interface with rotating tips and guided tours off.
+These are starting preferences, not policy. `config apply` no longer pushes `webapp.redesign` to
+existing instances. Moves and restores keep the saved preferences too, including a missing mode
+key (Hermes stores Advanced by deleting it). WebUI has its own settings.
+
+**Upgrading from the old example?** `redesign = false` still starts new Webapps in classic.
+To adopt the new defaults, remove that line or change it to `true` in the existing `[webapp]`
+section with `thinny config edit`. For example:
+
+```toml
+[webapp]
+redesign = true
+interface = "simple"  # or "advanced"
+tips = false
+tours = false
+```
+
+Set `tips` or `tours` to `true` independently to start with that help enabled. On an existing
+Webapp, users can change the look in Settings → Appearance without changing the server config.
 
 ## Instances
 
@@ -440,8 +461,7 @@ thinny instance restart --group sales   # instead of names: resize, login, model
 - `move` takes whole containers over SSH to another server that runs thinny, one at a time, each
   down meanwhile. Everything inside comes along: data, sign-ins, the password, Webapp or WebUI (at
   the new server's WebUI release), the model (unless the new server's model lock pins it),
-  language, look and limits (with no choice of the redesigned or classic Webapp stored, it gets the new
-  server's `webapp.redesign`); its own `lock` or `unlock` does not: it follows the new server's
+  language, look and limits; its own `lock` or `unlock` does not: it follows the new server's
   `policy.model_lock`. The new server gives it its own port, address, policy and packages: `lan`,
   `tailscale` and `local` instances get a new address; for `url` ones, point your DNS or tunnel at
   the new server. The old copy stays here, disabled.
@@ -1306,8 +1326,7 @@ thinny backup restore alice --from 2026-11-18T03:00:12   # a run from thinny bac
 
 - Only an active instance: it stops `alice`, backs up its state then (`before-restore.alice.<time>`,
   kept 30 days; `--from` takes it back), replaces its container with the backup's and finishes it
-  like a [moved](#instances) instance, at the server's Hermes release (and its `webapp.redesign`, with no
-  choice of the redesigned or classic Webapp stored).
+  like a [moved](#instances) instance, at the server's Hermes release.
 - The restore brings back the instance's saved data, password, sign-ins and user settings. A sign-in
   renewed since may need `thinny instance login alice` again.
 - It refuses a backup from a newer Hermes release than the server's, and runs only when no update is
