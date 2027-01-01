@@ -200,12 +200,16 @@ def ui_preferences(s: Settings) -> dict[str, str]:
     prefs = {
         "hermes-desktop-mode-v1": s.theme,
         "hermes.desktop.chat-text-scale.v1": str(s.text_scale),
-        "hermes.desktop.interfaceMode.v1": s.interface,
+        "hermes.desktop.agentShell.v1": str(s.redesign).lower(),
+        "hermes.desktop.tips.rotation.v1": str(s.tips).lower(),
+        "hermes.desktop.tours.v1": str(s.tours).lower(),
         "hermes.desktop.panesFlipped": "false",
         "hermes.desktop.showAllProfiles": "false",
         "hermes.desktop.model-presets": json.dumps(
             {key(s.model): {"effort": s.reasoning_effort, "serviceTier": "normal", "fast": False}}),
     }
+    if s.interface == "simple":   # Hermes stores Advanced by removing this key
+        prefs["hermes.desktop.interfaceMode.v1"] = "simple"
     if s.model_lock:  # the model picker shows the allowed models only
         allowed = [key(m) for m in s.allowed_models]
         prefs["hermes.desktop.visible-models"] = json.dumps(allowed)

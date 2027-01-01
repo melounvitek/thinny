@@ -23,6 +23,7 @@ def policies(monkeypatch):
     monkeypatch.setattr(instances, "container_state", lambda name: "RUNNING")
     monkeypatch.setattr(instances, "ensure_device", lambda *a: None)
     monkeypatch.setattr(instances, "hide_update_offer", lambda name: None)
+    monkeypatch.setattr(instances, "install_minimal", lambda name: None)
     monkeypatch.setattr(instances, "devices", lambda name: {})
     monkeypatch.setattr(host, "write_policy", lambda s, name: written.append(name))
     return written
@@ -40,7 +41,6 @@ def test_a_policy_change_restarts_every_instance_even_after_a_failed_apply(tmp_p
     monkeypatch.setattr(instances, "ensure_trace", lambda name: None)
     monkeypatch.setattr(instances, "url_for", lambda s, inst: inst.url)
     monkeypatch.setattr(instances, "configure_webapp", lambda s, inst: False)
-    monkeypatch.setattr(instances, "set_redesign", lambda s, inst: None)
     restarted = []
     monkeypatch.setattr(instances, "_gateway_up", lambda s, inst: restarted.append(inst.name))
 
@@ -72,7 +72,6 @@ def test_turning_the_model_lock_on_first_removes_the_model_instances_started_wit
     monkeypatch.setattr(instances, "ensure_trace", lambda name: None)
     monkeypatch.setattr(instances, "url_for", lambda s, inst: inst.url)
     monkeypatch.setattr(instances, "configure_webapp", lambda s, inst: False)
-    monkeypatch.setattr(instances, "set_redesign", lambda s, inst: None)
     monkeypatch.setattr(instances, "_gateway_up", lambda s, inst: None)
     monkeypatch.setattr(host, "policy_current", lambda s, name: False)
     done = policies
@@ -363,36 +362,77 @@ def test_running_instances_get_their_trace(server, incus):
     assert incus.containers["bob"]["devices"] == {}
 
 
-def test_webapp_redesign_reaches_every_instance_and_then_only_when_it_changes(server, incus):
+@pytest.mark.parametrize("legacy", [None, False, True])
+def test_apply_never_replaces_webapp_choices_or_fills_in_missing_keys(server, incus, legacy):
     reg, _ = server
-    reg.instances.update(alice=Instance("alice", 9120, "local", state="active"))   # from before webapp.redesign
-    incus.containers["alice"] = {"state": "RUNNING", "devices": {}}
-    ui = incus.containers["alice"].setdefault("ui", {})
+    reg.instances["alice"] = Instance("alice", 9120, "local", state="active", redesign=legacy)
+    # Advanced has no mode key. Older instances can lack the redesign switch too.
+    prefs = {"hermes.desktop.tips.rotation.v1": "true", "hermes.desktop.tours.v1": "true"}
+    if legacy is not None:
+        prefs["hermes.desktop.agentShell.v1"] = str(legacy).lower()
+    incus.containers["alice"] = {"state": "RUNNING", "devices": {}, "ui": prefs.copy()}
 
-    apply.apply(S)
-    assert ui[instances.REDESIGN] == "false"   # the classic look
-    ui[instances.REDESIGN] = "true"   # its users switch to the redesign
-    apply.apply(S)
-    assert ui[instances.REDESIGN] == "true"
-    ui[instances.REDESIGN] = "false"   # and back
-    apply.apply(dataclasses.replace(S, redesign=True))
-    assert ui[instances.REDESIGN] == "true"
-    apply.apply(S)
-    assert ui[instances.REDESIGN] == "false"
+    for s in (S, dataclasses.replace(S, redesign=False), S):
+        apply.apply(s)
+        assert incus.containers["alice"]["ui"] == prefs
 
 
-def test_an_apply_that_fails_on_one_instance_remembers_the_webapp_looks_it_set(server, incus, monkeypatch):
-    """So the next apply leaves what their users switched to since."""
+def test_apply_upgrades_only_managed_unchanged_webapp_plugins(server, incus, tmp_path, monkeypatch):
+    reg, restarted = server
+    instances.add(S, reg, "alice", "local")
+    plugin = incus.homes / "alice/.hermes/desktop-plugins/thinny-minimal/plugin.js"
+    original = plugin.stat()
+    restarted.clear()
+    apply.apply(S)
+    assert plugin.stat().st_mtime_ns == original.st_mtime_ns
+
+    package = tmp_path / "package"
+    package.mkdir()
+    (package / "install.sh").write_bytes((host.FILES / "thinny-minimal/install.sh").read_bytes())
+    (package / "plugin.js").write_text("// next release\n")
+    monkeypatch.setattr(instances, "MINIMAL_FILES", package)
+    apply.apply(S)
+    assert plugin.read_text() == "// next release\n"
+    assert not restarted
+
+    plugin.write_text("// my changes\n")
+    apply.apply(S)
+    assert plugin.read_text() == "// my changes\n"
+    plugin.unlink()
+    apply.apply(S)
+    assert not plugin.exists()
+
+
+@pytest.mark.parametrize("collision", ["directory", "file", "symlink"])
+def test_add_and_apply_leave_unmanaged_plugin_paths_alone(server, incus, collision):
     reg, _ = server
-    reg.instances.update(alice=Instance("alice", 9120, "local", state="active"),
-                         bob=Instance("bob", 9121, "local", state="active"))
+    root = incus.homes / "alice/.hermes/desktop-plugins"
+    root.mkdir(parents=True)
+    folder = root / "thinny-minimal"
+    if collision == "symlink":
+        target = incus.homes / "elsewhere"
+        target.mkdir()
+        folder.symlink_to(target)
+    else:
+        folder.mkdir()
+    plugin = folder / "plugin.js"
+    if collision == "file":
+        plugin.write_text("// unmanaged")
+    instances.add(S, reg, "alice", "local")
+    apply.apply(S)
+    assert list(folder.iterdir()) == ([plugin] if collision == "file" else [])
+    if collision == "file":
+        assert plugin.read_text() == "// unmanaged"
+
+
+def test_apply_does_not_install_on_old_instances_or_manage_webui(server, incus):
+    reg, _ = server
+    reg.instances["alice"] = Instance("alice", 9120, "local", state="active")
     incus.containers["alice"] = {"state": "RUNNING", "devices": {}}
-    incus.containers["bob"] = {"state": "STOPPED", "devices": {}}   # its Hermes does not answer
-    saved = []
-    monkeypatch.setattr(Registry, "save", lambda self, path=None: saved.append(self.get("alice").redesign))
-    with pytest.raises(CommandError):
-        apply.apply(S)
-    assert saved == [False]
+    instances.add(S, reg, "bob", "local", frontend="webui")
+    apply.apply(S)
+    assert not (incus.homes / "alice/.hermes/desktop-plugins").exists()
+    assert not any("thinny-minimal" in c and "runuser -u bob" in c for c in incus.calls)
 
 
 def test_mailboxes_from_before_get_the_email_client(server, incus):

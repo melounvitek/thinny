@@ -230,6 +230,12 @@ class Incus:
             return c.get("arch", "x86_64") + "\n", 0
         if cmd[:2] == [instances.HIMALAYA_BIN, "--version"]:   # its first line, as the real one prints it
             return (f"himalaya {c['himalaya']} +imap +smtp\n", 0) if c.get("himalaya") else ("", 127)
+        if cmd[:2] == ["sh", "-c"] and "thinny-minimal" in cmd:   # run the installer in a temporary guest home
+            assert cmd[4] == f"/home/{user}/.hermes"   # as the instance account
+            home = self.homes / user / ".hermes"
+            home.mkdir(parents=True, exist_ok=True)
+            res = subprocess.run([*cmd[:4], home, *cmd[5:]], input=input, text=True, capture_output=True)
+            return res.stdout, res.returncode
         if cmd[:2] == ["sh", "-c"] and cmd[-1] == "/usr/local/lib/tinyasr":
             c["tinyasr"] = input
             return "", 0
@@ -296,10 +302,8 @@ class Incus:
             return res.stdout, res.returncode
         elif cmd[:2] == ["sh", "-c"] and instances.WEBAPP_STATUS in cmd:
             return c.get("webapp_status", "serving\n"), 0
-        elif cmd[:2] == ["sh", "-c"] and instances.WRITE_UI in cmd:   # its ui-preferences.json, merged per key
-            values, seed = json.loads(input)
-            ui = c.setdefault("ui", {})
-            ui.update({k: v for k, v in values.items() if not (seed and k in ui)})
+        elif cmd[:2] == ["sh", "-c"] and instances.WRITE_UI in cmd:
+            c.setdefault("ui", json.loads(input))
         elif cmd[:2] == ["sh", "-c"] and proxy.PROVIDER_STATE in cmd:
             own = c.get("hermes_config", {})
             config = {"custom_providers": own.get("custom_providers", [])}
@@ -338,6 +342,7 @@ PINS = {"hermes-lang-cs": "1" * 40, "claude-subscription-directsdk": "2" * 40}  
 @pytest.fixture
 def incus(tmp_path, monkeypatch):
     fake = Incus()
+    fake.homes = tmp_path / "homes"
     for module in (system, instances):
         monkeypatch.setattr(module, "run", fake.run)
     monkeypatch.setattr(system, "run_bytes", fake.run_bytes)
@@ -955,13 +960,54 @@ def get_provider_profile(slug):
         instances.hermes_default_model("alice", "nous")
 
 
-@pytest.mark.parametrize("redesign, value", [(False, "false"), (True, "true")])
-def test_a_new_instance_starts_with_the_webapp_look_webapp_redesign_sets(incus, redesign, value):
-    reg = Registry()
-    instances.add(dataclasses.replace(S, redesign=redesign), reg, "alice", "local")
-    assert incus.containers["alice"]["ui"][instances.REDESIGN] == value
-    assert incus.containers["alice"]["ui"]["hermes-desktop-mode-v1"] == "light"   # with the rest of its look
-    assert reg.get("alice").redesign is redesign   # so apply leaves it to its users until the setting changes
+def test_a_new_webapp_starts_in_redesigned_simple_mode_without_tips_or_tours(incus):
+    instances.add(S, Registry(), "alice", "local")
+    ui = incus.containers["alice"]["ui"]
+    assert ui["hermes-desktop-mode-v1"] == "light"
+    assert ui["hermes.desktop.agentShell.v1"] == "true"
+    assert ui["hermes.desktop.interfaceMode.v1"] == "simple"
+    assert ui["hermes.desktop.tips.rotation.v1"] == ui["hermes.desktop.tours.v1"] == "false"
+    assert not any("globalNav" in key for key in ui)   # browser-local
+
+
+def test_a_new_webapp_gets_the_packaged_minimal_plugin_before_its_first_start(incus):
+    instances.add(S, Registry(), "alice", "local")
+    plugin = incus.homes / "alice/.hermes/desktop-plugins/thinny-minimal/plugin.js"
+    assert plugin.read_bytes() == (host.FILES / "thinny-minimal/plugin.js").read_bytes()
+    assert incus.where("thinny-minimal") < incus.where("hermes gateway install")
+
+
+def test_minimal_can_be_disabled_independently_of_the_new_webapp_look(incus):
+    s = settings.parse('[access]\ndefault = "local"\n[webapp]\nminimal = false\n')
+    instances.add(s, Registry(), "alice", "local")
+    assert not incus.ran("thinny-minimal")
+    assert incus.containers["alice"]["ui"]["hermes.desktop.agentShell.v1"] == "true"
+
+
+def test_a_new_webapp_respects_explicit_look_and_help_settings(incus):
+    s = settings.parse('[access]\ndefault = "local"\n[webapp]\nredesign = false\ninterface = "advanced"\n'
+                       'tips = true\ntours = true\n')
+    instances.add(s, Registry(), "alice", "local")
+    ui = incus.containers["alice"]["ui"]
+    assert ui["hermes.desktop.agentShell.v1"] == "false"
+    assert "hermes.desktop.interfaceMode.v1" not in ui
+    assert ui["hermes.desktop.tips.rotation.v1"] == ui["hermes.desktop.tours.v1"] == "true"
+
+
+def test_a_resumed_add_leaves_even_an_empty_preference_store_in_advanced_mode(tmp_path, monkeypatch):
+    cli = tmp_path / "hermes-agent/hermes_cli"
+    cli.mkdir(parents=True)
+    (cli / "ui_preferences.py").write_text('''
+def store_path(home):
+    return home / "ui-preferences.json"
+
+def write_preferences(values, *, seed, path):
+    raise AssertionError("must not seed an existing store")
+''')
+    (tmp_path / "ui-preferences.json").write_text('{"values": {}}')
+    monkeypatch.setattr(instances, "hermes_python", lambda name, script, input: subprocess.run(
+        [sys.executable, "-I", "-c", script, tmp_path], check=True, input=input, text=True))
+    instances.write_ui("alice", render.ui_preferences(S))
 
 
 @pytest.mark.parametrize("token, step", [("", False), ("1000:" + "M" * 35, True)])
@@ -1783,6 +1829,7 @@ def test_a_new_instance_can_open_webui_instead_of_the_webapp(incus, capsys):
     instances.add(dataclasses.replace(S, language="cs"), reg, "alice", "local", frontend="webui")
     alice = incus.containers["alice"]
     assert reg.get("alice").frontend == "webui"
+    assert "ui" not in alice and not incus.ran("thinny-minimal")
     # at the WebUI release the instances that use it run
     assert incus.ran("/home/alice/hermes-webui https://github.com/nesquena/hermes-webui beef")
     # on the instance's port in place of the Webapp, which stays off

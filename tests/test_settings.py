@@ -44,6 +44,9 @@ def test_example_parses_once_filled_in():
     assert s.container_memory_mb == defaults.container_memory_mb == 4096
     assert s.container_update_memory_mb == defaults.container_update_memory_mb == 6144
     assert s.port_range == (9120, 9199)
+    for config in (s, defaults):
+        assert config.redesign and config.minimal and config.interface == "simple"
+        assert not config.tips and not config.tours
     assert (s.dashboard_enabled, s.dashboard_access, s.dashboard_port, s.dashboard_subscription_usage) == \
         (False, "local", 9200, False)
 
@@ -77,6 +80,7 @@ def test_model_lock_is_off_by_default_and_then_needs_no_model():
     ({"hermes__update_time": "3:00"}, "HH:MM"),
     ({"access__default": "vpn"}, "access.default"),
     ({"webapp__frontend": "open-webui"}, "webapp.frontend must be webapp or webui"),
+    ({"webapp__minimal": "no"}, "minimal must be bool"),
     ({"network__blocked_networks": ["office"]}, "not a network"),
     ({"policy__approvals": "auto"}, "off, smart or manual"),
     ({"policy__approvals": False}, "approvals must be str"),

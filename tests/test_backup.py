@@ -872,12 +872,16 @@ def test_restore_rotates_inference_key(server, nas, shared, incus):
 
 
 def test_a_restore_takes_the_run_named(server, nas, incus):
+    incus.containers["alice"]["ui"] = {"hermes.desktop.tips.rotation.v1": "true"}
     backup.create(S, server)
     [first] = runs(nas)
+    incus.containers["alice"]["ui"]["hermes.desktop.interfaceMode.v1"] = "simple"
     incus.containers["alice"]["files"]["/home/x/.hermes/state.db"] = "alice's chats of the next day"
     backup.create(S, server)
     backup.restore(S, server, "alice", first)
     assert chats(incus, "alice") == "alice's chats"
+    assert incus.containers["alice"]["ui"] == {"hermes.desktop.tips.rotation.v1": "true"}   # Advanced
+    assert not incus.ran("thinny-minimal")
     with pytest.raises(CommandError, match="no backup 2026-11-01T03:00:00 of alice"):
         backup.restore(S, server, "alice", "2026-11-01T03:00:00")
     with pytest.raises(CommandError, match="no backup of dave"):

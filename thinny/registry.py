@@ -44,7 +44,7 @@ class Instance:
     proxy_override: bool | None = None   # True: enrolled, False: excluded, None: follow cli_proxy_api.access
     proxy_key: str = field(default="", repr=False)   # only for this instance's inference gate
     shared_pbx: bool = False        # skip local telephony packages, even before connecting or after disconnecting
-    redesign: bool | None = None    # the webapp.redesign thinny last set in its Webapp; None: none yet
+    redesign: bool | None = None    # old registries recorded the last webapp.redesign applied; no longer used
     remote_pbx: dict = field(default_factory=dict)   # client of another server; credentials stay in the guest
 
 
