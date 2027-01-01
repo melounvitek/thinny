@@ -300,7 +300,9 @@ sudo --preserve-env=THINNY_PURELYMAIL_API_TOKEN thinny doctor
 New Webapps start in the redesigned Simple interface with rotating tips and guided tours off.
 These are starting preferences, not policy. `config apply` no longer pushes `webapp.redesign` to
 existing instances. Moves and restores keep the saved preferences too, including a missing mode
-key (Hermes stores Advanced by deleting it). WebUI has its own settings.
+key (Hermes stores Advanced by deleting it). WebUI has its own settings. Switching an existing
+instance from WebUI to Webapp uses its saved Webapp preferences or, if none, Hermes's defaults.
+The switch doesn't install Thinny Minimal.
 
 **Upgrading from the old example?** `redesign = false` still starts new Webapps in classic.
 To adopt the new defaults, remove that line or change it to `true` in the existing `[webapp]`
@@ -329,10 +331,21 @@ resizable; thinny can't seed these browser-local preferences.
   a matching `.thinny.sha256` marker; it doesn't adopt, reinstall or overwrite edited copies.
 - To roll back on one instance, as its account move `~/.hermes/desktop-plugins/thinny-minimal`
   outside `desktop-plugins` and reload the page. Put it back to re-enable it.
-- To opt an older Webapp in manually, copy `/usr/local/lib/thinny/files/thinny-minimal/plugin.js`
-  from the server into a **new** `~/.hermes/desktop-plugins/thinny-minimal/` directory as the
-  instance account and reload. This copy is yours to update. The plugin targets Hermes v1.1.2;
-  check the controls after Hermes upgrades.
+- To opt an older Webapp in manually, run this on the server for `alice`, then reload the page.
+  It refuses an existing plugin directory. This copy is yours to update. The plugin targets
+  Hermes v1.1.2; check the controls after Hermes upgrades.
+
+```sh
+sudo incus exec alice -- runuser -l alice -c '
+  set -eu
+  umask 077
+  cd ~/.hermes
+  test ! -L desktop-plugins
+  mkdir -p desktop-plugins
+  mkdir desktop-plugins/thinny-minimal
+  cat > desktop-plugins/thinny-minimal/plugin.js
+' < /usr/local/lib/thinny/files/thinny-minimal/plugin.js
+```
 
 ## Instances
 

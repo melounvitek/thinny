@@ -36,7 +36,7 @@ theme = "light"                 # light | dark, for new instances
 text_scale = 125                # chat text size in %
 # Starting preferences for new Webapps only; config apply leaves existing choices alone.
 interface = "simple"            # simple | advanced
-redesign = true                 # false for classic; remove an old false to adopt the new default
+redesign = true                 # false for the classic look
 minimal = true                  # install Thinny Minimal for redesigned Simple mode; false for stock controls
 tips = false                    # rotating tips
 tours = false                   # guided tours
