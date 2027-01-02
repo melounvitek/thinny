@@ -23,7 +23,7 @@ def policies(monkeypatch):
     monkeypatch.setattr(instances, "container_state", lambda name: "RUNNING")
     monkeypatch.setattr(instances, "ensure_device", lambda *a: None)
     monkeypatch.setattr(instances, "hide_update_offer", lambda name: None)
-    monkeypatch.setattr(instances, "install_minimal", lambda name: None)
+    monkeypatch.setattr(instances, "install_minimal", lambda s, inst: None)
     monkeypatch.setattr(instances, "devices", lambda name: {})
     monkeypatch.setattr(host, "write_policy", lambda s, name: written.append(name))
     return written
@@ -391,6 +391,8 @@ def test_apply_upgrades_only_managed_unchanged_webapp_plugins(server, incus, tmp
     (package / "install.sh").write_bytes((host.FILES / "thinny-minimal/install.sh").read_bytes())
     (package / "plugin.js").write_text("// next release\n")
     monkeypatch.setattr(instances, "MINIMAL_FILES", package)
+    apply.apply(dataclasses.replace(S, minimal=False))
+    assert plugin.stat().st_mtime_ns == original.st_mtime_ns
     apply.apply(S)
     assert plugin.read_text() == "// next release\n"
     assert not restarted
@@ -401,6 +403,23 @@ def test_apply_upgrades_only_managed_unchanged_webapp_plugins(server, incus, tmp
     plugin.unlink()
     apply.apply(S)
     assert not plugin.exists()
+    plugin.parent.rename(tmp_path / "saved-plugin")
+    apply.apply(S)
+    assert not plugin.parent.exists()   # moving the entire directory out is a rollback too
+
+
+def test_apply_remembers_a_plugin_installed_before_the_rollout_even_after_rollback(server, incus, tmp_path):
+    reg, _ = server
+    reg.instances["alice"] = Instance("alice", 9120, "local", state="active")
+    incus.containers["alice"] = {"state": "RUNNING", "devices": {}}
+    folder = incus.homes / "alice/.hermes/desktop-plugins/thinny-minimal"
+    folder.mkdir(parents=True)
+    (folder / "plugin.js").write_bytes((host.FILES / "thinny-minimal/plugin.js").read_bytes())
+    (folder / ".thinny.sha256").write_bytes(subprocess.check_output(["sha256sum", "plugin.js"], cwd=folder))
+    apply.apply(S)
+    folder.rename(tmp_path / "saved-plugin")
+    apply.apply(S)
+    assert not folder.exists()
 
 
 @pytest.mark.parametrize("collision", ["directory", "file", "symlink"])
@@ -425,13 +444,38 @@ def test_add_and_apply_leave_unmanaged_plugin_paths_alone(server, incus, collisi
         assert plugin.read_text() == "// unmanaged"
 
 
-def test_apply_does_not_install_on_old_instances_or_manage_webui(server, incus):
+@pytest.mark.parametrize("mode, redesign", [("simple", "true"), (None, "true"), ("simple", "false")])
+def test_setup_installs_minimal_on_existing_webapps_without_touching_preferences(server, incus, mode, redesign):
+    reg, _ = server
+    reg.instances["alice"] = Instance("alice", 9120, "local", state="active", moved=True)
+    incus.containers["alice"] = {"state": "RUNNING", "devices": {}}
+    home = incus.homes / "alice/.hermes"
+    home.mkdir(parents=True)
+    prefs = {"hermes.desktop.agentShell.v1": redesign, "hermes.desktop.tips.rotation.v1": "true"}
+    if mode:
+        prefs["hermes.desktop.interfaceMode.v1"] = mode
+    store = home / "ui-preferences.json"
+    saved = json.dumps({"revision": 17, "values": prefs})
+    store.write_text(saved)
+    plugin = home / "desktop-plugins/thinny-minimal/plugin.js"
+
+    apply.setup(S)   # install.sh runs setup on a new thinny commit
+    assert plugin.read_bytes() == (host.FILES / "thinny-minimal/plugin.js").read_bytes()
+    original = plugin.stat().st_mtime_ns
+    apply.apply(S)
+    assert plugin.stat().st_mtime_ns == original
+    assert store.read_text() == saved and not incus.ran(instances.WRITE_UI)
+
+
+def test_apply_respects_minimal_opt_out_and_skips_webui(server, incus):
     reg, _ = server
     reg.instances["alice"] = Instance("alice", 9120, "local", state="active")
     incus.containers["alice"] = {"state": "RUNNING", "devices": {}}
     instances.add(S, reg, "bob", "local", frontend="webui")
+    apply.apply(dataclasses.replace(S, minimal=False))
+    assert not incus.ran("thinny-minimal")
     apply.apply(S)
-    assert not (incus.homes / "alice/.hermes/desktop-plugins").exists()
+    assert (incus.homes / "alice/.hermes/desktop-plugins/thinny-minimal/plugin.js").is_file()
     assert not any("thinny-minimal" in c and "runuser -u bob" in c for c in incus.calls)
 
 

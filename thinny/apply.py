@@ -52,8 +52,7 @@ def apply(s: Settings) -> None:
         instances.hide_update_offer(inst.name)
         inst.url = instances.url_for(s, inst)
         instances.configure_webapp(s, inst)  # remembers the restart when it changes something
-        if inst.frontend == "webapp":
-            instances.install_minimal(inst.name)
+        instances.install_minimal(s, inst)
     reg.save()
     host.reconcile_access(s, reg)
     instances.restart_all(s, [], reg)
