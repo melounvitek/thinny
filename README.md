@@ -265,8 +265,9 @@ from the old template. Set it to `"off"` to skip approvals for unattended `brows
 and all other tools.
 
 Applying restarts gateways one by one where needed. `policy.language`, `port_range` and the
-`[webapp]` look apply only to instances added afterwards; `webapp.frontend` is what `instance add`
-suggests. A new `language_pack` reaches existing instances with their next Hermes update.
+`[webapp]` starting preferences apply only to instances added afterwards; `webapp.frontend` is what
+`instance add` suggests. The [Minimal plugin](#webapp-defaults) also goes to existing Webapps.
+A new `language_pack` reaches existing instances with their next Hermes update.
 `model_provider` and `model` count only with the model lock, which needs `model`. Without it,
 `model_provider` is only the provider `instance add` suggests, `model` is ignored, and
 `reasoning_effort` is where new instances start; turning the
@@ -302,7 +303,7 @@ These are starting preferences, not policy. `config apply` no longer pushes `web
 existing instances. Moves and restores keep the saved preferences too, including a missing mode
 key (Hermes stores Advanced by deleting it). WebUI has its own settings. Switching an existing
 instance from WebUI to Webapp uses its saved Webapp preferences or, if none, Hermes's defaults.
-The switch doesn't install Thinny Minimal.
+The next apply or automatic update picks up the Webapp for Thinny Minimal.
 
 **Upgrading from the old example?** `redesign = false` still starts new Webapps in classic.
 To adopt the new defaults, remove that line or change it to `true` in the existing `[webapp]`
@@ -326,26 +327,23 @@ to Advanced or classic restores the standard controls immediately. The navigatio
 Hermes's native 80 px only if the browser has no saved width or collapse choice. It stays
 resizable; thinny can't seed these browser-local preferences.
 
-- Set `minimal = false` to skip installing the plugin on **new** Webapps. This doesn't change
-  the other defaults or uninstall a plugin. `config apply` only upgrades unchanged copies with
-  a matching `.thinny.sha256` marker; it doesn't adopt, reinstall or overwrite edited copies.
-- To roll back on one instance, as its account move `~/.hermes/desktop-plugins/thinny-minimal`
-  outside `desktop-plugins` and reload the page. Put it back to re-enable it.
-- To opt an older Webapp in manually, run this on the server for `alice`, then reload the page.
-  It refuses an existing plugin directory. This copy is yours to update. The plugin targets
-  Hermes v1.1.2; check the controls after Hermes upgrades.
+**Rollout to existing Webapps:** `minimal = true` (the default, even with `redesign = false`)
+installs the plugin on new Webapps and on active Webapps at `thinny config apply` or the next
+[automatic update](#updates). No new Hermes release is needed. Reload an open page to pick it up.
+The plugin stays inactive in classic and Advanced; users can switch to redesigned Simple later.
+Thinny doesn't change existing preferences or turn a disabled plugin back on. WebUI is skipped.
+The plugin targets Hermes v1.1.2; check the controls after Hermes upgrades.
 
-```sh
-sudo incus exec alice -- runuser -l alice -c '
-  set -eu
-  umask 077
-  cd ~/.hermes
-  test ! -L desktop-plugins
-  mkdir -p desktop-plugins
-  mkdir desktop-plugins/thinny-minimal
-  cat > desktop-plugins/thinny-minimal/plugin.js
-' < /usr/local/lib/thinny/files/thinny-minimal/plugin.js
-```
+- **Server opt-out:** set `minimal = false` under `[webapp]` to skip installs and upgrades.
+  This doesn't remove existing copies. Thinny upgrades only unmodified copies with their matching
+  `.thinny.sha256`. It leaves manually installed plugins and occupied directories alone.
+- **One Webapp:** to opt out before installation, run `touch ~/.hermes/.thinny-minimal-installed`
+  as the instance account. Do this before upgrading if you previously moved the whole plugin
+  directory away: older versions left no record to distinguish that from a first install.
+- **Rollback:** as the instance account, move `~/.hermes/desktop-plugins/thinny-minimal` outside
+  `desktop-plugins` and reload. Leave `~/.hermes/.thinny-minimal-installed` in place so thinny
+  remembers the removal. To re-enable, put the directory back, or remove that marker with the
+  directory absent and run `thinny config apply`.
 
 ## Instances
 
@@ -1160,7 +1158,8 @@ Every night at `hermes.update_time`, after the [backup](#backups) when it is on,
    instance), which do not wait for a new release. By default it updates one instance at a time
    and stops at the first failure; the next run finishes the job.
 3. Does the same for WebUI's stable releases, on the instances that use it. WebUI restarts
-   with every gateway restart, which a new Hermes needs.
+   with every gateway restart, which a new Hermes needs. Then checks [Thinny Minimal](#webapp-defaults)
+   on active Webapps, even if thinny and Hermes were already up to date.
 4. Whatever came of steps 2 and 3, updates Claude Code and deletes the scheduled jobs' sessions
    older than 30 days in the active instances (Hermes's own retention, 90 days by default, still
    applies to the rest).

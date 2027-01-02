@@ -29,6 +29,7 @@ class Server:
         self.webui_release, self.webui_commits, self.webui_age, self.w3_age = ("w1", "d1"), {"bob": "d1"}, 72, None
         self.broken = set()
         self.stops_after_checkout = set()   # their installer moves the checkout, then fails
+        self.minimal = []   # Thinny Minimal installs
         self.claude, self.claude_broken = [], set()   # Claude Code updates
         self.pruned, self.prune_broken = [], set()   # deletions of old cron sessions
 
@@ -56,6 +57,9 @@ class Server:
         return True
 
     def as_user(self, name, cmd, **kw):
+        if "thinny-minimal" in cmd:
+            self.minimal.append(name)
+            return
         if cmd[0] == "hermes":
             assert cmd == ["hermes", "sessions", "prune", "--source", "cron", "--older-than", "30", "--yes"]
             done, broken = self.pruned, self.prune_broken
@@ -97,6 +101,7 @@ def server(tmp_path, monkeypatch):
     monkeypatch.setattr(instances, "ensure_account", lambda name, docker: srv.calls.append(f"account {name}"))
     monkeypatch.setattr(instances, "_gateway_up", srv.restart)
     monkeypatch.setattr(update, "as_user", srv.as_user)
+    monkeypatch.setattr(instances, "as_user", srv.as_user)
     monkeypatch.setattr(Registry, "save", lambda self, path=None: None)
     return srv
 
@@ -124,6 +129,26 @@ def test_only_a_due_release_is_installed(server, release, age, auto_update, kw, 
     assert (status["result"], status["detail"]) == (result, detail)
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", status["time"])
     assert ("install alice c2" in server.calls) == (result == "ok")
+
+
+@pytest.mark.parametrize("release", [("v1", "c1"), ("v2", "c2")])
+def test_nightly_installs_minimal_only_on_active_webapps_even_without_a_new_release(server, release):
+    server.release = release
+    reg = registry()
+    reg.get("bob").frontend = "webui"
+    reg.instances["dave"] = Instance("dave", 9123, "lan", state="disabled")
+    assert update.run(S, reg) == 0
+    assert server.minimal == ["alice"]
+
+
+def test_minimal_respects_update_and_site_opt_outs(server):
+    assert update.run(S, registry(), dry_run=True, manual=True) == 0
+    off = dataclasses.replace(S, auto_update=False)
+    assert update.run(off, registry()) == 0
+    assert update.run(dataclasses.replace(S, minimal=False), registry()) == 0
+    assert not server.minimal
+    assert update.run(off, registry(), manual=True) == 0
+    assert server.minimal == ["alice", "bob"]
 
 
 @pytest.mark.parametrize("webui_age, auto_update, kw, result, detail", [
