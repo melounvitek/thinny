@@ -59,11 +59,14 @@ def test_private_registry_keeps_routes_and_ownership_not_in_repr(tmp_path):
     reg.pbx_id = "owned"
     inst = reg.add("alice", "local", S.port_range)
     inst.pbx = {"token": "test-secret"}
+    inst.pbx_profiles["qwen"] = {"token": "profile-secret"}
+    inst.pbx_excluded = ["work"]
     path = tmp_path / "instances.json"
     reg.save(path)
     loaded = Registry.load(path)
     assert loaded.pbx_id == "owned" and loaded.get("alice").pbx == inst.pbx
-    assert "test-secret" not in repr(loaded.get("alice"))
+    assert loaded.get("alice").pbx_profiles == inst.pbx_profiles and loaded.get("alice").pbx_excluded == ["work"]
+    assert "secret" not in repr(loaded.get("alice"))
     assert path.stat().st_mode & 0o777 == 0o600
 
 
@@ -185,6 +188,11 @@ def test_deployment_uses_the_installer_and_starts_only_after_check(tmp_path, mon
         assert (home / path).stat().st_mode & 0o777 == 0o600
     assert "User=pbx" in pbx_guest.UNIT.read_text() and "UMask=0077" in pbx_guest.UNIT.read_text()
     data["tokens"]["PBX_TOKEN_alice"] = "b" * 64
+    with monkeypatch.context() as patch:
+        patch.setattr(pbx_guest.subprocess, "check_output", lambda cmd, **kw: "2 active channels\n" if cmd[0] == "docker" else revision)
+        with pytest.raises(RuntimeError, match="busy"):
+            pbx_guest.configure(data | {"automatic": True, "sip": None})
+        assert (home / "tokens.env").read_text() == "PBX_TOKEN_alice=" + "a" * 64 + "\n"
     pbx_guest.configure(data)
     assert "systemctl restart hermes-3310-pbx" in calls and not any("install-asterisk" in c for c in calls)
     # Membership changes must never renew the certificate under other gateways.
@@ -650,6 +658,8 @@ def test_real_3310_config_tls_and_asterisk_render_only(clients, tmp_path, monkey
         monkeypatch.setenv("THINNY_PBX_CALLER_ID", "00")
     pbx.setup(S, reg)
     reg.remotes["jb-hermes"] = {"allowed_callers": ["420777000444"], "menu_label": "Jana", "token": "d" * 64}
+    if menu:
+        reg.get("alice").pbx_profiles["qwen"] = {"token": "f" * 64, "menu_label": "Work"}
     pbx.deploy(reg, deployments[-1]["sip"], deployments[-1]["caller_id"])
     root = Path(os.environ["THINNY_3310_CHECKOUT"]).resolve()
     home = tmp_path / "private"
@@ -697,6 +707,7 @@ write_call_file(Path('preview.call'), 'preview', config.homes['alice'], config.c
     original = (home / "pbx.json").read_text()
     # Check the real keypad policy even on machines without a local Piper model. No speech or call.
     reg.remotes["jb-hermes"]["allowed_callers"] = ["420777000111"]
+    reg.get("alice").pbx_profiles["qwen"] = {"token": "f" * 64, "menu_label": "Work"}
     pbx.deploy(reg)
     shared = json.loads(original) | {"instances": deployments[-1]["instances"], "menu_voice": str(home / "voice.onnx")}
     (home / "shared.json").write_text(json.dumps(shared))
@@ -707,9 +718,11 @@ sys.path.insert(0, sys.argv[1])
 from pbx_config import load_config
 config = load_config(Path('shared.json'))
 choices = ('alice', 'bob-b', 'jb-hermes') if 'bob-b' in config.labels else ('alice', 'jb-hermes')
-assert config.matches('777000111') == choices
+assert config.matches('777000111') == (sys.argv[2], *choices)
+assert config.labels[sys.argv[2]] == 'Work'
 assert 'jb-hermes' not in config.homes and config.labels['jb-hermes'] == 'Jana'
-""", root, tokens=tokens)
+""", root, pbx.route_id("alice", "qwen"), tokens=deployments[-1]["tokens"])
+    reg.get("alice").pbx_profiles.clear()
     reg.remotes["jb-hermes"]["allowed_callers"] = ["420777000444"]
     pbx.deploy(reg)  # route change, not setup
     # The same international number on two instances is valid; a second meaning for its

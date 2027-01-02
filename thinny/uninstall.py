@@ -59,6 +59,9 @@ def run() -> None:
     if (host.SYSTEMD / "thinny-firewall.timer").exists():   # its check would load the table again once it is deleted
         system.run(["systemctl", "disable", "--now", "thinny-firewall.timer"])
         system.run(["systemctl", "stop", "thinny-firewall.service"])   # a check that is running
+    if (host.SYSTEMD / "thinny-pbx-profiles.timer").exists():
+        system.run(["systemctl", "disable", "--now", "thinny-pbx-profiles.timer"])
+        system.run(["systemctl", "stop", "thinny-pbx-profiles.service"])
     had_dashboard = host.dashboard_access() is not None
     dashboard.turn_off()
     if proxy.STATE.exists():
@@ -99,7 +102,8 @@ def run() -> None:
     for pool in instances.pool_sizes():   # also one an add or a move here left without its instance
         system.run(["incus", "storage", "delete", pool])
     for unit in ("thinny-update.service", "thinny-update.timer", "thinny-trace.service", "thinny-firewall.service",
-                 "thinny-firewall.timer", "incus.service.d/thinny.conf"):
+                 "thinny-firewall.timer", "thinny-pbx-profiles.service", "thinny-pbx-profiles.timer",
+                 "incus.service.d/thinny.conf"):
         (host.SYSTEMD / unit).unlink(missing_ok=True)
     with contextlib.suppress(OSError):  # gone, or with the admin's own drop-ins
         (host.SYSTEMD / "incus.service.d").rmdir()

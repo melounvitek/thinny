@@ -73,8 +73,13 @@ def test_units_and_forwarding(commands):
     assert (host.SYSTEMD / "thinny-trace.service").read_text() == render.TRACE_SERVICE
     assert (host.SYSTEMD / "thinny-firewall.service").read_text() == render.FIREWALL_SERVICE
     assert (host.SYSTEMD / "thinny-firewall.timer").read_text() == render.FIREWALL_TIMER
+    service = (host.SYSTEMD / "thinny-pbx-profiles.service").read_text()
+    assert "ExecStart=/usr/local/sbin/thinny pbx-profiles" in service
+    assert "After=network-online.target thinny-pbx-profiles.service" in (host.SYSTEMD / "thinny-update.service").read_text()
+    assert "ExecCondition=" in service and "ActiveState thinny-update.service" in service and "inactive|failed" in service
+    assert "OnUnitInactiveSec=5min" in (host.SYSTEMD / "thinny-pbx-profiles.timer").read_text()
     assert [c for c, _ in calls] == ["systemctl daemon-reload",
-                                     "systemctl enable --now thinny-update.timer thinny-firewall.timer",
+                                     "systemctl enable --now thinny-update.timer thinny-firewall.timer thinny-pbx-profiles.timer",
                                      # restarted: a new thinny may have come with install.sh
                                      "systemctl enable thinny-trace.service", "systemctl restart thinny-trace.service",
                                      f"/usr/lib/systemd/systemd-sysctl {host.SYSCTL_FILE}"]

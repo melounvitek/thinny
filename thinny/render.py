@@ -437,11 +437,37 @@ net.ipv4.ip_forward = 1
 -kernel.apparmor_restrict_unprivileged_userns = 0
 """
 
+PBX_PROFILES_SERVICE = f"""# {HEADER}
+[Unit]
+Description=thinny reconcile local shared phone profiles
+After=incus.service
+
+[Service]
+Type=oneshot
+# The nightly update releases thinny's lock between backup, self-update and rollout.
+ExecCondition=/bin/sh -c 'systemctl show -P ActiveState thinny-update.service | grep -Exq "inactive|failed"'
+ExecStart=/usr/local/sbin/thinny pbx-profiles
+TimeoutStartSec=1h
+"""
+
+PBX_PROFILES_TIMER = f"""# {HEADER}
+[Unit]
+Description=thinny check for Hermes phone profiles
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
+"""
+
 UPDATE_SERVICE = f"""# {HEADER}
 [Unit]
 Description=thinny nightly update
 Wants=network-online.target
-After=network-online.target
+After=network-online.target thinny-pbx-profiles.service
 
 [Service]
 Type=oneshot

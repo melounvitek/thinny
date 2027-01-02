@@ -661,10 +661,10 @@ not whether a gateway has connected: check its log for `phone: connected to shar
 software already there; thinny refuses a local SIP configuration rather than migrating it.
 
 Use international caller numbers without spaces, comma-separated. `+`, `00` and a bare country
-code are equivalent. List each number only once per instance. Odorik can present Czech numbers
+code are equivalent. List each number only once per route. Odorik can present Czech numbers
 without `420`; do not enroll the nine-digit alias as a separate number. The outbound number must
-be one of that instance's callers, digits as dialled (default `00` and the first number). Enter
-`-` for inbound only. 3310 enforces the destination and six outbound attempts per instance per
+be one of that route's callers, digits as dialled (default `00` and the first number). Enter
+`-` for inbound only. 3310 enforces the destination and six outbound attempts per route per
 hour. A broker restart resets the counter; set a provider spending limit too.
 
 **One mobile on several instances.** Give each a distinct public name, including any instance
@@ -683,12 +683,44 @@ as differences. Omitting `--menu-label` keeps the previous name until disconnect
 - Unknown callers are hung up. With one match, the caller goes straight to that gateway's PIN.
   With two to nine matches, 3310 speaks only those names in Czech. Press one key (`1` for `alice`,
   `2` for `bob` above), then enter the selected gateway's PIN separately. Voice cannot select.
-- Keys follow ascending instance IDs, not enrollment order, labels or online status. A timeout,
+- Keys follow ascending PBX IDs, not enrollment order, labels or online status. A timeout,
   invalid key, offline choice or lost connection ends the call without fallback. The provider
   may bill even rejected calls. Outbound calls skip the menu.
 - On the first overlap, thinny installs Piper and NumPy in the PBX and downloads the Czech
   `cs_CZ-jirka-medium` voice there. 3310 renders prompts locally before serving, without a speech
   service or API key. Disjoint caller lists need neither labels nor a PBX voice.
+
+**Local Hermes profiles automatically share the line.** When the default profile is enrolled,
+existing and future profiles on its multiplexed gateway inherit the **same PIN**, allowed numbers
+and outbound destination. For example, create a profile `qwen` with display name Work on `alice`
+above: that mobile now hears **three choices in one menu** (Work, Vítek and Ivet), no submenu.
+Other callers hear only their matches. This does not apply to standalone SIP lines or remote `join`.
+
+**Profile display names are public before the PIN.** Explicit `--menu-label` names on the default
+routes take priority. Missing, invalid or duplicate profile names get a deterministic spoken fallback
+such as `Profil A`, not the private profile ID. Keys can change when choices change. Nine choices
+per caller includes remote gateways. Existing choices keep their places when full; excess profiles
+wait for capacity on every inherited number.
+
+`thinny setup` (also run by the installer) enables `thinny-pbx-profiles.timer`. It checks two minutes
+after boot and five minutes after each run. No command is needed to pick up additions, removals,
+display names or changed phone settings. Use `thinny pbx connect alice` to change the line's numbers
+or PIN. Allow a check interval for propagation. Check `thinny pbx status` and, on errors,
+`journalctl -u thinny-pbx-profiles.service`. Busy or failed checks retry on the next tick.
+The timer defers changes while Asterisk reports active channels. Run `thinny pbx setup` after
+upgrading to install the final in-guest idle check too. There is still a race: a call starting
+between the check and the shared service restart can be interrupted, even on another instance.
+
+```sh
+thinny pbx disconnect alice --profile qwen  # revoke and persist this exception by profile ID
+thinny pbx connect alice --profile qwen     # include again on the next check; no PIN prompt
+```
+
+Thinny installs the pinned phone plugin and writes a **separate random token**, public certificate
+and phone settings under each profile's own `~/.hermes/profiles/<id>/`. It does not copy other
+credentials. Profiles share an account, container and gateway; they are not a security boundary.
+Use regular profile files, not symlinks or an existing independent phone configuration. Parked
+and standalone profiles are not served. Exclusions survive profile recreation and line reconnects.
 
 Among local instances only enrolled NICs can connect to `wss://10.78.1.1:9443/phone`. They verify the PBX's own certificate
 and get separate random tokens, not SIP credentials, AudioSocket access or shared files. The PIN,
@@ -709,8 +741,8 @@ thinny pbx disconnect alice  # revoke route and token; keep the instance and its
   mismatch or upcoming expiry. Unchanged settings do not restart healthy gateways.
 - Keep the host registry (`/var/lib/thinny/instances.json`), PBX home (`/var/lib/hermes-3310-pbx`
   inside `thinny-pbx`), instance `.env` files and backups private. They contain credentials.
-  `instance disable` revokes a **local** route. If the PBX was offline, run `thinny pbx setup` before
-  using it again. Disconnect before moving or restoring one instance;
+  `instance disable` and `pbx disconnect alice` revoke **all** local routes for that instance. If the
+  PBX was offline, run `thinny pbx setup` before using it again. Disconnect before moving or restoring one instance;
   reconnect afterwards. After `backup restore --all`, review the restored enrollments and secrets,
   retire the old PBX, then run `thinny pbx setup` to rebuild it. The PBX container itself is not
   in the backups. Rotate tokens restored from an old backup.

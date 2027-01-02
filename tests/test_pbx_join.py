@@ -350,10 +350,10 @@ def test_a_failed_env_reread_does_not_replace_other_credentials(gateway, invite,
     original = instances._env_lines
     reads = 0
 
-    def lose_file(name):
+    def lose_file(name, profile):
         nonlocal reads
         reads += 1
-        return original(name) if reads == 1 else []
+        return original(name, profile) if reads == 1 else []
 
     with monkeypatch.context() as patch:
         patch.setattr(instances, "_env_lines", lose_file)

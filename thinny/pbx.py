@@ -14,7 +14,7 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
-from . import host, instances, pbx_guest, render, settings, system
+from . import host, instances, pbx_guest, pbx_profiles, render, settings, system
 from .registry import NAME_RE, Instance, Registry, validate_name
 from .render import PBX, PBX_IP, PBX_PORT
 from .settings import Settings
@@ -117,35 +117,72 @@ def unpublish(reg: Registry) -> None:
             system.run(["incus", "config", "device", "remove", PBX, "remote"])
 
 
-def deploy(reg: Registry, sip: dict | None = None, caller_id: str | None = None, *, allow_remote: bool = False) -> str:
-    """The checked server config; only its public certificate comes back."""
+def route_id(name: str, profile: str) -> str:
+    # 3310 limits IDs to 64 characters and folds '-' to '_' in token keys. Uppercase is
+    # outside Thinny's instance/remote namespace. Hash the pair before any normalization.
+    if profile == "default":
+        return name
+    return "P" + hashlib.sha256(f"{name}/{profile}".encode()).hexdigest()[:32]
+
+
+def routing(reg: Registry) -> tuple[dict, dict]:
     routes, tokens, callers = {}, {}, {}
-    locals_ = {i.name: i.pbx for i in reg.current() if i.state == "active" and i.pbx}
-    policies = locals_ | reg.remotes
+    policies = reg.remotes.copy()
+    automatic = {}
+    for inst in reg.current():
+        if inst.state != "active" or not inst.pbx:
+            continue
+        policies[inst.name] = inst.pbx
+        if (inst.pbx_profiles or "profile_label" in inst.pbx) and not inst.pbx.get("menu_label"):
+            automatic[inst.name] = inst.pbx.get("profile_label") or "Výchozí"
+        for profile, entry in inst.pbx_profiles.items():
+            name = route_id(inst.name, profile)
+            if name in policies or name in reg.instances:
+                raise CommandError("shared PBX route ID collision")
+            policies[name] = inst.pbx | entry
+            automatic[name] = entry["menu_label"]
     for name, policy in policies.items():
         routes[name] = {k: policy[k] for k in ("allowed_callers", "home_number") if k in policy}
-        tokens["PBX_TOKEN_" + name.replace("-", "_")] = policy["token"]
+        key = "PBX_TOKEN_" + name.replace("-", "_")
+        if key in tokens:
+            raise CommandError("shared PBX token key collision")
+        tokens[key] = policy["token"]
         for number in policy["allowed_callers"]:
             callers.setdefault(number, []).append(name)
-    # Only send labels for menus. Never infer a name to speak before the caller enters a PIN.
-    for choices in callers.values():
-        if len(choices) == 1:
-            continue
-        if len(choices) > 9:
-            raise CommandError("a caller can choose at most nine instances")
-        labels = set()
-        for name in choices:
-            label = policies[name].get("menu_label")
-            if not label:
-                raise CommandError(f"shared caller: set a public name with thinny pbx connect {name} --menu-label NAME")
-            key = label.casefold().replace("-", " ")
-            if key in labels:
-                raise CommandError("instances sharing a caller need distinct --menu-label names")
-            labels.add(key)
-            routes[name]["menu_label"] = label
+    if any(len(choices) > 9 for choices in callers.values()):
+        raise CommandError("a caller can have at most nine choices")
+    # Reserve explicit public names first. Never speak a private profile ID as a fallback.
+    shared = {name for choices in callers.values() if len(choices) > 1 for name in choices}
+    used = {number: set() for number in callers}
+    for name in sorted(shared, key=lambda n: (n in automatic, n)):
+        numbers = policies[name]["allowed_callers"]
+        taken = set().union(*(used[n] for n in numbers))
+        label = automatic.get(name, policies[name].get("menu_label"))
+        if name in automatic:
+            index = 0
+            while not label or label.casefold().replace("-", " ") in taken:
+                label = "Profil " + chr(65 + index % 26) * (1 + index // 26)
+                index += 1
+        if not label:
+            raise CommandError(f"shared caller: set a public name with thinny pbx connect {name} --menu-label NAME")
+        key = label.casefold().replace("-", " ")
+        if key in taken:
+            raise CommandError("instances sharing a caller need distinct --menu-label names")
+        for number in numbers:
+            used[number].add(key)
+        routes[name]["menu_label"] = label
+    return routes, tokens
+
+
+def deploy(reg: Registry, sip: dict | None = None, caller_id: str | None = None, *, allow_remote: bool = False,
+           automatic: bool = False) -> str:
+    """The checked server config; only its public certificate comes back."""
+    routes, tokens = routing(reg)
     data = {"bind": PBX_IP, "port": PBX_PORT, "instances": routes, "tokens": tokens, "sip": sip, "caller_id": caller_id}
     if allow_remote or reg.remotes:
         data["remote"] = True
+    if automatic:
+        data["automatic"] = True
     # Killing incus exec need not stop an old installer. Serialize guest writes even after host interruption.
     result = in_container(PBX, ["flock", "/run/thinny-pbx.lock", "python3", "-I", INSTALLER],
                           input=json.dumps(data), check=False, timeout=1800)
@@ -252,7 +289,7 @@ def route(previous: dict, phone: dict, menu_label: str | None) -> dict:
     if menu_label is None:
         menu_label = previous.get("menu_label")
     if menu_label is not None:
-        if len(menu_label) > 40 or not all(word.isalpha() for word in re.split("[ -]", menu_label)):
+        if not pbx_profiles.valid_label(menu_label):
             raise CommandError("--menu-label must be 1–40 letters with single spaces or hyphens between words")
         result["menu_label"] = menu_label
     if home := phone["PHONE_HOME_NUMBER"]:
@@ -313,11 +350,16 @@ def invitation(path: Path) -> dict:
                            "server certificate; check openssl and request a fresh thinny pbx export") from None
 
 
-def client_env(name: str) -> dict:
-    env = instances.env_values(name)
-    if not env or any(re.match(r"\s*(?:export\s+)?'?SIP_", key) for key in env):
+def client_env(name: str, profile: str = "default") -> dict:
+    root = instances.home(name, profile)
+    if profile != "default":
+        instances.check_phone_profile(name, profile)
+    env = instances.env_values(name, profile=profile)
+    empty = not env and profile != "default" and not system.as_user(
+        name, ["test", "!", "-s", str(root / ".env")], check=False, timeout=30).returncode
+    if not (env or empty) or any(re.match(r"\s*(?:export\s+)?'?SIP_", key) for key in env):
         raise CommandError(f"{name}: need a readable .env without SIP settings")
-    if not system.as_user(name, ["test", "-e", str(instances.home(name) / "phone/asterisk/pjsip.conf")],
+    if not system.as_user(name, ["test", "-e", str(root / "phone/asterisk/pjsip.conf")],
                           check=False).returncode:
         raise CommandError(f"{name}: already has local Asterisk settings")
     return env
@@ -426,25 +468,171 @@ def join(s: Settings, reg: Registry, name: str, path: Path, ask: Callable[[], di
     print(f"{name}: configured for inbound calls as {remote}; check the gateway log for the connection")
 
 
-def sync_client(s: Settings, inst: Instance, cert: str, phone: dict | None = None) -> None:
+def write_client(s: Settings, inst: Instance, cert: str, profile: str, env: dict, phone: dict | None = None) -> None:
     name = inst.name
-    ca = str(instances.home(name) / "pbx.crt")
+    ca = str(instances.home(name, profile) / "pbx.crt")
+    policy = inst.pbx if profile == "default" else inst.pbx_profiles[profile]
     values = {**(phone or {}), "PHONE_ALLOWED_CALLERS": ",".join(inst.pbx["allowed_callers"]),
-              "PHONE_HOME_NUMBER": inst.pbx.get("home_number", ""), "PHONE_PBX_INSTANCE": name,
+              "PHONE_HOME_NUMBER": inst.pbx.get("home_number", ""), "PHONE_PBX_INSTANCE": route_id(name, profile),
               "PHONE_PBX_URL": f"wss://{PBX_IP}:{PBX_PORT}/phone", "PHONE_PBX_CA_FILE": ca,
-              "PHONE_PBX_TOKEN": inst.pbx["token"]}
-    env = client_env(name)
+              "PHONE_PBX_TOKEN": policy["token"]}
     if any(env.get(k) != v for k, v in values.items()) or system.read_user_file(name, ca) != cert:
         instances.mark_restart([name])
-        if phone:
-            instances.configure_voice(instances.settings_for(s, inst), name)
+        if phone and profile == "default":
+            instances.configure_voice(instances.settings_for(s, inst), name, profile)
         try:
             system.write_user_file(name, ca, cert)
-            instances.set_env(name, values)
+            instances.set_env(name, values, expected=env, profile=profile)
         except CommandError:
             raise CommandError(f"{name}: could not write private phone settings; retry thinny pbx connect {name}") from None
+
+
+def sync_client(s: Settings, inst: Instance, cert: str, phone: dict | None = None) -> None:
+    name = inst.name
+    env = client_env(name)
+    write_client(s, inst, cert, "default", env, phone)
+    # Don't leave a changed PIN or renewed certificate waiting for the timer.
+    sync_named(s, inst, cert, (phone or env).get("PHONE_PIN", ""))
+
+
+def sync_named(s: Settings, inst: Instance, cert: str, pin: str, prepared: dict | None = None) -> None:
+    name = inst.name
+    failed = False
+    for profile in (inst.pbx_profiles if prepared is None else prepared):
+        try:
+            if not re.fullmatch("[0-9]{4,32}", pin):
+                raise CommandError("check default PIN")
+            if prepared is None:
+                current = client_env(name, profile)
+                if current.get("PHONE_PBX_INSTANCE") != route_id(name, profile):
+                    raise CommandError("check profile settings")
+            else:
+                current = prepared[profile]
+            write_client(s, inst, cert, profile, current, {"PHONE_PIN": pin})
+        except Exception:
+            failed = True
     if name in instances._pending():
         instances.start_or_restart_gateway(s, inst)
+    if failed:
+        raise CommandError(f"{name}: check named phone profiles; some settings could not be updated")
+
+
+def line_idle() -> bool:
+    result = in_container(PBX, pbx_guest.CHANNELS, timeout=10)
+    if not re.search(r"^\d+ active channels?$", result.stdout, re.M):
+        raise CommandError("cannot verify active PBX channels")
+    return "0 active channels" in result.stdout.splitlines()
+
+
+def reconcile_profiles(s: Settings, reg: Registry) -> None:
+    """One locked timer pass. An unavailable or hostile tenant must not stop another's reconciliation."""
+    failed = []
+    for inst in reg.current():
+        if inst.state != "active" or not inst.pbx:
+            continue
+        try:
+            reconcile_instance(s, reg, inst)
+        except Exception:  # no guest output, names, credentials or profile metadata in the host journal
+            failed.append(inst.name)
+    if failed:
+        raise CommandError(f"phone profile sync failed for {', '.join(failed)}; check profiles, plugin and PBX; will retry")
+
+
+def reconcile_instance(s: Settings, reg: Registry, inst: Instance) -> None:
+    name = inst.name
+    names = pbx_profiles.discover(name)
+    default = names.pop("default")
+    proposed = pbx_profiles.candidates(reg, inst, names)
+    if not proposed and not inst.pbx_profiles and "profile_label" not in inst.pbx:
+        return
+    if not reg.pbx_id or owned(reg) != "RUNNING":
+        raise CommandError("shared PBX offline")
+    if not line_idle():
+        return
+    env = client_env(name)
+    pin = env.get("PHONE_PIN")
+    if (env.get("PHONE_PBX_INSTANCE") != name or env.get("PHONE_PBX_TOKEN") != inst.pbx["token"]
+            or not isinstance(pin, str) or not re.fullmatch("[0-9]{4,32}", pin)):
+        raise CommandError("check the default profile's phone settings")
+    old, line = inst.pbx_profiles, inst.pbx
+    policy = instances.settings_for(s, inst)
+    if policy.hermes.get("platforms", {}).get("phone", {}).get("enabled") is False:
+        raise CommandError("phone disabled by policy")
+    environments = {}
+    failed = False
+    for profile in list(proposed):
+        try:
+            if names[profile] is None:
+                raise CommandError("unreadable profile")
+            current = client_env(name, profile)
+            if (any(re.match(r"\s*(?:export\s+)?'?PHONE_", k) for k in current)
+                    and current.get("PHONE_PBX_INSTANCE") != route_id(name, profile)):
+                raise CommandError("conflicting profile phone settings")
+            first = profile not in old or "PHONE_PBX_INSTANCE" not in current
+            if instances.ensure_profile_phone(name, profile, first=first):
+                instances.mark_restart([name])
+            if first:
+                instances.configure_voice(policy, name, profile)
+            environments[profile] = current
+        except Exception:  # retain its last good route; don't block removals or PIN changes for siblings
+            failed = True
+            if profile in old:
+                proposed[profile] = old[profile]
+            else:
+                del proposed[profile]
+    if not line_idle():   # a plugin installation can take minutes
+        return
+    inst.pbx_profiles = proposed
+    inst.pbx = line.copy()
+    # Another instance can still share this default's callers after its last sibling leaves.
+    if not line.get("menu_label") and (proposed or "profile_label" in line):
+        inst.pbx["profile_label"] = default
+    changed = old != proposed or line != inst.pbx
+    try:
+        if changed:
+            cert = deploy(reg, automatic=True)
+        else:
+            cert = in_container(PBX, ["cat", str(pbx_guest.HOME / "cert.pem")], timeout=30).stdout
+            if not cert:
+                raise CommandError("missing PBX certificate")
+    except BaseException:
+        inst.pbx_profiles, inst.pbx = old, line
+        raise
+    if changed:
+        reg.save()
+    sync_named(s, inst, cert, pin, environments)
+    if failed:
+        raise CommandError("one or more profiles failed to sync")
+
+
+def profile_access(s: Settings, reg: Registry, name: str, profile: str, *, enable: bool) -> None:
+    inst = instances._active(reg, name)
+    instances.home(name, profile)   # validate before persisting a guest path component
+    if profile == "default" or not inst.pbx:
+        raise CommandError("--profile needs a named profile on an enrolled local instance")
+    if enable:
+        if profile in inst.pbx_excluded:
+            inst.pbx_excluded.remove(profile)
+            if profile in inst.pbx_cleanup:
+                inst.pbx_cleanup.remove(profile)
+            reg.save()
+        print(f"{name}/{profile}: included on the next phone profile check")
+        return
+    if profile in inst.pbx_profiles:
+        if owned(reg) != "RUNNING":
+            raise CommandError("shared PBX offline; retry disconnect when it is back")
+        previous = inst.pbx_profiles.pop(profile)
+        try:
+            deploy(reg)
+        except BaseException:
+            inst.pbx_profiles[profile] = previous
+            raise
+        inst.pbx_cleanup.append(profile)
+    if profile not in inst.pbx_excluded:
+        inst.pbx_excluded.append(profile)
+        reg.save()
+    finish_cleanup(s, reg, inst)
+    print(f"{name}/{profile}: excluded from the shared PBX")
 
 
 def change(s: Settings, reg: Registry, inst: Instance, new: dict) -> str:
@@ -467,7 +655,11 @@ def connect(s: Settings, reg: Registry, name: str, phone: dict, *, menu_label: s
     inst = instances._active(reg, name)
     if inst.remote_pbx:
         raise CommandError(f"{name}: disconnect the remote PBX first")
+    if inst.pbx_cleanup and not inst.pbx:   # a revoked sibling mustn't block PIN changes on a live line
+        finish_cleanup(s, reg, inst)
     policy = route(inst.pbx, phone, menu_label)
+    if "profile_label" in inst.pbx and "menu_label" not in policy:
+        policy["profile_label"] = inst.pbx["profile_label"]
     client_env(name)
     instances.ensure_phone_client(name)
     cert = change(s, reg, inst, policy)
@@ -604,6 +796,36 @@ def leave(s: Settings, reg: Registry, inst: Instance, *, disabling: bool) -> Non
     reg.save()
 
 
+def finish_cleanup(s: Settings, reg: Registry, inst: Instance) -> None:
+    for profile in inst.pbx_cleanup.copy():
+        try:
+            clear_client(s, inst, profile)
+        except CommandError:
+            continue
+        inst.pbx_cleanup.remove(profile)
+        reg.save()
+    if inst.name in instances._pending():
+        instances.start_or_restart_gateway(s, inst)
+    if inst.pbx_cleanup:
+        raise CommandError(f"{inst.name}: route revoked but profile cleanup incomplete; retry disconnect")
+
+
+def clear_client(s: Settings, inst: Instance, profile: str) -> None:
+    name = inst.name
+    if profile != "default" and system.as_user(name, ["test", "-d", str(instances.home(name, profile))],
+                                                check=False, timeout=30).returncode == 1:
+        return
+    env = client_env(name, profile)
+    keys = {key for key in env if key.startswith("PHONE_PBX_")}
+    if keys:
+        if env.get("PHONE_PBX_INSTANCE") != route_id(name, profile):
+            raise CommandError(f"{name}/{profile}: refusing to remove another line's settings")
+        instances.mark_restart([name])
+        instances.set_config(instances.settings_for(s, inst), name, {"platforms.phone.enabled": "false"}, profile=profile)
+        instances.set_env(name, {}, remove=keys | {"PHONE_PIN", "PHONE_ALLOWED_CALLERS", "PHONE_HOME_NUMBER"},
+                          expected=env, profile=profile)
+
+
 def disconnect(s: Settings, reg: Registry, name: str, *, disabling: bool = False) -> None:
     if name in reg.remotes:
         return revoke(s, reg, name, replace=False)
@@ -617,6 +839,9 @@ def disconnect(s: Settings, reg: Registry, name: str, *, disabling: bool = False
         return
     # Revocation must also work during an outage. Close the NIC before asking the PBX,
     # and publish even on retry when this instance no longer has a route.
+    if not disabling and inst.state == "active":
+        inst.pbx_cleanup = sorted(set(inst.pbx_cleanup) | {"default", *inst.pbx_profiles})
+    inst.pbx_profiles = {}
     inst.pbx = {}
     reg.save()
     host.firewall(s, reg)
@@ -625,14 +850,7 @@ def disconnect(s: Settings, reg: Registry, name: str, *, disabling: bool = False
     elif reg.pbx_id:
         system.log("PBX offline: run thinny pbx setup before using the shared line again")
     if not disabling and inst.state == "active":
-        env = client_env(name)
-        keys = {key for key in env if key.startswith("PHONE_PBX_")}
-        if keys:
-            instances.mark_restart([name])
-            instances.set_config(instances.settings_for(s, inst), name, {"platforms.phone.enabled": "false"})
-            instances.set_env(name, {}, remove=keys | {"PHONE_PIN", "PHONE_ALLOWED_CALLERS", "PHONE_HOME_NUMBER"})
-        if name in instances._pending():
-            instances.start_or_restart_gateway(s, inst)
+        finish_cleanup(s, reg, inst)
     print(f"{name} disconnected from the shared PBX")
 
 
@@ -700,7 +918,11 @@ def status(reg: Registry) -> int:
     if issue := maintenance(reg):
         print(f"{issue}. Run: thinny pbx setup")
         return 1
-    clients = [i.name for i in reg.current() if i.state == "active" and i.pbx]
+    clients = []
+    for inst in reg.current():
+        if inst.state == "active" and inst.pbx:
+            clients.append(inst.name)
+            clients.extend(f"{inst.name}/{p}" for p in inst.pbx_profiles)
     clients.extend(f"{name} (remote)" for name in sorted(reg.remotes))
     result = in_container(PBX, ["docker", "exec", pbx_guest.ASTERISK, "asterisk", "-rx", "pjsip show registrations"],
                           check=False, timeout=30)

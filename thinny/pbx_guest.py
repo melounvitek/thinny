@@ -14,6 +14,7 @@ ROOT = Path("/opt/hermes-3310")
 SERVICE = "hermes-3310-pbx"
 UNIT = Path(f"/etc/systemd/system/{SERVICE}.service")
 ASTERISK = "hermes-3310-shared-asterisk"
+CHANNELS = ["docker", "exec", ASTERISK, "asterisk", "-rx", "core show channels count"]
 SERVER = (ROOT / "venv/bin/python", ROOT / "pbx_server.py", "--config")
 
 
@@ -111,6 +112,9 @@ PrivateTmp=yes
 [Install]
 WantedBy=multi-user.target
 """
+    # A call may have started during voice download/rendering. Leave live policy and tokens alone.
+    if data.get("automatic") and "0 active channels" not in subprocess.check_output(CHANNELS, text=True, timeout=10).splitlines():
+        raise RuntimeError("shared PBX busy; retry on the next timer tick")
     # Leave the restart owed on disk across interruptions, including a failed daemon-reload.
     for path, text in ((UNIT, unit), (HOME / "tokens.env", tokens), (HOME / "pbx.json", policy),
                        (HOME / "version", revision + "\n" + cert.read_text())):
