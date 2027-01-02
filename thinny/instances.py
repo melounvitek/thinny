@@ -791,8 +791,11 @@ def install_minimal(s: Settings, inst: Instance) -> None:
     """Install or upgrade Thinny Minimal independently of the Webapp's current look."""
     if s.minimal and inst.frontend == "webapp":
         script = (MINIMAL_FILES / "install.sh").read_text()
-        as_user(inst.name, ["sh", "-c", script, "thinny-minimal", str(home(inst.name))],
-                input=(MINIMAL_FILES / "plugin.js").read_text())
+        try:
+            as_user(inst.name, ["sh", "-c", script, "thinny-minimal", str(home(inst.name))],
+                    input=(MINIMAL_FILES / "plugin.js").read_text(), timeout=30)
+        except CommandError as e:   # a cosmetic plugin must not block other instances' updates
+            log(f"{inst.name}: Thinny Minimal not installed: {e}")
 
 
 WRITE_UI = r'''

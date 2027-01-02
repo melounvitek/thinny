@@ -332,6 +332,7 @@ installs the plugin on new Webapps and on active Webapps at `thinny config apply
 [automatic update](#updates). No new Hermes release is needed. Reload an open page to pick it up.
 The plugin stays inactive in classic and Advanced; users can switch to redesigned Simple later.
 Thinny doesn't change existing preferences or turn a disabled plugin back on. WebUI is skipped.
+A failed plugin install is logged and retried on the next apply or automatic update.
 The plugin targets Hermes v1.1.2; check the controls after Hermes upgrades.
 
 - **Server opt-out:** set `minimal = false` under `[webapp]` to skip installs and upgrades.
@@ -1164,9 +1165,9 @@ Every night at `hermes.update_time`, after the [backup](#backups) when it is on,
    older than 30 days in the active instances (Hermes's own retention, 90 days by default, still
    applies to the rest).
 
-With `auto_update = false`, it skips step 1 and, unless an update is unfinished, only reports what
-steps 2 and 3 would do. The result is in `/var/lib/thinny/update-status.json`, the log in
-`/var/log/thinny.log`.
+With `auto_update = false`, it skips step 1 and the Thinny Minimal check. Unless an update is
+unfinished, steps 2 and 3 only report available releases and built-ins. The result is in
+`/var/lib/thinny/update-status.json`, the log in `/var/log/thinny.log`.
 
 ```sh
 thinny update                   # thinny only

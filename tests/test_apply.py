@@ -408,14 +408,18 @@ def test_apply_upgrades_only_managed_unchanged_webapp_plugins(server, incus, tmp
     assert not plugin.parent.exists()   # moving the entire directory out is a rollback too
 
 
-def test_apply_remembers_a_plugin_installed_before_the_rollout_even_after_rollback(server, incus, tmp_path):
+@pytest.mark.parametrize("copy", ["managed", "edited", "manual"])
+def test_apply_remembers_a_plugin_installed_before_the_rollout_even_after_rollback(server, incus, tmp_path, copy):
     reg, _ = server
     reg.instances["alice"] = Instance("alice", 9120, "local", state="active")
     incus.containers["alice"] = {"state": "RUNNING", "devices": {}}
     folder = incus.homes / "alice/.hermes/desktop-plugins/thinny-minimal"
     folder.mkdir(parents=True)
     (folder / "plugin.js").write_bytes((host.FILES / "thinny-minimal/plugin.js").read_bytes())
-    (folder / ".thinny.sha256").write_bytes(subprocess.check_output(["sha256sum", "plugin.js"], cwd=folder))
+    if copy != "manual":
+        (folder / ".thinny.sha256").write_bytes(subprocess.check_output(["sha256sum", "plugin.js"], cwd=folder))
+    if copy == "edited":
+        (folder / "plugin.js").write_text("// my changes\n")
     apply.apply(S)
     folder.rename(tmp_path / "saved-plugin")
     apply.apply(S)

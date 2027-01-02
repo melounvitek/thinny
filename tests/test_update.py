@@ -141,6 +141,18 @@ def test_nightly_installs_minimal_only_on_active_webapps_even_without_a_new_rele
     assert server.minimal == ["alice"]
 
 
+def test_a_failed_minimal_install_does_not_block_the_other_webapps_or_fail_the_update(server, monkeypatch):
+    def install(name, cmd, **kw):
+        if name == "alice":
+            raise CommandError("permission denied")
+        server.as_user(name, cmd, **kw)
+
+    monkeypatch.setattr(instances, "as_user", install)
+    assert update.run(S, registry()) == 0
+    assert server.minimal == ["bob"]
+    assert "alice: Thinny Minimal not installed: permission denied" in system.LOG_FILE.read_text()
+
+
 def test_minimal_respects_update_and_site_opt_outs(server):
     assert update.run(S, registry(), dry_run=True, manual=True) == 0
     off = dataclasses.replace(S, auto_update=False)
