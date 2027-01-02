@@ -37,10 +37,11 @@ text_scale = 125                # chat text size in %
 # Starting preferences for new Webapps only; config apply leaves existing choices alone.
 interface = "simple"            # simple | advanced
 redesign = true                 # false for the classic look
-minimal = true                  # install Thinny Minimal for redesigned Simple mode; false for stock controls
 tips = false                    # rotating tips
 tours = false                   # guided tours
 known_models = []               # with model_lock: other model ids the model picker should not announce as new
+# New and existing Webapps, on add, apply and updates. Only changes the redesigned Simple interface.
+minimal = true                  # false skips plugin installs and upgrades; doesn't uninstall existing copies
 
 [access]
 default = "lan"                 # lan | tailscale | url | local (asked per instance)

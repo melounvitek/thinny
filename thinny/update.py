@@ -97,6 +97,10 @@ def run(s: Settings, reg: Registry, *, dry_run: bool = False, manual: bool = Fal
             detail += f"; CLIProxyAPI {message}"
             if outcome in ("ok", "available") and result in ("up-to-date", "waiting"):
                 result = outcome
+        if not dry_run and (s.auto_update or manual):   # even when no new thinny ran setup
+            for inst in reg.current():
+                if inst.state == "active":
+                    instances.install_minimal(s, inst)
         if result == "ok" and REBOOT_REQUIRED.exists():
             detail += "; the OS needs a reboot"
     except Exception as e:  # noqa: BLE001 - any failure must end as FAILED

@@ -4,15 +4,19 @@ set -eu
 umask 077
 root=$1/desktop-plugins
 dir=$root/thinny-minimal
-[ ! -L "$root" ] && [ ! -L "$dir" ] || exit 0
+seen=$1/.thinny-minimal-installed
+current=
+[ ! -L "$root" ] && [ ! -L "$dir" ] && [ ! -L "$seen" ] || exit 0
 
-if [ "$2" = add ]; then
-    # A resumed add may already have a Webapp, even without the plugin.
-    [ ! -e "$1/ui-preferences.json" ] && [ ! -e "$dir" ] || exit 0
+if [ ! -e "$dir" ]; then
+    # Remember a removal even when the whole plugin directory was moved away.
+    [ ! -e "$seen" ] || exit 0
+    [ ! -e "$root" ] || [ -d "$root" ] || exit 0
     mkdir -p "$root"
 else
-    # Never adopt another plugin, undo a removal or replace a local edit.
     [ -d "$dir" ] || exit 0
+    # Remember manual and edited copies too, without taking them over.
+    [ -e "$seen" ] || touch "$seen"
     cd "$dir"
     for file in plugin.js .thinny.sha256; do
         [ -f "$file" ] && [ ! -L "$file" ] || exit 0
@@ -26,8 +30,9 @@ trap 'rm -rf "$stage"' EXIT
 cd "$stage"
 cat > plugin.js
 sha256sum plugin.js > .thinny.sha256
-if [ "$2" = add ]; then
+if [ -z "$current" ]; then
     mv -nT "$stage" "$dir"
+    touch "$seen"
 elif ! cmp -s .thinny.sha256 "$dir/.thinny.sha256"; then
     mv -T plugin.js "$dir/plugin.js"
     mv -T .thinny.sha256 "$dir/.thinny.sha256"

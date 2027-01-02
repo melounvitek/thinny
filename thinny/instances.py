@@ -787,10 +787,15 @@ def reset_password(name: str, password: str | None = None) -> str:
     return password
 
 
-def install_minimal(name: str, *, new: bool = False) -> None:
-    """Install on a new Webapp, otherwise only upgrade an unmodified Thinny copy."""
-    as_user(name, ["sh", "-c", (MINIMAL_FILES / "install.sh").read_text(), "thinny-minimal", str(home(name)),
-                   "add" if new else "upgrade"], input=(MINIMAL_FILES / "plugin.js").read_text())
+def install_minimal(s: Settings, inst: Instance) -> None:
+    """Install or upgrade Thinny Minimal independently of the Webapp's current look."""
+    if s.minimal and inst.frontend == "webapp":
+        script = (MINIMAL_FILES / "install.sh").read_text()
+        try:
+            as_user(inst.name, ["sh", "-c", script, "thinny-minimal", str(home(inst.name))],
+                    input=(MINIMAL_FILES / "plugin.js").read_text(), timeout=30)
+        except CommandError as e:   # a cosmetic plugin must not block other instances' updates
+            log(f"{inst.name}: Thinny Minimal not installed: {e}")
 
 
 WRITE_UI = r'''
@@ -1080,8 +1085,7 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
                                  f"plugins.entries.{CLAUDE_PROVIDER}.settings.claude_config_dir": f"/home/{name}/.claude",
                                  **starting_model(s)})
             if inst.frontend == "webapp":
-                if s.minimal:
-                    install_minimal(name, new=True)
+                install_minimal(s, inst)
                 write_ui(name, render.ui_preferences(s))
         password = ensure_sign_in(inst)
     if phone:
