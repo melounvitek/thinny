@@ -46,6 +46,9 @@ class Instance:
     shared_pbx: bool = False        # skip local telephony packages, even before connecting or after disconnecting
     redesign: bool | None = None    # old registries recorded the last webapp.redesign applied; no longer used
     remote_pbx: dict = field(default_factory=dict)   # client of another server; credentials stay in the guest
+    pbx_profiles: dict[str, dict] = field(default_factory=dict, repr=False)   # named Hermes profiles only
+    pbx_excluded: list[str] = field(default_factory=list)   # persists across profile recreation and line reconnects
+    pbx_cleanup: list[str] = field(default_factory=list)    # revoked profiles still awaiting guest cleanup
 
 
 def validate_name(name: str) -> None:
@@ -81,7 +84,8 @@ class Registry:
         # Any account may read the update status next to it (extras/nightly-watch), not list the directory.
         path.parent.mkdir(parents=True, exist_ok=True)
         path.parent.chmod(0o711)
-        data = {"instances": {inst.name: {k: v for k, v in asdict(inst).items() if k != "name" and (k != "remote_pbx" or v)}
+        optional = ("remote_pbx", "pbx_profiles", "pbx_excluded", "pbx_cleanup")
+        data = {"instances": {inst.name: {k: v for k, v in asdict(inst).items() if k != "name" and (v or k not in optional)}
                               for inst in sorted(self.instances.values(), key=lambda inst: inst.port)}}
         if self.pbx_id:
             data["pbx_id"] = self.pbx_id

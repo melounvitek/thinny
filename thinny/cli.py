@@ -129,7 +129,10 @@ def main(argv: list[str] | None = None) -> int:
     for action, help_text in (("connect", "enroll an instance or change its allowed callers, PIN and destination"),
                               ("disconnect", "revoke an instance's shared line"),
                               ("rotate", "replace an instance's shared PBX token")):
-        line.add_parser(action, help=help_text).add_argument("name")
+        client = line.add_parser(action, help=help_text)
+        client.add_argument("name")
+        if action != "rotate":
+            client.add_argument("--profile", help="re-enable or exclude a named profile on this local line")
     line.choices["connect"].add_argument("--menu-label", help="public name spoken before the PIN for shared callers "
                                         "(default: keep the current label)")
     for action, help_text in (("invite", "enroll an inbound-only remote gateway over private TCP Serve"),
@@ -255,6 +258,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("uninstall", help="remove thinny and every instance, with all their data")
     sub.add_parser("trace")  # without help, so not listed: thinny-trace.service runs it
     sub.add_parser("metrics")  # without help, so not listed: thinny-metrics.timer runs it
+    sub.add_parser("pbx-profiles")  # thinny-pbx-profiles.timer
     sub.add_parser("firewall-check")  # without help, so not listed: thinny-firewall.timer runs it
     for commands in (sub, cfg, inst, grp, bkp, line, cpa):   # listed alphabetically in help
         commands._choices_actions.sort(key=lambda action: action.dest)
@@ -374,6 +378,14 @@ def main(argv: list[str] | None = None) -> int:
                 proxy.login(s, a.provider)
             elif a.command == "cli-proxy-api":
                 proxy.change(s, reg, a.name, a.action)
+            elif command == "pbx-profiles":
+                if update.UNFINISHED.exists():
+                    raise CommandError("finish the interrupted update first")
+                pbx.reconcile_profiles(s, reg)
+            elif command in ("pbx connect", "pbx disconnect") and a.profile is not None:
+                if getattr(a, "menu_label", None) is not None:
+                    raise CommandError("named profiles use their Hermes display name, not --menu-label")
+                pbx.profile_access(s, reg, a.name, a.profile, enable=a.action == "connect")
             elif command == "pbx connect":
                 if not sys.stdin.isatty():
                     raise CommandError("need a terminal for the PIN")

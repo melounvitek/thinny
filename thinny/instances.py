@@ -87,8 +87,10 @@ PHONE_CZECH = {"tts.piper.voice": "cs_CZ-jirka-medium"} | {
     }.items()}
 
 
-def hermes(name: str, args: list[str], **kw):
-    return as_user(name, ["hermes", *args], **kw)
+def hermes(name: str, args: list[str], *, profile: str | None = None, **kw):
+    if profile not in (None, "default"):
+        kw.setdefault("timeout", 60)
+    return as_user(name, ["hermes", *(["-p", profile] if profile is not None else []), *args], **kw)
 
 
 def password_hash(password: str) -> str:
@@ -98,9 +100,14 @@ def password_hash(password: str) -> str:
     return f"scrypt$16384$8$1${base64.b64encode(salt).decode()}${base64.b64encode(key).decode()}"
 
 
-def home(name: str) -> PurePosixPath:
+def home(name: str, profile: str = "default") -> PurePosixPath:
     """The instance's Hermes home inside its container (its path names the Webapp cookies)."""
-    return PurePosixPath(f"/home/{name}/.hermes")
+    root = PurePosixPath(f"/home/{name}/.hermes")
+    if profile == "default":
+        return root
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", profile):
+        raise CommandError("invalid Hermes profile name")
+    return root / "profiles" / profile
 
 
 def webui_files(name: str) -> dict[str, PurePosixPath]:
@@ -291,9 +298,9 @@ def update_policy(s: Settings, inst: Instance) -> None:
         kept.unlink()
 
 
-def own_config(name: str, key: str) -> str:
+def own_config(name: str, key: str, *, profile: str | None = None) -> str:
     """The value of `key` in the instance's config, or its policy's when that pins it; "" when neither has it."""
-    return hermes(name, ["config", "get", key], check=False).stdout.strip()
+    return hermes(name, ["config", "get", key], profile=profile, check=False).stdout.strip()
 
 
 def locked_model(name: str, webui: bool = False) -> dict[str, str]:
@@ -340,12 +347,12 @@ def pinned_keys(s: Settings) -> list[str]:
     return keys
 
 
-def set_config(s: Settings, name: str, values: dict[str, str]) -> None:
+def set_config(s: Settings, name: str, values: dict[str, str], *, profile: str | None = None) -> None:
     """These values in the instance's own config, but those its policy pins: Hermes refuses them."""
     pinned = pinned_keys(s)
     for key, value in values.items():
         if key not in pinned:
-            hermes(name, ["config", "set", key, value])
+            hermes(name, ["config", "set", key, value], profile=profile)
 
 
 def ensure_policy(s: Settings, inst: Instance) -> None:
@@ -728,13 +735,13 @@ def configure_webapp(s: Settings, inst: Instance) -> bool:
     return bool(changes) or unit_changed
 
 
-def _env_lines(name: str) -> list[str]:
-    return read_user_file(name, str(home(name) / ".env")).splitlines()
+def _env_lines(name: str, profile: str = "default") -> list[str]:
+    return read_user_file(name, str(home(name, profile) / ".env")).splitlines()
 
 
-def env_values(name: str) -> dict[str, str]:
+def env_values(name: str, *, profile: str = "default") -> dict[str, str]:
     """The instance's .env, the values set_env wrote unquoted, others as they are."""
-    return _parse_env(_env_lines(name))
+    return _parse_env(_env_lines(name, profile))
 
 
 def _parse_env(lines: list[str]) -> dict[str, str]:
@@ -747,16 +754,17 @@ def _parse_env(lines: list[str]) -> dict[str, str]:
     return values
 
 
-def set_env(name: str, values: dict[str, str], *, remove: set[str] | None = None, expected: dict | None = None) -> None:
+def set_env(name: str, values: dict[str, str], *, remove: set[str] | None = None, expected: dict | None = None,
+            profile: str = "default") -> None:
     """`values` in the instance's .env, in place of what it had for their keys."""
-    lines = _env_lines(name)
+    lines = _env_lines(name, profile)
     if expected is not None and _parse_env(lines) != expected:
         raise CommandError(f"{name}: .env changed or unreadable; retry")
     replaced = values.keys() | (remove or set())
     lines = [line for line in lines if line.partition("=")[0] not in replaced]
     # Double-quoted with \ and " escaped: Hermes (python-dotenv) and the phone plugin's install script both read
     # a password with $, #, quotes or backslashes so. In single quotes, a closing backslash breaks dotenv.
-    write_user_file(name, str(home(name) / ".env"), "\n".join(
+    write_user_file(name, str(home(name, profile) / ".env"), "\n".join(
         lines + [f"{key}={json.dumps(value, ensure_ascii=False)}" for key, value in values.items()]) + "\n")
 
 
@@ -938,9 +946,9 @@ def check_gateway(s: Settings, inst: Instance, timeout: float = 180) -> None:
         raise CommandError(f"{inst.name}: model-guard is not enabled")
 
 
-def plugin_states(name: str) -> dict[str, str]:
+def plugin_states(name: str, *, profile: str | None = None) -> dict[str, str]:
     """The instance's plugins: name -> enabled, not enabled or disabled."""
-    rows = json.loads(hermes(name, ["plugins", "list", "--json"], timeout=600).stdout)
+    rows = json.loads(hermes(name, ["plugins", "list", "--json"], profile=profile).stdout)
     return {row["name"]: row["status"] for row in rows}
 
 
@@ -1139,9 +1147,47 @@ def add(s: Settings, reg: Registry, name: str, access: str | None, url: str = ""
                   "<its user's address>")
 
 
-def ensure_phone_client(name: str, *, remote: bool = False) -> None:
+def check_phone_profile(name: str, profile: str) -> None:
+    # Never bootstrap a typo, follow a link to the default profile, or install into its plugins directory.
+    root = home(name, profile)
+    check = '''
+        test -d "$1" || exit 1
+        if test -e "$1/.env"; then test -f "$1/.env" && test -r "$1/.env" || exit 1; fi
+        for path in .env config.yaml pbx.crt plugins/hermes-3310 plugins/.install-metadata.json; do
+            test "$(realpath -m "$1/$path")" = "$1/$path" || exit 1
+        done
+        for path in .env.tmp pbx.crt.tmp; do
+            test ! -L "$1/$path" || exit 1
+            if test -e "$1/$path"; then
+                test -f "$1/$path" && test "$(stat -c '%h:%a' "$1/$path")" = 1:600 || exit 1
+            fi
+        done
+    '''
+    if as_user(name, ["sh", "-c", check, "sh", str(root)], check=False, timeout=30).returncode:
+        raise CommandError(f"{name}: need an existing Hermes profile {profile} with its own .env and config")
+
+
+def ensure_profile_phone(name: str, profile: str, *, first: bool) -> bool:
+    plugins = home(name, profile) / "plugins"
+    metadata = json.loads(read_user_file(name, str(plugins / ".install-metadata.json")) or "{}")
+    prior = metadata.get("hermes-3310", {})
+    installed = bool(read_user_file(name, str(plugins / "hermes-3310/plugin.yaml")))
+    if installed and prior.get("source") != pbx.REPO:
+        raise CommandError(f"{name}/{profile}: refusing to replace an unmanaged hermes-3310 plugin")
+    refresh = not installed or not prior.get("pinned") or prior.get("revision") != pbx.PIN
+    if refresh:
+        hermes(name, ["plugins", "install", pbx.REPO, "--ref", pbx.PIN, *(["--force"] if installed else []),
+                      "--yes-deps", "--enable" if first else "--no-enable"], profile=profile, timeout=300)
+    if first or refresh:
+        if plugin_states(name, profile=profile).get("hermes-3310") != "enabled":
+            raise CommandError(f"{name}/{profile}: enable the hermes-3310 plugin first")
+        ensure_phone_client(name, profile=profile)
+    return refresh
+
+
+def ensure_phone_client(name: str, *, remote: bool = False, profile: str = "default") -> None:
     """Hermes currently includes websockets in core. Check the actual environment after every rebuild."""
-    client = home(name) / "plugins/hermes-3310/pbx_client.py"
+    client = home(name, profile) / "plugins/hermes-3310/pbx_client.py"
     if as_user(name, ["test", "-f", str(client)], check=False).returncode:
         raise CommandError(f"{name}: update the 3310 plugin first with thinny update --all")
     check = "import websockets; raise SystemExit(not 14 <= int(websockets.__version__.split('.')[0]) < 17)"
@@ -1156,13 +1202,13 @@ def ensure_phone_client(name: str, *, remote: bool = False) -> None:
         raise CommandError(f"{name}: shared PBX needs voice packages and websockets>=14,<17 in Hermes; run thinny update --all")
 
 
-def configure_voice(s: Settings, name: str) -> None:
+def configure_voice(s: Settings, name: str, profile: str | None = None) -> None:
     config = {"platforms.phone.enabled": "true", "tts.provider": "piper", "tts.streaming.provider": "piper_stream"}
     # A full 45-second utterance can take longer locally than the phone's five-second default.
     timeout = "plugins.entries.hermes-3310.settings.stt_timeout"
-    if own_config(name, "stt.provider") == "tinyasr" and not own_config(name, timeout):
+    if own_config(name, "stt.provider", profile=profile) == "tinyasr" and not own_config(name, timeout, profile=profile):
         config[timeout] = "60"
-    set_config(s, name, config | (PHONE_CZECH if s.language == "cs" else {}))
+    set_config(s, name, config | (PHONE_CZECH if s.language == "cs" else {}), profile=profile)
 
 
 def connect_phone(s: Settings, name: str, phone: dict[str, str]) -> bool:

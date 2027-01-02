@@ -12,7 +12,7 @@ from thinny.registry import Instance, Registry
 from thinny.system import CommandError
 
 UNITS = ("thinny-update.service", "thinny-update.timer", "thinny-trace.service", "thinny-firewall.service",
-         "thinny-firewall.timer", "incus.service.d/thinny.conf")
+         "thinny-firewall.timer", "thinny-pbx-profiles.service", "thinny-pbx-profiles.timer", "incus.service.d/thinny.conf")
 
 
 def write(path, text="x"):

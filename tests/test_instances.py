@@ -209,6 +209,8 @@ class Incus:
         if cmd[0] == "runuser":   # as the instance's account: runuser -u NAME -- env -i VAR=... command
             user = cmd[2]
             cmd = list(itertools.dropwhile(lambda a: "=" in a, cmd[cmd.index("-i") + 1:]))
+        if cmd[:3] == ["hermes", "-p", "default"]:
+            cmd = ["hermes", *cmd[3:]]
         if cmd[:2] == ["id", "-u"]:
             return "", 0 if c["account"] else 1
         if cmd[0] == "cat" and "/hermes-agent/plugin-catalog/" in cmd[1]:   # the release's catalog
