@@ -226,6 +226,78 @@ def test_revoked_siblings_cleanup_cannot_block_a_pin_change(clients, homes, incu
     assert instances.env_values("alice")["PHONE_PIN"] == "098761"
 
 
+def test_bot_titles_precede_display_names_and_follow_renames(clients, homes):
+    reg, deployments = clients
+    pbx.connect(S, reg, "alice", ALICE)
+    home = homes()
+    default = home.parent.parent / "profile.yaml"
+    default.write_text("display_name: Alice\nui_meta:\n  hermes-bots:\n    title: Jana\n")
+    profile = home / "profile.yaml"
+    profile.write_text("ui_meta:\n  hermes-bots:\n    title: LocalLLM\n")
+    identity = pbx.route_id("alice", "qwen")
+
+    def labels():
+        tick()
+        return {name: route["menu_label"] for name, route in deployments[-1]["instances"].items()}
+
+    assert labels() == {"alice": "Jana", identity: "LocalLLM"}
+    profile.write_text("display_name: Office\nui_meta:\n  hermes-bots:\n    title: Renamed\n")
+    assert labels()[identity] == "Renamed"
+    default.write_text("display_name: Alice\nui_meta: {hermes-bots: {title: 'Bad 123'}}\n")
+    profile.write_text("display_name: Office\nui_meta: {hermes-bots: {title: 'aLiCe'}}\n")
+    assert labels() == {"alice": "Profil A", identity: "aLiCe"}
+    default.write_text("display_name: Jana\nui_meta: {hermes-bots: {title: 'ALICE'}}\n")
+    assert labels() == {"alice": "Jana", identity: "aLiCe"}
+    default.write_text("ui_meta: []\ndisplay_name: Alice\n")
+    profile.write_text("ui_meta: {hermes-bots: {title: [private]}}\ndisplay_name: 'name@private'\n")
+    assert labels() == {"alice": "Alice", identity: "Profil A"}
+    profile.unlink()
+    assert labels() == {"alice": "Alice", identity: "Profil A"}
+
+
+def test_named_menu_override_is_label_only_and_clears_to_latest_title(clients, homes, incus, monkeypatch):
+    reg, deployments = clients
+    pbx.connect(S, reg, "alice", ALICE, menu_label="Alice-A")
+    home = homes()
+    (home.parent.parent / "profile.yaml").write_text("ui_meta: {hermes-bots: {title: Other}}\n")
+    (home / "profile.yaml").write_text("ui_meta: {hermes-bots: {title: LocalLLM}}\n")
+    tick()
+    initial = deployments[-1]
+    identity = pbx.route_id("alice", "qwen")
+    before = instances.env_values("alice", profile="qwen")
+    args = ["pbx", "connect", "alice", "--profile", "qwen"]
+    saved = []
+    monkeypatch.setattr(Registry, "save", lambda self: saved.append(
+        self.get("alice").pbx_profiles.get("qwen", {}).get("label_override")))
+    incus.calls.clear()
+    incus.channels = 1
+    assert cli.main([*args, "--menu-label", "Práce"]) == 1
+    incus.channels = 0
+    for invalid in ["aLiCe A", "Bad 123", "", "x" * 41]:
+        assert cli.main([*args, "--menu-label", invalid]) == 1
+    assert deployments[-1] == initial and not saved
+    assert cli.main([*args, "--menu-label", "Práce"]) == 0
+    assert saved == ["Práce"]
+    assert deployments[-1]["instances"][identity]["menu_label"] == "Práce"
+    (home / "profile.yaml").write_text("ui_meta: {hermes-bots: {title: Renamed}}\n")
+    tick()
+    assert deployments[-1]["instances"][identity]["menu_label"] == "Práce"
+    assert saved[-1] == "Práce"
+    assert cli.main([*args, "--clear-menu-label"]) == 0
+    assert saved[-1] is None
+    tick()
+    assert deployments[-1]["instances"][identity]["menu_label"] == "Renamed"
+    assert deployments[-1]["instances"]["alice"]["menu_label"] == "Alice-A"
+    assert deployments[-1]["tokens"] == initial["tokens"]
+    assert instances.env_values("alice", profile="qwen") == before
+    assert not incus.ran("gateway restart") and not incus.ran("plugins install")
+    assert cli.main(["pbx", "disconnect", "alice", "--profile", "qwen"]) == 0
+    assert cli.main([*args, "--menu-label", "Work"]) == 1
+    assert cli.main([*args, "--clear-menu-label"]) == 1
+    tick()
+    assert list(deployments[-1]["instances"]) == ["alice"]
+
+
 def test_invalid_and_duplicate_display_names_and_menu_limit(clients, homes):
     reg, deployments = clients
     pbx.connect(S, reg, "alice", ALICE, menu_label="Alice")

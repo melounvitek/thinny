@@ -29,8 +29,13 @@ def load(path):
     return yaml.safe_load(path.read_text()) or {}
 
 def display(home):
-    value = load(home / 'profile.yaml').get('display_name')
-    return value.strip() if isinstance(value, str) else ''
+    profile = load(home / 'profile.yaml')
+    ui = profile.get('ui_meta')
+    bot = ui.get('hermes-bots') if isinstance(ui, dict) else None
+    title = bot.get('title') if isinstance(bot, dict) else None
+    # Bound guest output before the host validates both names.
+    return [s.strip() if isinstance(s, str) and len(s.strip()) <= 40 else ''
+            for s in (title, profile.get('display_name'))]
 
 result = {'default': display(root)}
 if profiles.is_symlink():
@@ -60,21 +65,26 @@ def valid_label(label: str) -> bool:
     return len(label) <= 40 and all(word.isalpha() for word in re.split("[ -]", label))
 
 
-def discover(name: str) -> dict[str, str | None]:
+def checked_label(label: str) -> str:
+    if not valid_label(label):
+        raise CommandError("--menu-label must be 1–40 letters with single spaces or hyphens between words")
+    return label
+
+
+def discover(name: str) -> dict[str, list[str] | None]:
     result = instances.hermes_python(name, DISCOVER, check=False, timeout=30)
     if result.returncode or len(result.stdout) > 65536:
         raise CommandError("cannot read Hermes profiles")
     rows = json.loads(result.stdout)
     if not isinstance(rows, dict) or "default" not in rows or len(rows) > 257:
         raise CommandError("invalid Hermes profile listing")
-    for profile, label in rows.items():
+    for profile, labels in rows.items():
         instances.home(name, profile)   # enforce canonical IDs on the host too
-        if label is None and profile != "default":
+        if labels is None and profile != "default":
             continue
-        if not isinstance(label, str):
-            raise CommandError("invalid profile display name")
-        if not valid_label(label):
-            rows[profile] = ""
+        if not isinstance(labels, list) or len(labels) != 2 or not all(isinstance(s, str) for s in labels):
+            raise CommandError("invalid profile display names")
+        rows[profile] = [s if valid_label(s) else "" for s in labels]
     return rows
 
 
@@ -93,5 +103,9 @@ def candidates(reg: Registry, inst: Instance, names: dict) -> dict:
     limit = max(0, min(room.values()))
     if len(wanted) > limit:
         system.log(f"{inst.name}: shared caller menu full; {len(wanted) - limit} profile(s) waiting")
-    return {p: {"token": inst.pbx_profiles[p]["token"] if p in inst.pbx_profiles else secrets.token_hex(32),
-                "menu_label": names[p]} for p in wanted[:limit]}
+    proposed = {}
+    for profile in wanted[:limit]:
+        entry = inst.pbx_profiles.get(profile) or {"token": secrets.token_hex(32)}
+        title, display = names[profile] or ("", "")
+        proposed[profile] = entry | {"bot_title": title, "menu_label": display}
+    return proposed

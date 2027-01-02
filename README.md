@@ -696,16 +696,26 @@ and outbound destination. For example, create a profile `qwen` with display name
 above: that mobile now hears **three choices in one menu** (Work, Vítek and Ivet), no submenu.
 Other callers hear only their matches. This does not apply to standalone SIP lines or remote `join`.
 
-**Profile display names are public before the PIN.** Explicit `--menu-label` names on the default
-routes take priority. Missing, invalid or duplicate profile names get a deterministic spoken fallback
-such as `Profil A`, not the private profile ID. Keys can change when choices change. Nine choices
+**Menu names are public before the PIN.** Thinny reserves explicit `--menu-label` names first,
+then tries each profile's Hermes bot title (`ui_meta.hermes-bots.title` in `profile.yaml`), then
+`display_name`. It skips missing, invalid or duplicate automatic names and falls back to `Profil A`,
+`Profil B`, etc., never the private profile ID. Keys can change when choices change. Nine choices
 per caller includes remote gateways. Existing choices keep their places when full; excess profiles
 wait for capacity on every inherited number.
 
+To override an enrolled named profile's spoken name or return to automatic naming, run while the
+line is idle. The override lasts until cleared or the profile leaves the line. Neither command
+changes enrollment, tokens or the PIN:
+
+```sh
+thinny pbx connect alice --profile qwen --menu-label Work
+thinny pbx connect alice --profile qwen --clear-menu-label
+```
+
 `thinny setup` (also run by the installer) enables `thinny-pbx-profiles.timer`. It checks two minutes
 after boot and five minutes after each run. No command is needed to pick up additions, removals,
-display names or changed phone settings. Use `thinny pbx connect alice` to change the line's numbers
-or PIN. Allow a check interval for propagation. Check `thinny pbx status` and, on errors,
+bot titles, display names or changed phone settings. Use `thinny pbx connect alice` to change the
+line's numbers or PIN. Allow a check interval for propagation. Check `thinny pbx status` and, on errors,
 `journalctl -u thinny-pbx-profiles.service`. Busy or failed checks retry on the next tick.
 The timer defers changes while Asterisk reports active channels. Run `thinny pbx setup` after
 upgrading to install the final in-guest idle check too. There is still a race: a call starting
