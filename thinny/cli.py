@@ -133,8 +133,9 @@ def main(argv: list[str] | None = None) -> int:
         client.add_argument("name")
         if action != "rotate":
             client.add_argument("--profile", help="re-enable or exclude a named profile on this local line")
-    line.choices["connect"].add_argument("--menu-label", help="public name spoken before the PIN for shared callers "
-                                        "(default: keep the current label)")
+    labels = line.choices["connect"].add_mutually_exclusive_group()
+    labels.add_argument("--menu-label", help="public name spoken before the PIN (with --profile, only change the name)")
+    labels.add_argument("--clear-menu-label", action="store_true", help="restore automatic naming for --profile")
     for action, help_text in (("invite", "enroll an inbound-only remote gateway over private TCP Serve"),
                               ("export", "reissue a remote invitation without changing its token")):
         remote = line.add_parser(action, help=help_text)
@@ -382,9 +383,12 @@ def main(argv: list[str] | None = None) -> int:
                 if update.UNFINISHED.exists():
                     raise CommandError("finish the interrupted update first")
                 pbx.reconcile_profiles(s, reg)
+            elif command == "pbx connect" and (a.clear_menu_label or (a.profile is not None and a.menu_label is not None)):
+                if a.profile is None:
+                    raise CommandError("--clear-menu-label requires --profile")
+                pbx.set_profile_label(reg, a.name, a.profile, a.menu_label)
+                print(f"{a.name}/{a.profile}: menu name {'automatic' if a.clear_menu_label else 'overridden'}")
             elif command in ("pbx connect", "pbx disconnect") and a.profile is not None:
-                if getattr(a, "menu_label", None) is not None:
-                    raise CommandError("named profiles use their Hermes display name, not --menu-label")
                 pbx.profile_access(s, reg, a.name, a.profile, enable=a.action == "connect")
             elif command == "pbx connect":
                 if not sys.stdin.isatty():

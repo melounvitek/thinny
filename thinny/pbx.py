@@ -128,19 +128,17 @@ def route_id(name: str, profile: str) -> str:
 def routing(reg: Registry) -> tuple[dict, dict]:
     routes, tokens, callers = {}, {}, {}
     policies = reg.remotes.copy()
-    automatic = {}
     for inst in reg.current():
         if inst.state != "active" or not inst.pbx:
             continue
         policies[inst.name] = inst.pbx
-        if (inst.pbx_profiles or "profile_label" in inst.pbx) and not inst.pbx.get("menu_label"):
-            automatic[inst.name] = inst.pbx.get("profile_label") or "Výchozí"
         for profile, entry in inst.pbx_profiles.items():
             name = route_id(inst.name, profile)
             if name in policies or name in reg.instances:
                 raise CommandError("shared PBX route ID collision")
-            policies[name] = inst.pbx | entry
-            automatic[name] = entry["menu_label"]
+            # Named entries cache the discovered display name as menu_label, not an explicit override.
+            policies[name] = inst.pbx | {"token": entry["token"], "menu_label": entry.get("label_override"),
+                                        "bot_title": entry.get("bot_title"), "profile_label": entry["menu_label"]}
     for name, policy in policies.items():
         routes[name] = {k: policy[k] for k in ("allowed_callers", "home_number") if k in policy}
         key = "PBX_TOKEN_" + name.replace("-", "_")
@@ -151,26 +149,34 @@ def routing(reg: Registry) -> tuple[dict, dict]:
             callers.setdefault(number, []).append(name)
     if any(len(choices) > 9 for choices in callers.values()):
         raise CommandError("a caller can have at most nine choices")
-    # Reserve explicit public names first. Never speak a private profile ID as a fallback.
+    # Reserve each priority across the whole menu before considering lower-priority names.
     shared = {name for choices in callers.values() if len(choices) > 1 for name in choices}
     used = {number: set() for number in callers}
-    for name in sorted(shared, key=lambda n: (n in automatic, n)):
-        numbers = policies[name]["allowed_callers"]
-        taken = set().union(*(used[n] for n in numbers))
-        label = automatic.get(name, policies[name].get("menu_label"))
-        if name in automatic:
-            index = 0
-            while not label or label.casefold().replace("-", " ") in taken:
-                label = "Profil " + chr(65 + index % 26) * (1 + index // 26)
-                index += 1
-        if not label:
-            raise CommandError(f"shared caller: set a public name with thinny pbx connect {name} --menu-label NAME")
-        key = label.casefold().replace("-", " ")
-        if key in taken:
-            raise CommandError("instances sharing a caller need distinct --menu-label names")
-        for number in numbers:
-            used[number].add(key)
-        routes[name]["menu_label"] = label
+    for field in ("menu_label", "bot_title", "profile_label", None):
+        for name in sorted(shared):
+            policy = policies[name]
+            label = policy.get(field)
+            if field and not label:
+                continue
+            numbers = policy["allowed_callers"]
+            taken = set().union(*(used[n] for n in numbers))
+            if not field:
+                if "profile_label" not in policy:
+                    raise CommandError(f"shared caller: set a public name with thinny pbx connect {name} --menu-label NAME")
+                # A route can share several menus. Never speak its private ID as a fallback.
+                index = 0
+                while not label or label.casefold() in taken:
+                    label = "Profil " + chr(65 + index % 26) * (1 + index // 26)
+                    index += 1
+            key = label.casefold().replace("-", " ")
+            if key in taken:
+                if field == "menu_label":
+                    raise CommandError("instances sharing a caller need distinct --menu-label names")
+                continue
+            for number in numbers:
+                used[number].add(key)
+            routes[name]["menu_label"] = label
+            shared.remove(name)
     return routes, tokens
 
 
@@ -289,9 +295,7 @@ def route(previous: dict, phone: dict, menu_label: str | None) -> dict:
     if menu_label is None:
         menu_label = previous.get("menu_label")
     if menu_label is not None:
-        if not pbx_profiles.valid_label(menu_label):
-            raise CommandError("--menu-label must be 1–40 letters with single spaces or hyphens between words")
-        result["menu_label"] = menu_label
+        result["menu_label"] = pbx_profiles.checked_label(menu_label)
     if home := phone["PHONE_HOME_NUMBER"]:
         if not re.fullmatch(r"[0-9]+", home) or home.removeprefix("00") not in callers:
             raise CommandError("the outbound destination must be one of this instance's callers, international digits only")
@@ -586,7 +590,7 @@ def reconcile_instance(s: Settings, reg: Registry, inst: Instance) -> None:
     inst.pbx = line.copy()
     # Another instance can still share this default's callers after its last sibling leaves.
     if not line.get("menu_label") and (proposed or "profile_label" in line):
-        inst.pbx["profile_label"] = default
+        inst.pbx["bot_title"], inst.pbx["profile_label"] = default
     changed = old != proposed or line != inst.pbx
     try:
         if changed:
@@ -603,6 +607,29 @@ def reconcile_instance(s: Settings, reg: Registry, inst: Instance) -> None:
     sync_named(s, inst, cert, pin, environments)
     if failed:
         raise CommandError("one or more profiles failed to sync")
+
+
+def set_profile_label(reg: Registry, name: str, profile: str, label: str | None) -> None:
+    inst = instances._active(reg, name)
+    if profile not in inst.pbx_profiles:
+        raise CommandError("menu label changes require an enrolled named profile")
+    previous = inst.pbx_profiles[profile]
+    updated = previous.copy()
+    if label is None:
+        updated.pop("label_override", None)
+    else:
+        updated["label_override"] = pbx_profiles.checked_label(label)
+    if updated == previous:
+        return
+    if not reg.pbx_id or owned(reg) != "RUNNING" or not line_idle():
+        raise CommandError("shared PBX offline or busy; retry when idle")
+    inst.pbx_profiles[profile] = updated
+    try:
+        deploy(reg, automatic=True)
+    except BaseException:
+        inst.pbx_profiles[profile] = previous
+        raise
+    reg.save()
 
 
 def profile_access(s: Settings, reg: Registry, name: str, profile: str, *, enable: bool) -> None:
@@ -660,6 +687,7 @@ def connect(s: Settings, reg: Registry, name: str, phone: dict, *, menu_label: s
     policy = route(inst.pbx, phone, menu_label)
     if "profile_label" in inst.pbx and "menu_label" not in policy:
         policy["profile_label"] = inst.pbx["profile_label"]
+        policy["bot_title"] = inst.pbx.get("bot_title", "")
     client_env(name)
     instances.ensure_phone_client(name)
     cert = change(s, reg, inst, policy)
